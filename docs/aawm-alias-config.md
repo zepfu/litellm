@@ -296,7 +296,16 @@ output. When every inherited item is portable and the child's session has no
 owner or affinity, the alias router uses ordinary initial owner acquisition.
 The visible input remains model context. The parent's opaque `reasoning`
 items are dropped from the fresh child's provider body, because no route can
-restore that ciphertext for a child without an owner. Provider response
+restore that ciphertext for a child without an owner. The bare `goal_objective`
+output has no call id, which provider transformers drop, so the provider body
+carries it as a readable user-role historical message.
+
+The stock client replays the whole thread on every turn, so the child's later
+requests append its own reasoning, tool calls, and results after the
+assignment. Once the child owns its session, each request is re-validated
+through its assignment and only the parent's reasoning inside that inherited
+prefix is dropped. The child's own reasoning keeps its owner and reaches the
+route, and the request stays an ordinary continuation. Provider response
 references and unrecognized tool history require the existing continuation
 checks.
 

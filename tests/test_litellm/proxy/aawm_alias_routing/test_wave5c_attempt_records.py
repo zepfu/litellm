@@ -1469,6 +1469,112 @@ class TestCodexAliasMetadata:
             "session_owner_stock_fork_context_changed"
         )
 
+    def test_stock_fork_egress_keeps_goal_and_child_state(self) -> None:
+        """An owned continuation keeps the goal text and the child's own state.
+
+        The bare ``agent.goal_objective`` output has no call id and would be
+        dropped by the provider transformer, so it is rewritten as a readable
+        historical message. The parent reasoning inside the verified prefix
+        is dropped, while the child's own reasoning and tool result after the
+        assignment reach the route untouched. The fingerprint covers only the
+        inherited prefix, so the grown body still matches.
+        """
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+            session_affinity,
+        )
+        from litellm.responses.litellm_completion_transformation.transformation import (
+            LiteLLMCompletionResponsesConfig,
+        )
+
+        request = _make_request()
+        parent_reasoning = {
+            "type": "reasoning",
+            "id": "rs_parent",
+            "encrypted_content": (
+                "aawm_erp:v1:openai:gpt-6.2-sol:codex_responses:opaque-parent-state"
+            ),
+        }
+        child_reasoning = {
+            "type": "reasoning",
+            "id": "rs_child",
+            "encrypted_content": (
+                "aawm_erp:v1:openai:gpt-6.2-sol:codex_responses:opaque-child-state"
+            ),
+        }
+        child_result = {
+            "type": "custom_tool_call_output",
+            "id": "ctco_child",
+            "call_id": "call_exec_child",
+            "output": [{"type": "input_text", "text": "report.txt"}],
+        }
+        goal_output = {
+            "type": "function_call_output",
+            "id": "fco_goal",
+            "name": "goal_objective",
+            "namespace": "agent",
+            "output": "Report the balance.",
+        }
+        assignment = {
+            "type": "agent_message",
+            "id": "new_task",
+            "recipient": "/root/child",
+            "author": "/root",
+            "content": [{"type": "input_text", "text": "Report the balance."}],
+        }
+        body = {
+            "model": "codex-auto-agent",
+            "input": [
+                goal_output,
+                parent_reasoning,
+                assignment,
+                child_reasoning,
+                child_result,
+            ],
+        }
+        prefix_end = 3
+        selection = self._selection(
+            _stock_fork_body_fingerprint=(
+                session_affinity.session_owner_body_fingerprint(
+                    {**body, "input": body["input"][:prefix_end]}
+                )
+            ),
+            _stock_fork_prefix_end=prefix_end,
+            _stock_fork_opaque_reasoning_indexes=(1,),
+            _stock_fork_goal_output_indexes=(0,),
+            session_owner_identity="child",
+        )
+
+        result = attempt_records._add_codex_auto_agent_alias_metadata(
+            body, request=request, selection=selection, attempts=[]
+        )
+
+        egress_items = result["input"]
+        assert [item.get("id") for item in egress_items] == [
+            None,
+            "new_task",
+            "rs_child",
+            "ctco_child",
+        ]
+        goal_message = egress_items[0]
+        assert goal_message["role"] == "user"
+        assert goal_message["type"] == "message"
+        assert "call_id" not in goal_message
+        assert "Report the balance." in goal_message["content"][0]["text"]
+        assert egress_items[1] is not assignment
+        assert egress_items[2] == child_reasoning
+        assert egress_items[3] == child_result
+        # The rewritten goal survives the Responses-to-chat transformation
+        # that drops call-id-less tool outputs.
+        transform = (
+            LiteLLMCompletionResponsesConfig
+            ._transform_responses_api_input_item_to_chat_completion_message
+        )
+        assert transform(goal_output) == []
+        transformed_goal = transform(goal_message)[0]["content"]
+        assert "Report the balance." in transformed_goal[0]["text"]
+        assert body["input"][0] is goal_output
+        assert body["input"][1] is parent_reasoning
+
     def test_does_not_override_existing_reasoning_effort(self) -> None:
         request = _make_request()
         body = {"model": "codex-auto-agent", "reasoning_effort": "low"}

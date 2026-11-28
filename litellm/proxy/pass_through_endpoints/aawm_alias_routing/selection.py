@@ -6228,10 +6228,15 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
     stock_fork_affinity = None
     stock_fork_body_fingerprint = None
     stock_fork_opaque_reasoning_indexes: tuple[int, ...] = ()
+    stock_fork_goal_output_indexes: tuple[int, ...] = ()
+    # ``None`` means the fingerprint covers the whole body (a fresh fork).
+    # An owned continuation fingerprints only the inherited prefix, which
+    # ends at the child's assignment, because the stock client replays the
+    # whole thread and appends the child's own items after it.
+    stock_fork_prefix_end: Optional[int] = None
     client_metadata = request_body.get("client_metadata")
-    if (
-        has_continuation_state
-        and isinstance(client_metadata, dict)
+    stock_fork_identity_guards = (
+        isinstance(client_metadata, dict)
         and client_metadata.get("thread_id") == session_owner_identity
         and isinstance(client_metadata.get("x-codex-parent-thread-id"), str)
         and client_metadata["x-codex-parent-thread-id"]
@@ -6240,7 +6245,6 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
         and not server_validated_replay
         and not codex_oauth_continuation.declared
         and token_affinity is None
-        and session_owner_record is None
         and _cache_key is not None
         and session_key is not None
         and not sa.request_has_effective_session_identity(request)
@@ -6252,6 +6256,11 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
             _normalize_tui_family(client_product_label) == "codex"
             or (client_product_label or "").partition("/")[0].casefold() == "codex_exec"
         )
+    )
+    if (
+        has_continuation_state
+        and stock_fork_identity_guards
+        and session_owner_record is None
     ):
         from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_collaboration_dispatch import (
             portable_stock_fork_context,
@@ -6278,6 +6287,41 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
                     stock_fork_opaque_reasoning_indexes = (
                         fork_context.opaque_reasoning_indexes
                     )
+                    stock_fork_goal_output_indexes = fork_context.goal_output_indexes
+    if (
+        has_continuation_state
+        and stock_fork_identity_guards
+        and session_owner_record is not None
+        and sa._record_state(session_owner_record) == "owned"
+        and request_body.get("previous_response_id") is None
+    ):
+        # The child's second and later requests carry its own owner record,
+        # so the fresh-fork classification above does not run and the
+        # parent-only opaque reasoning would reach the route. Validate only
+        # the inherited prefix through the assignment and leave the child's
+        # own reasoning, tool calls, and results in place. The request keeps
+        # its continuation classification.
+        from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_collaboration_dispatch import (
+            stock_fork_continuation_context,
+        )
+
+        fork_context = stock_fork_continuation_context(request_body)
+        if fork_context is not None and (
+            fork_context.opaque_reasoning_indexes
+            or fork_context.goal_output_indexes
+        ):
+            original_items = request_body["input"]
+            prefix_end = fork_context.prefix_end
+            assert prefix_end is not None
+            prefix_body = {**request_body, "input": original_items[:prefix_end]}
+            prefix_fingerprint = sa.session_owner_body_fingerprint(prefix_body)
+            if prefix_fingerprint is not None:
+                stock_fork_body_fingerprint = prefix_fingerprint
+                stock_fork_prefix_end = prefix_end
+                stock_fork_opaque_reasoning_indexes = (
+                    fork_context.opaque_reasoning_indexes
+                )
+                stock_fork_goal_output_indexes = fork_context.goal_output_indexes
 
     request_mode, redispatch_ordinal = _resolve_codex_request_mode_and_ordinal(
         has_continuation_state=has_continuation_state,
@@ -6923,6 +6967,14 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
                             "request_mode": request_mode,
                             "redispatch_ordinal": redispatch_ordinal,
                             "affinity_bypassed": affinity_bypassed,
+                            "_stock_fork_body_fingerprint": stock_fork_body_fingerprint,
+                            "_stock_fork_prefix_end": stock_fork_prefix_end,
+                            "_stock_fork_opaque_reasoning_indexes": (
+                                stock_fork_opaque_reasoning_indexes
+                            ),
+                            "_stock_fork_goal_output_indexes": (
+                                stock_fork_goal_output_indexes
+                            ),
                         },
                         affinity=affinity,
                         selected_state=affinity_state,
@@ -7148,8 +7200,12 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
                         "affinity_bypassed": affinity_bypassed,
                         "in_flight_session": in_flight_session,
                         "_stock_fork_body_fingerprint": stock_fork_body_fingerprint,
+                        "_stock_fork_prefix_end": stock_fork_prefix_end,
                         "_stock_fork_opaque_reasoning_indexes": (
                             stock_fork_opaque_reasoning_indexes
+                        ),
+                        "_stock_fork_goal_output_indexes": (
+                            stock_fork_goal_output_indexes
                         ),
                     },
                     selected_state=state,
@@ -7232,8 +7288,12 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
                         "affinity_bypassed": affinity_bypassed,
                         "in_flight_session": in_flight_session,
                         "_stock_fork_body_fingerprint": stock_fork_body_fingerprint,
+                        "_stock_fork_prefix_end": stock_fork_prefix_end,
                         "_stock_fork_opaque_reasoning_indexes": (
                             stock_fork_opaque_reasoning_indexes
+                        ),
+                        "_stock_fork_goal_output_indexes": (
+                            stock_fork_goal_output_indexes
                         ),
                     },
                     selected_state=state,

@@ -1724,6 +1724,9 @@ async def handle_alias_route(  # noqa: PLR0915
     _bind_auto_agent_alias_request_identity = (
         _attempt_records._bind_auto_agent_alias_request_identity
     )
+    _stock_fork_fingerprint_body = (
+        _attempt_records.stock_fork_fingerprint_body
+    )
     _mark_auto_agent_alias_request_failover_pending = (
         _attempt_records._mark_auto_agent_alias_request_failover_pending
     )
@@ -4198,7 +4201,14 @@ async def handle_alias_route(  # noqa: PLR0915
                         )
                         if stock_fork_fingerprint is not None and (
                             stock_fork_fingerprint
-                            != sa.session_owner_body_fingerprint(prepared_request_body)
+                            != sa.session_owner_body_fingerprint(
+                                _stock_fork_fingerprint_body(
+                                    prepared_request_body,
+                                    prefix_end=selection.get(
+                                        "_stock_fork_prefix_end"
+                                    ),
+                                )
+                            )
                             or session_owner_identity
                             != sa.resolve_canonical_session_identity(
                                 request, prepared_request_body

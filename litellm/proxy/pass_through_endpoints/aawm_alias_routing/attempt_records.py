@@ -2243,26 +2243,76 @@ def _require_selection_alias_model(selection: dict[str, Any]) -> str:
     return alias_model
 
 
-def _strip_stock_fork_opaque_reasoning(
+def _is_stock_fork_opaque_reasoning_item(item: Mapping[str, Any]) -> bool:
+    return item.get("type") == "reasoning" and isinstance(
+        item.get("encrypted_content"), str
+    )
+
+
+def _is_stock_fork_goal_output_item(item: Mapping[str, Any]) -> bool:
+    return (
+        item.get("type") == "function_call_output"
+        and item.get("name") == "goal_objective"
+        and item.get("namespace") == "agent"
+        and item.get("call_id") is None
+        and isinstance(item.get("output"), str)
+    )
+
+
+def stock_fork_fingerprint_body(
+    body: Mapping[str, Any],
+    *,
+    prefix_end: Optional[int],
+) -> Any:
+    """Return the body selection fingerprinted for a verified stock fork.
+
+    A fresh fork fingerprints its whole body. An owned continuation
+    fingerprints only the inherited prefix through the child's assignment,
+    because the stock client replays the whole thread and appends the
+    child's own items after it. Every stock-fork fingerprint comparison
+    must project the body the same way.
+    """
+    if prefix_end is None:
+        return body
+    items = body.get("input")
+    if not isinstance(items, list) or not 0 < prefix_end <= len(items):
+        return None
+    return {**body, "input": items[:prefix_end]}
+
+
+def _strip_stock_fork_inherited_state(
     updated_body: dict[str, Any],
     *,
     selection: Mapping[str, Any],
 ) -> None:
-    """Drop parent-only opaque reasoning from a verified stock fork body.
+    """Drop inherited parent state from a verified stock fork body.
 
-    A fresh stock child inherits its parent's ``reasoning`` items, but no
-    route can restore that ciphertext for a child with no owner: the native
+    A stock child inherits its parent's ``reasoning`` items, but no fresh
+    child has an owner that could restore that ciphertext: the native
     OpenAI guard rejects a foreign producer with
-    ``aawm_encrypted_reasoning_redispatch_required`` and the chat-completion
-    adapters silently drop the ciphertext into an empty user message.
-    Selection already proved this body is a portable fork and recorded the
-    reasoning indexes against the body it fingerprinted, so the strip is
-    gated on that same fingerprint to keep the provider body and the owner
-    reservation aligned.
+    ``aawm_encrypted_reasoning_redispatch_required`` and the
+    chat-completion adapters silently drop the ciphertext into an empty
+    user message. On an owned continuation only the inherited prefix is
+    touched, so the child's own reasoning keeps its owner.
+
+    The inherited bare ``agent.goal_objective`` output has no call id, so
+    provider transformers drop it. It is rewritten in the provider copy as
+    a readable ``user``-role historical message, which carries the goal
+    text without a call id and without elevating tool output to an
+    instruction.
+
+    Selection recorded every index against the body it fingerprinted, so
+    both rewrites are gated on that same fingerprint to keep the provider
+    body and the owner reservation aligned.
     """
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_collaboration_dispatch import (
+        stock_fork_goal_output_message,
+    )
+
     indexes = selection.get("_stock_fork_opaque_reasoning_indexes") or ()
+    goal_indexes = selection.get("_stock_fork_goal_output_indexes") or ()
     fingerprint = selection.get("_stock_fork_body_fingerprint")
-    if not indexes or fingerprint is None:
+    if not (indexes or goal_indexes) or fingerprint is None:
         return
     candidate = selection["candidate"]
     alias_model = _require_selection_alias_model(dict(selection))
@@ -2271,22 +2321,29 @@ def _strip_stock_fork_opaque_reasoning(
     input_items = updated_body.get("input")
     # The fingerprint covers the inbound body before any alias metadata is
     # composed, so the deep copy is still byte-identical at this point.
+    prefix_end = selection.get("_stock_fork_prefix_end")
     fingerprint_matches = fingerprint == sa.session_owner_body_fingerprint(
-        updated_body
+        stock_fork_fingerprint_body(updated_body, prefix_end=prefix_end)
     )
-    stale = sorted(indexes, reverse=True)
-    valid = (
-        fingerprint_matches
-        and isinstance(input_items, list)
-        and all(
-            not isinstance(index, bool)
-            and isinstance(index, int)
-            and 0 <= index < len(input_items)
-            and isinstance(input_items[index], dict)
-            and input_items[index].get("type") == "reasoning"
-            and isinstance(input_items[index].get("encrypted_content"), str)
-            for index in indexes
-        )
+
+    def _names_index(index: Any, *, matches: Any) -> bool:
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or not isinstance(input_items, list)
+            or not 0 <= index < len(input_items)
+            or (prefix_end is not None and index >= prefix_end)
+            or not isinstance(input_items[index], dict)
+        ):
+            return False
+        return matches(input_items[index])
+
+    valid = fingerprint_matches and all(
+        _names_index(index, matches=_is_stock_fork_opaque_reasoning_item)
+        for index in indexes
+    ) and all(
+        _names_index(index, matches=_is_stock_fork_goal_output_item)
+        for index in goal_indexes
     )
     if not valid:
         sa.raise_session_owner_redispatch_required(
@@ -2296,6 +2353,11 @@ def _strip_stock_fork_opaque_reasoning(
             failure_phase="session_owner_stock_fork_context_changed",
             attempted_provider_call=False,
         )
+    for index in goal_indexes:
+        input_items[index] = stock_fork_goal_output_message(
+            input_items[index]["output"]
+        )
+    stale = sorted(indexes, reverse=True)
     for index in stale:
         del input_items[index]
 
@@ -2315,7 +2377,7 @@ def _add_codex_auto_agent_alias_metadata(
     alias_model = _require_selection_alias_model(selection)
     target_model = candidate["model"]
     updated_body = copy.deepcopy(request_body)
-    _strip_stock_fork_opaque_reasoning(updated_body, selection=selection)
+    _strip_stock_fork_inherited_state(updated_body, selection=selection)
     inbound_metadata = updated_body.get("litellm_metadata")
     if isinstance(inbound_metadata, dict):
         inbound_metadata.pop("codex_auto_agent_selected_account_display", None)

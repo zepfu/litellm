@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, MutableSequence, Optional
 
 from fastapi import HTTPException
@@ -1156,6 +1156,10 @@ class PortableStockForkContext:
 
     body: dict[str, Any]
     opaque_reasoning_indexes: tuple[int, ...]
+    goal_output_indexes: tuple[int, ...] = ()
+    # Exclusive end of the verified inherited prefix in the original input
+    # list. ``None`` means the whole input, which is the fresh-fork case.
+    prefix_end: int | None = None
 
 
 def _is_stock_fork_exec_exchange(
@@ -1189,7 +1193,7 @@ def _is_stock_fork_exec_exchange(
 
 def _pair_stock_fork_control_items(
     control_items: list[dict[str, Any]],
-) -> Optional[list[tuple[dict[str, Any], dict[str, Any]]]]:
+) -> list[tuple[dict[str, Any], dict[str, Any]]] | None:
     """Pair every inherited tool call with its immediately following output.
 
     Each completed pair is portable history: the parent's ``exec`` exchanges
@@ -1293,7 +1297,7 @@ def _is_stock_fork_spawn_output(
 
 def portable_stock_fork_context(
     body: dict[str, Any],
-) -> Optional[PortableStockForkContext]:
+) -> PortableStockForkContext | None:
     """Project a stock fork's local spawn exchange out of state detection.
 
     The returned view is for classification only. Route the original body so
@@ -1315,6 +1319,7 @@ def portable_stock_fork_context(
     control_items: list[dict[str, Any]] = []
     assignments: list[dict[str, Any]] = []
     opaque_reasoning_indexes: list[int] = []
+    goal_output_indexes: list[int] = []
     for item_index, item in enumerate(items):
         if not isinstance(item, dict):
             return None
@@ -1363,6 +1368,7 @@ def portable_stock_fork_context(
                 or not isinstance(item.get("output"), str)
             ):
                 return None
+            goal_output_indexes.append(item_index)
         elif item_type in (
             "custom_tool_call",
             "custom_tool_call_output",
@@ -1445,7 +1451,69 @@ def portable_stock_fork_context(
     return PortableStockForkContext(
         body={**body, "input": [*plain_items, assignment]},
         opaque_reasoning_indexes=tuple(opaque_reasoning_indexes),
+        goal_output_indexes=tuple(goal_output_indexes),
+        prefix_end=len(items),
     )
+
+
+def stock_fork_continuation_context(
+    body: dict[str, Any],
+) -> PortableStockForkContext | None:
+    """Return the verified inherited prefix of an owned fork continuation.
+
+    A stock client replays the whole thread on every turn, so after the
+    child's first request its body is ``[inherited prefix, NEW_TASK, *child
+    items]``. The child now owns a session record and the fresh-fork
+    classification no longer runs, which would reintroduce the parent-only
+    opaque reasoning that the first request dropped. The assignment is
+    bound to its spawn call by the fresh-fork validator's envelope checks,
+    so this tries each ``agent_message`` as the terminal assignment and
+    validates everything up to and including it with that validator, so
+    both paths accept exactly the same inherited history. The returned
+    ``prefix_end`` is exclusive and covers the assignment. Items after the
+    assignment are the child's own and are never inspected.
+    """
+    items = body.get("input")
+    if not isinstance(items, list) or len(items) < 3:
+        return None
+    for assignment_index in range(2, len(items)):
+        item = items[assignment_index]
+        if (
+            not isinstance(item, dict)
+            or item.get("type") != "agent_message"
+        ):
+            continue
+        context = portable_stock_fork_context(
+            {**body, "input": list(items[: assignment_index + 1])}
+        )
+        if context is not None:
+            return replace(context, prefix_end=assignment_index + 1)
+    return None
+
+
+def stock_fork_goal_output_message(output: str) -> dict[str, Any]:
+    """Frame a bare ``agent.goal_objective`` output as readable history.
+
+    The stock fork inherits the parent's goal tool result as an output with
+    no call id. Provider transformers drop such an output because they
+    cannot build a tool message without one, which loses the goal text the
+    child was dispatched under. A ``user``-role message carries the text
+    without a call id and without elevating tool output to an instruction.
+    """
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {
+                "type": "input_text",
+                "text": (
+                    "Historical output of the agent.goal_objective tool, "
+                    "inherited from the parent thread:\n"
+                    f"{output}"
+                ),
+            }
+        ],
+    }
 
 
 def canonicalize_generated_codex_send_message_call_arguments(
