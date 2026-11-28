@@ -1185,6 +1185,7 @@ def _is_stock_fork_exec_exchange(
             isinstance(part, dict)
             and part.get("type") == "input_text"
             and isinstance(part.get("text"), str)
+            and set(part) == {"type", "text"}
             for part in output["output"]
         )
         and set(output) - {"type", "id", "call_id", "output"} == set()

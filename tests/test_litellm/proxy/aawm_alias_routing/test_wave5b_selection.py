@@ -796,7 +796,14 @@ class TestCodexSelectorFirstChoice:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "variant", ("portable", "opaque_history", "mismatched_output", "owner_conflict")
+        "variant",
+        (
+            "portable",
+            "opaque_history",
+            "mismatched_output",
+            "owner_conflict",
+            "exec_output_extra_part_key",
+        ),
     )
     async def test_stock_fork_uses_initial_routing_only_for_portable_history(
         self, monkeypatch, variant
@@ -875,6 +882,37 @@ class TestCodexSelectorFirstChoice:
         if variant == "opaque_history":
             body["input"].insert(
                 0, {"type": "item_reference", "id": "rs_opaque"}
+            )
+        elif variant == "exec_output_extra_part_key":
+            # A stock ``exec`` output part carries only ``type`` and ``text``.
+            # Any other key, such as provider-bound encrypted content, is not
+            # portable history and must fail closed rather than be hidden
+            # from classification and then retained on egress.
+            body["input"].insert(
+                0,
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_parent",
+                    "call_id": "call_exec_parent",
+                    "name": "exec",
+                    "input": "pwd",
+                    "status": "completed",
+                },
+            )
+            body["input"].insert(
+                1,
+                {
+                    "type": "custom_tool_call_output",
+                    "id": "ctco_parent",
+                    "call_id": "call_exec_parent",
+                    "output": [
+                        {
+                            "type": "input_text",
+                            "text": "/home/user",
+                            "encrypted_content": "aawm_erp:v1:opaque",
+                        }
+                    ],
+                },
             )
         effective_body = normalize_codex_collaboration_dispatch_body(body)
 

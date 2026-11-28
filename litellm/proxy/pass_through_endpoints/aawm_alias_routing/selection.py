@@ -6233,7 +6233,7 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
     # An owned continuation fingerprints only the inherited prefix, which
     # ends at the child's assignment, because the stock client replays the
     # whole thread and appends the child's own items after it.
-    stock_fork_prefix_end: Optional[int] = None
+    stock_fork_prefix_end: int | None = None
     client_metadata = request_body.get("client_metadata")
     stock_fork_identity_guards = (
         isinstance(client_metadata, dict)

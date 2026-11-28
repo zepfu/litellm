@@ -2262,7 +2262,7 @@ def _is_stock_fork_goal_output_item(item: Mapping[str, Any]) -> bool:
 def stock_fork_fingerprint_body(
     body: Mapping[str, Any],
     *,
-    prefix_end: Optional[int],
+    prefix_end: int | None,
 ) -> Any:
     """Return the body selection fingerprinted for a verified stock fork.
 
