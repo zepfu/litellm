@@ -6227,6 +6227,7 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
     stock_fork_affinity_checked = False
     stock_fork_affinity = None
     stock_fork_body_fingerprint = None
+    stock_fork_opaque_reasoning_indexes: tuple[int, ...] = ()
     client_metadata = request_body.get("client_metadata")
     if (
         has_continuation_state
@@ -6262,11 +6263,11 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
         stock_fork_affinity = await _get_codex_session_affinity(session_key)
         stock_fork_affinity_checked = True
         if stock_fork_affinity is None:
-            plain_context = portable_stock_fork_context(request_body)
+            fork_context = portable_stock_fork_context(request_body)
             if (
-                plain_context is not None
-                and not _has_continuation_state(plain_context)
-                and not _has_account_bound_state(plain_context)
+                fork_context is not None
+                and not _has_continuation_state(fork_context.body)
+                and not _has_account_bound_state(fork_context.body)
             ):
                 stock_fork_body_fingerprint = sa.session_owner_body_fingerprint(
                     request_body
@@ -6274,6 +6275,9 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
                 if stock_fork_body_fingerprint is not None:
                     has_continuation_state = False
                     has_account_bound_state = False
+                    stock_fork_opaque_reasoning_indexes = (
+                        fork_context.opaque_reasoning_indexes
+                    )
 
     request_mode, redispatch_ordinal = _resolve_codex_request_mode_and_ordinal(
         has_continuation_state=has_continuation_state,
@@ -7144,6 +7148,9 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
                         "affinity_bypassed": affinity_bypassed,
                         "in_flight_session": in_flight_session,
                         "_stock_fork_body_fingerprint": stock_fork_body_fingerprint,
+                        "_stock_fork_opaque_reasoning_indexes": (
+                            stock_fork_opaque_reasoning_indexes
+                        ),
                     },
                     selected_state=state,
                 ),
@@ -7225,6 +7232,9 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
                         "affinity_bypassed": affinity_bypassed,
                         "in_flight_session": in_flight_session,
                         "_stock_fork_body_fingerprint": stock_fork_body_fingerprint,
+                        "_stock_fork_opaque_reasoning_indexes": (
+                            stock_fork_opaque_reasoning_indexes
+                        ),
                     },
                     selected_state=state,
                 ),

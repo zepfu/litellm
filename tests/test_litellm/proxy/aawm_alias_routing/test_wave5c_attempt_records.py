@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import pytest
 import httpx
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing import attempt_records
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing.interfaces import (
@@ -1364,6 +1364,110 @@ class TestCodexAliasMetadata:
         meta = result["litellm_metadata"]
         assert "codex-auto-agent-default-effort:medium" in meta["tags"]
         assert meta["codex_auto_agent_default_reasoning_effort"] == "medium"
+
+    def test_strips_stock_fork_opaque_reasoning_from_provider_body(self) -> None:
+        """A verified stock fork drops exactly the inherited reasoning items.
+
+        Selection records the reasoning indexes against the fingerprint of
+        the body it classified. Composition must keep every visible item and
+        the inbound body, and must fail closed when either no longer match.
+        """
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+            session_affinity,
+        )
+
+        request = _make_request()
+        visible_items = [
+            {
+                "type": "message",
+                "id": "msg_dev",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "You are a worker."}],
+            },
+            {
+                "type": "function_call_output",
+                "id": "fco_goal",
+                "name": "goal_objective",
+                "namespace": "agent",
+                "output": "Report the balance.",
+            },
+            {
+                "type": "agent_message",
+                "id": "new_task",
+                "recipient": "/root/child",
+                "author": "/root",
+                "content": [{"type": "input_text", "text": "Report the balance."}],
+            },
+        ]
+        opaque_items = [
+            {
+                "type": "reasoning",
+                "id": "rs_parent_a",
+                "encrypted_content": "aawm_erp:v1:openai:gpt-6.2-sol:codex_responses:a",
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_parent_b",
+                "summary": [],
+                "encrypted_content": "aawm_erp:v1:openai:gpt-6.2-sol:codex_responses:b",
+            },
+        ]
+        body = {
+            "model": "codex-auto-agent",
+            "input": [
+                visible_items[0],
+                opaque_items[0],
+                visible_items[1],
+                opaque_items[1],
+                visible_items[2],
+            ],
+        }
+        selection = self._selection(
+            _stock_fork_body_fingerprint=session_affinity.session_owner_body_fingerprint(
+                body
+            ),
+            _stock_fork_opaque_reasoning_indexes=(1, 3),
+            session_owner_identity="child",
+        )
+
+        result = attempt_records._add_codex_auto_agent_alias_metadata(
+            body, request=request, selection=selection, attempts=[]
+        )
+
+        assert result["input"] == visible_items
+        assert body["input"][1] is opaque_items[0]
+        assert body["input"][3] is opaque_items[1]
+
+        # A body that no longer matches the classified fingerprint, or an
+        # index that no longer names a reasoning item, fails closed before
+        # any provider call.
+        stale_selection = self._selection(
+            _stock_fork_body_fingerprint="0" * 64,
+            _stock_fork_opaque_reasoning_indexes=(1,),
+            session_owner_identity="child",
+        )
+        with pytest.raises(HTTPException) as stale:
+            attempt_records._add_codex_auto_agent_alias_metadata(
+                body, request=request, selection=stale_selection, attempts=[]
+            )
+        assert stale.value.detail["failure_phase"] == (
+            "session_owner_stock_fork_context_changed"
+        )
+        assert stale.value.detail["attempted_provider_call"] is False
+        wrong_index_selection = self._selection(
+            _stock_fork_body_fingerprint=session_affinity.session_owner_body_fingerprint(
+                body
+            ),
+            _stock_fork_opaque_reasoning_indexes=(2,),
+            session_owner_identity="child",
+        )
+        with pytest.raises(HTTPException) as wrong_index:
+            attempt_records._add_codex_auto_agent_alias_metadata(
+                body, request=request, selection=wrong_index_selection, attempts=[]
+            )
+        assert wrong_index.value.detail["failure_phase"] == (
+            "session_owner_stock_fork_context_changed"
+        )
 
     def test_does_not_override_existing_reasoning_effort(self) -> None:
         request = _make_request()

@@ -52,6 +52,23 @@ _COLLABORATION_NAMESPACES = frozenset(
         "functions.collaboration",
     }
 )
+# Closed collaboration exchanges a stock fork inherits from its parent. Each
+# is readable history once its output has arrived; only the terminal
+# ``spawn_agent`` pair (the child's own, still unfinished) is special-cased.
+_STOCK_FORK_PORTABLE_COLLABORATION_CALLS = frozenset(
+    {
+        "spawn_agent",
+        "wait_agent",
+        "wait",
+        "send_message",
+        "followup_task",
+        "close_agent",
+        "list_agents",
+        "interrupt_agent",
+        "resume_agent",
+        "shutdown_agent",
+    }
+)
 _V1_NAMESPACES = frozenset(
     {
         "multi_agent_v1",
@@ -1127,13 +1144,161 @@ def _parse_collaboration_envelope(text: str) -> Optional[tuple[str, str, str, in
     )
 
 
+@dataclass(frozen=True)
+class PortableStockForkContext:
+    """A verified stock fork's classification view and excluded parent state.
+
+    ``body`` is for classification only. ``opaque_reasoning_indexes`` locate
+    inherited parent-only reasoning items in the original input list; the
+    provider body must drop them because a fresh child has no owner that
+    could restore them on any route.
+    """
+
+    body: dict[str, Any]
+    opaque_reasoning_indexes: tuple[int, ...]
+
+
+def _is_stock_fork_exec_exchange(
+    call: Mapping[str, Any],
+    output: Mapping[str, Any],
+) -> bool:
+    """Match one completed stock ``exec`` exchange by call id and order."""
+    call_id = call.get("call_id")
+    return (
+        call.get("type") == "custom_tool_call"
+        and call.get("name") == "exec"
+        and call.get("status") == "completed"
+        and isinstance(call_id, str)
+        and bool(call_id)
+        and isinstance(call.get("input"), str)
+        and isinstance(call.get("id"), str)
+        and set(call) - {"type", "id", "call_id", "name", "input", "status"} == set()
+        and output.get("type") == "custom_tool_call_output"
+        and output.get("call_id") == call_id
+        and isinstance(output.get("id"), str)
+        and isinstance(output.get("output"), list)
+        and all(
+            isinstance(part, dict)
+            and part.get("type") == "input_text"
+            and isinstance(part.get("text"), str)
+            for part in output["output"]
+        )
+        and set(output) - {"type", "id", "call_id", "output"} == set()
+    )
+
+
+def _pair_stock_fork_control_items(
+    control_items: list[dict[str, Any]],
+) -> Optional[list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """Pair every inherited tool call with its immediately following output.
+
+    Each completed pair is portable history: the parent's ``exec`` exchanges
+    and its earlier collaboration calls (spawns, waits, messages) all closed
+    before this fork was created. Only the final pair may be the child's own
+    ``spawn_agent`` call, whose output is the stock ``aborted`` placeholder;
+    it is validated against the terminal assignment by the caller. Any
+    unmatched call, unmatched output, or non-adjacent pair is rejected.
+    """
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    index = 0
+    while index + 1 < len(control_items):
+        call = control_items[index]
+        output = control_items[index + 1]
+        if call.get("type") == "custom_tool_call":
+            if not _is_stock_fork_exec_exchange(call, output):
+                return None
+            pairs.append((call, output))
+            index += 2
+            continue
+        is_final_pair = index + 2 == len(control_items)
+        if is_final_pair:
+            # The child's own spawn is still open in the parent; the stock
+            # client fills its result with the ``aborted`` placeholder.
+            if not _is_stock_fork_spawn_call(call) or not _is_stock_fork_spawn_output(
+                output, call
+            ):
+                return None
+        elif not _is_stock_fork_completed_output(output, call):
+            return None
+        pairs.append((call, output))
+        index += 2
+    return pairs if index == len(control_items) else None
+
+
+def _is_stock_fork_spawn_call(call: Mapping[str, Any]) -> bool:
+    return _is_stock_fork_collaboration_call(call, name="spawn_agent")
+
+
+def _is_stock_fork_collaboration_call(
+    call: Mapping[str, Any],
+    *,
+    name: str,
+) -> bool:
+    """Match one stock collaboration call by name, namespace, and shape."""
+    namespace = call.get("namespace")
+    return (
+        call.get("type") == "function_call"
+        and call.get("name") == name
+        and isinstance(namespace, str)
+        and namespace in _COLLABORATION_NAMESPACES
+        and call.get("status") == "completed"
+        and set(call)
+        - {
+            "type",
+            "id",
+            "name",
+            "namespace",
+            "status",
+            "call_id",
+            "arguments",
+        }
+        == set()
+        and isinstance(call.get("id"), str)
+        and isinstance(call.get("arguments"), str)
+        and isinstance(call.get("call_id"), str)
+        and bool(call["call_id"])
+    )
+
+
+def _is_stock_fork_completed_output(
+    output: Mapping[str, Any],
+    call: Mapping[str, Any],
+) -> bool:
+    """Match a closed collaboration exchange that is plain readable history."""
+    return (
+        call.get("name") in _STOCK_FORK_PORTABLE_COLLABORATION_CALLS
+        and _is_stock_fork_collaboration_call(call, name=call["name"])
+        and output.get("type") == "function_call_output"
+        and output.get("call_id") == call.get("call_id")
+        and isinstance(output.get("id"), str)
+        and set(output) - {"type", "id", "call_id", "output"} == set()
+        and isinstance(output.get("output"), str)
+        and output.get("output") != "aborted"
+    )
+
+
+def _is_stock_fork_spawn_output(
+    output: Mapping[str, Any],
+    call: Mapping[str, Any],
+) -> bool:
+    """Match the child's own unfinished spawn call by its stock placeholder."""
+    return (
+        output.get("type") == "function_call_output"
+        and output.get("call_id") == call.get("call_id")
+        and isinstance(output.get("id"), str)
+        and set(output) - {"type", "id", "call_id", "output"} == set()
+        and output.get("output") == "aborted"
+    )
+
+
 def portable_stock_fork_context(
     body: dict[str, Any],
-) -> Optional[dict[str, Any]]:
+) -> Optional[PortableStockForkContext]:
     """Project a stock fork's local spawn exchange out of state detection.
 
     The returned view is for classification only. Route the original body so
-    the provider sees the complete inherited conversation.
+    the provider sees the complete inherited conversation, minus the
+    parent-only opaque reasoning that no fresh child can continue.
     """
     items = body.get("input")
     if (
@@ -1146,10 +1311,11 @@ def portable_stock_fork_context(
         }
     ):
         return None
-    plain_items = []
-    control_items = []
-    assignments = []
-    for item in items:
+    plain_items: list[dict[str, Any]] = []
+    control_items: list[dict[str, Any]] = []
+    assignments: list[dict[str, Any]] = []
+    opaque_reasoning_indexes: list[int] = []
+    for item_index, item in enumerate(items):
         if not isinstance(item, dict):
             return None
         item_type = item.get("type")
@@ -1171,39 +1337,75 @@ def portable_stock_fork_context(
             ):
                 return None
             plain_items.append(item)
-        elif item_type in ("function_call", "function_call_output"):
+        elif item_type == "additional_tools":
+            # The route normalizer materializes these declarations into the
+            # top-level catalog before selection; a surviving declaration is
+            # only plain tool history, never provider continuation state.
+            if (
+                item.get("role") != "developer"
+                or set(item) - {"type", "id", "role", "tools"}
+                or not isinstance(item.get("tools"), list)
+            ):
+                return None
+            plain_items.append(item)
+        elif (
+            item_type == "function_call_output"
+            and item.get("name") == "goal_objective"
+        ):
+            # A stock fork inherits the parent's goal tool result as a bare
+            # agent-namespace output with no call id. It is readable history,
+            # so it stays out of the classification view, whose state
+            # detectors treat any function_call_output as continuation state.
+            if (
+                item.get("namespace") != "agent"
+                or item.get("call_id") is not None
+                or set(item) - {"type", "id", "name", "namespace", "output"}
+                or not isinstance(item.get("output"), str)
+            ):
+                return None
+        elif item_type in (
+            "custom_tool_call",
+            "custom_tool_call_output",
+            "function_call",
+            "function_call_output",
+        ):
+            # Tool exchanges are validated structurally by pairing below and
+            # stay out of the classification view, whose state detectors treat
+            # any call id as continuation state.
             control_items.append(item)
+        elif item_type == "reasoning" and isinstance(
+            item.get("encrypted_content"), str
+        ):
+            # Parent-only opaque reasoning. It is excluded from the routed
+            # body rather than trusted across routes. Also kept out of the
+            # classification view for the same reason as the control items.
+            if set(item) - {
+                "type",
+                "id",
+                "summary",
+                "content",
+                "encrypted_content",
+            }:
+                return None
+            opaque_reasoning_indexes.append(item_index)
         elif item_type == "agent_message":
             assignments.append(item)
         else:
             return None
 
+    control_pairs = _pair_stock_fork_control_items(control_items)
     if (
-        len(control_items) != 2
+        control_pairs is None
+        or not control_pairs
         or len(assignments) != 1
         or items[-1] is not assignments[0]
     ):
         return None
-    spawn, output = control_items
+    spawn, output = control_pairs[-1]
     assignment = assignments[0]
-    call_id = spawn.get("call_id")
     if (
-        spawn.get("type") != "function_call"
-        or spawn.get("name") != "spawn_agent"
-        or not isinstance(spawn.get("namespace"), str)
-        or spawn["namespace"] not in _COLLABORATION_NAMESPACES
-        or spawn.get("status") != "completed"
-        or set(spawn) - {"type", "id", "name", "namespace", "status", "call_id", "arguments"}
-        or not isinstance(spawn.get("id"), str)
-        or not isinstance(output.get("id"), str)
-        or not isinstance(call_id, str)
-        or not call_id
-        or output.get("type") != "function_call_output"
-        or output.get("call_id") != call_id
-        or set(output) - {"type", "id", "call_id", "output"}
-        # Stock forks fill the unfinished parent spawn call with this local
-        # placeholder before the parent has received its tool result.
-        or output.get("output") != "aborted"
+        not _is_stock_fork_spawn_call(spawn)
+        or not _is_stock_fork_spawn_output(output, spawn)
         or not isinstance(assignment, _NormalizedCodexAgentMessage)
         or set(assignment) != {"type", "id", "author", "recipient", "content"}
     ):
@@ -1218,10 +1420,12 @@ def portable_stock_fork_context(
         envelope = _parse_collaboration_envelope(visible_text)
         if (
             not isinstance(args, dict)
-            or not {"task_name", "fork_turns", "message"} <= args.keys()
+            or not {"task_name", "message"} <= args.keys()
             or args.keys() - {"task_name", "fork_turns", "message", "agent_type"}
             or not all(isinstance(value, str) for value in args.values())
-            or args["fork_turns"] != "all"
+            # An omitted fork_turns inherits the parent's turns, the same as
+            # the explicit stock default.
+            or args.get("fork_turns", "all") != "all"
             or envelope is None
         ):
             return None
@@ -1238,7 +1442,10 @@ def portable_stock_fork_context(
             return None
     except (IndexError, KeyError, TypeError, ValueError, RecursionError):
         return None
-    return {**body, "input": [*plain_items, assignment]}
+    return PortableStockForkContext(
+        body={**body, "input": [*plain_items, assignment]},
+        opaque_reasoning_indexes=tuple(opaque_reasoning_indexes),
+    )
 
 
 def canonicalize_generated_codex_send_message_call_arguments(

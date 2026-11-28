@@ -874,7 +874,7 @@ class TestCodexSelectorFirstChoice:
         }
         if variant == "opaque_history":
             body["input"].insert(
-                0, {"type": "reasoning", "id": "rs_opaque", "encrypted_content": "gAAAA_provider"}
+                0, {"type": "item_reference", "id": "rs_opaque"}
             )
         effective_body = normalize_codex_collaboration_dispatch_body(body)
 
@@ -893,6 +893,200 @@ class TestCodexSelectorFirstChoice:
                 )
             assert exc.value.detail["error"]["code"] == "aawm_session_owner_redispatch_required"
             assert exc.value.detail["attempted_provider_call"] is False
+
+    @pytest.mark.asyncio
+    async def test_stock_fork_drops_inherited_opaque_reasoning_from_egress(
+        self, monkeypatch
+    ):
+        """Observed 0.172.0 child shape: omitted fork_turns, inherited exec and
+        collaboration history, and a parent-only encrypted reasoning item.
+
+        The fork must classify fresh, and the provider body must drop exactly
+        the inherited reasoning item while preserving every visible item.
+        """
+        from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_collaboration_dispatch import (
+            normalize_codex_collaboration_dispatch_body,
+        )
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+            audit_build,
+            session_affinity,
+        )
+
+        request = _make_request()
+        _set_selection_candidates((_candidate(),))
+        _set_selection_runtime(
+            "_extract_client_product_label", lambda r, b: "codex_exec/0.172.0"
+        )
+        _set_selection_runtime(
+            "_resolve_codex_session_key", lambda r, b, *, alias_model: "child"
+        )
+        _set_selection_runtime(
+            "_has_continuation_state",
+            audit_build._codex_auto_agent_request_has_continuation_state,
+        )
+        _set_selection_runtime(
+            "_has_account_bound_state",
+            audit_build._aawm_auto_agent_audit_request_has_account_bound_state,
+        )
+        monkeypatch.setattr(
+            session_affinity,
+            "get_session_owner_record",
+            AsyncMock(return_value=(None, "child-owner", None)),
+        )
+
+        frame = '{"cfg047":1,"encoding":"text","text":"Report the balance."}'
+        prior_frame = '{"cfg047":1,"encoding":"text","text":"Check pwd."}'
+        exec_pair = (
+            {
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "call_exec_1",
+                "name": "exec",
+                "input": "pwd",
+                "status": "completed",
+            },
+            {
+                "type": "custom_tool_call_output",
+                "id": "ctco_1",
+                "call_id": "call_exec_1",
+                "output": [{"type": "input_text", "text": "/srv"}],
+            },
+        )
+        prior_spawn_pair = (
+            {
+                "type": "function_call",
+                "id": "fc_prior",
+                "call_id": "call_prior",
+                "namespace": "collaboration",
+                "name": "spawn_agent",
+                "status": "completed",
+                "arguments": json.dumps(
+                    {
+                        "agent_type": "work",
+                        "fork_turns": "all",
+                        "task_name": "prior_child",
+                        "message": prior_frame,
+                    }
+                ),
+            },
+            {
+                "type": "function_call_output",
+                "id": "fco_prior",
+                "call_id": "call_prior",
+                "output": json.dumps({"task_name": "/root/prior_child"}),
+            },
+        )
+        wait_pair = (
+            {
+                "type": "function_call",
+                "id": "fc_wait",
+                "call_id": "call_wait",
+                "namespace": "collaboration",
+                "name": "wait_agent",
+                "status": "completed",
+                "arguments": json.dumps({"timeout_ms": 300000}),
+            },
+            {
+                "type": "function_call_output",
+                "id": "fco_wait",
+                "call_id": "call_wait",
+                "output": json.dumps({"message": "Wait completed.", "timed_out": False}),
+            },
+        )
+        opaque_reasoning = {
+            "type": "reasoning",
+            "id": "rs_parent",
+            "summary": [],
+            "encrypted_content": (
+                "aawm_erp:v1:openai:gpt-6.2-sol:codex_responses:opaque-parent-state"
+            ),
+        }
+        body = {
+            "model": "basic",
+            "client_metadata": {
+                "thread_id": "child",
+                "x-codex-parent-thread-id": "parent",
+            },
+            "input": [
+                {
+                    "type": "message",
+                    "id": "msg_dev",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "You are a worker."}],
+                },
+                {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": []},
+                *exec_pair,
+                {
+                    "type": "function_call_output",
+                    "id": "fco_goal",
+                    "name": "goal_objective",
+                    "namespace": "agent",
+                    "output": "Report the balance.",
+                },
+                *prior_spawn_pair,
+                *wait_pair,
+                opaque_reasoning,
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_fork",
+                    "namespace": "collaboration",
+                    "name": "spawn_agent",
+                    "status": "completed",
+                    # 0.172.0 omits fork_turns; the default inherits all turns.
+                    "arguments": json.dumps(
+                        {
+                            "agent_type": "work",
+                            "task_name": "child",
+                            "message": frame,
+                        }
+                    ),
+                },
+                {
+                    "type": "function_call_output",
+                    "id": "output_fork",
+                    "call_id": "call_fork",
+                    "output": "aborted",
+                },
+                {
+                    "type": "agent_message",
+                    "id": "new_task",
+                    "recipient": "/root/child",
+                    "author": "/root",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": (
+                                "Message Type: NEW_TASK\nTask name: /root/child\n"
+                                "Sender: /root\nPayload:\n"
+                            ),
+                        },
+                        {"type": "encrypted_content", "encrypted_content": frame},
+                    ],
+                },
+            ],
+        }
+        effective_body = normalize_codex_collaboration_dispatch_body(body)
+        reasoning_indexes = [
+            index
+            for index, item in enumerate(effective_body["input"])
+            if item.get("type") == "reasoning"
+        ]
+        assert len(reasoning_indexes) == 1
+
+        result = await selection._select_codex_auto_agent_candidate(
+            request=request, request_body=effective_body
+        )
+        assert result["request_mode"] == "fresh"
+        assert result["candidate"]["provider"] == "openai"
+        assert result["session_owner_identity"] == "child"
+        assert result["has_account_bound_state"] is False
+        assert result["_stock_fork_opaque_reasoning_indexes"] == tuple(reasoning_indexes)
+        assert result["_stock_fork_body_fingerprint"] == (
+            session_affinity.session_owner_body_fingerprint(effective_body)
+        )
+        # The inbound body is never mutated.
+        assert effective_body["input"][reasoning_indexes[0]]["type"] == "reasoning"
 
     @pytest.mark.asyncio
     async def test_codex_continuation_without_owner_still_redispatches(self):

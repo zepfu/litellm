@@ -289,11 +289,16 @@ Native completion adapters also receive the advertised tools.
 
 A new stock child can carry the parent's completed collaboration spawn call
 and the client's matching `aborted` placeholder alongside its own readable
-assignment. When every inherited item is portable and the child's session has
-no owner or affinity, the alias router uses ordinary initial owner
-acquisition. The original input remains model context. Opaque reasoning,
-provider response references, and unrecognized tool history require the
-existing continuation checks.
+assignment. Codex 0.172.0 omits `fork_turns`, which inherits the parent's
+turns. The child also inherits the parent's completed `exec` exchanges, its
+earlier collaboration calls with their outputs, and the bare `goal_objective`
+output. When every inherited item is portable and the child's session has no
+owner or affinity, the alias router uses ordinary initial owner acquisition.
+The visible input remains model context. The parent's opaque `reasoning`
+items are dropped from the fresh child's provider body, because no route can
+restore that ciphertext for a child without an owner. Provider response
+references and unrecognized tool history require the existing continuation
+checks.
 
 Native Codex memory extraction and consolidation use an owner separate from
 foreground work on the same session. Extraction uses the fresh, tool-free

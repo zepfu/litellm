@@ -80,6 +80,21 @@ def _resolve_supports_xhigh_reasoning_effort() -> Optional[Callable[..., bool]]:
             return None
     return _supports_xhigh_reasoning_effort
 
+
+def _session_affinity_mod():
+    """Lazy session_affinity import (safe under module rebinding)."""
+    import sys
+
+    mod = sys.modules.get(
+        "litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity"
+    )
+    if mod is not None:
+        return mod
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+        session_affinity as mod,
+    )
+    return mod
+
 # ---------------------------------------------------------------------------
 # Injected runtime seams (god-module / error_signals / classification / state)
 # ---------------------------------------------------------------------------
@@ -2228,6 +2243,63 @@ def _require_selection_alias_model(selection: dict[str, Any]) -> str:
     return alias_model
 
 
+def _strip_stock_fork_opaque_reasoning(
+    updated_body: dict[str, Any],
+    *,
+    selection: Mapping[str, Any],
+) -> None:
+    """Drop parent-only opaque reasoning from a verified stock fork body.
+
+    A fresh stock child inherits its parent's ``reasoning`` items, but no
+    route can restore that ciphertext for a child with no owner: the native
+    OpenAI guard rejects a foreign producer with
+    ``aawm_encrypted_reasoning_redispatch_required`` and the chat-completion
+    adapters silently drop the ciphertext into an empty user message.
+    Selection already proved this body is a portable fork and recorded the
+    reasoning indexes against the body it fingerprinted, so the strip is
+    gated on that same fingerprint to keep the provider body and the owner
+    reservation aligned.
+    """
+    indexes = selection.get("_stock_fork_opaque_reasoning_indexes") or ()
+    fingerprint = selection.get("_stock_fork_body_fingerprint")
+    if not indexes or fingerprint is None:
+        return
+    candidate = selection["candidate"]
+    alias_model = _require_selection_alias_model(dict(selection))
+    session_identity = selection.get("session_owner_identity")
+    sa = _session_affinity_mod()
+    input_items = updated_body.get("input")
+    # The fingerprint covers the inbound body before any alias metadata is
+    # composed, so the deep copy is still byte-identical at this point.
+    fingerprint_matches = fingerprint == sa.session_owner_body_fingerprint(
+        updated_body
+    )
+    stale = sorted(indexes, reverse=True)
+    valid = (
+        fingerprint_matches
+        and isinstance(input_items, list)
+        and all(
+            not isinstance(index, bool)
+            and isinstance(index, int)
+            and 0 <= index < len(input_items)
+            and isinstance(input_items[index], dict)
+            and input_items[index].get("type") == "reasoning"
+            and isinstance(input_items[index].get("encrypted_content"), str)
+            for index in indexes
+        )
+    )
+    if not valid:
+        sa.raise_session_owner_redispatch_required(
+            session_identity=session_identity,
+            alias_model=alias_model,
+            candidate=candidate,
+            failure_phase="session_owner_stock_fork_context_changed",
+            attempted_provider_call=False,
+        )
+    for index in stale:
+        del input_items[index]
+
+
 def _add_codex_auto_agent_alias_metadata(
     request_body: dict[str, Any],
     *,
@@ -2243,6 +2315,7 @@ def _add_codex_auto_agent_alias_metadata(
     alias_model = _require_selection_alias_model(selection)
     target_model = candidate["model"]
     updated_body = copy.deepcopy(request_body)
+    _strip_stock_fork_opaque_reasoning(updated_body, selection=selection)
     inbound_metadata = updated_body.get("litellm_metadata")
     if isinstance(inbound_metadata, dict):
         inbound_metadata.pop("codex_auto_agent_selected_account_display", None)
