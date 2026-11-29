@@ -393,6 +393,11 @@ _AAWM_ERROR_LOG_DEFAULT_CONTEXT_FIELDS = (
     "recommended_operator_action",
     "langfuse_support_string",
     "langfuse_sdk_background_ingestion_failure",
+    "langfuse_sdk_emitter",
+    "langfuse_sdk_emitter_line",
+    "langfuse_sdk_exception_type",
+    "langfuse_sdk_exception_frame",
+    "langfuse_sdk_exception_line",
     "langfuse_payload_size_state",
     "langfuse_total_size_bytes",
     "langfuse_max_event_size_bytes",
@@ -453,6 +458,15 @@ _AAWM_ERROR_LOG_CONTEXT_FIELDS = (
     _AAWM_ERROR_LOG_DEFAULT_CONTEXT_FIELDS
     + _AAWM_ERROR_LOG_CONTENT_BEARING_CONTEXT_FIELDS
 )
+_LANGFUSE_SUPPORT_STRING_PROVENANCE_FIELDS = frozenset(
+    {
+        "langfuse_sdk_emitter",
+        "langfuse_sdk_emitter_line",
+        "langfuse_sdk_exception_type",
+        "langfuse_sdk_exception_frame",
+        "langfuse_sdk_exception_line",
+    }
+)
 
 
 def _aawm_error_log_include_content_fields() -> bool:
@@ -484,8 +498,13 @@ def _build_aawm_error_log_fingerprint(
     traceback_text: Optional[str],
     context: Dict[str, Any],
 ) -> str:
+    fingerprint_context = {
+        field: value
+        for field, value in context.items()
+        if field not in _LANGFUSE_SUPPORT_STRING_PROVENANCE_FIELDS
+    }
     fingerprint_source = {
-        "context": context,
+        "context": fingerprint_context,
         "logger": logger_name,
         "level": level,
         "message": message,
@@ -1579,6 +1598,71 @@ def _is_langfuse_support_string_message(message: str) -> bool:
     return message == _LANGFUSE_SUPPORT_STRING
 
 
+def _bounded_langfuse_code_component(value: Any):
+    if not isinstance(value, str):
+        return None
+    safe_value = re.sub(r"[^A-Za-z0-9_.<>-]", "_", value[:96])
+    return safe_value or None
+
+
+def _add_langfuse_support_string_provenance(record: logging.LogRecord) -> None:
+    emitter_module = _bounded_langfuse_code_component(
+        getattr(record, "module", None)
+    )
+    emitter_function = _bounded_langfuse_code_component(
+        getattr(record, "funcName", None)
+    )
+    if emitter_module or emitter_function:
+        emitter = ".".join(
+            component
+            for component in (emitter_module, emitter_function)
+            if component
+        )
+        record.langfuse_sdk_emitter = emitter
+    if type(getattr(record, "lineno", None)) is int and 0 < record.lineno < 2**31:
+        record.langfuse_sdk_emitter_line = record.lineno
+
+    exc_info = getattr(record, "exc_info", None)
+    if (
+        not isinstance(exc_info, tuple)
+        or len(exc_info) < 2
+        or not isinstance(exc_info[1], BaseException)
+    ):
+        # Langfuse logs the support string inside except without exc_info.
+        exc_info = sys.exc_info()
+    exception = exc_info[1] if len(exc_info) > 1 else None
+    if not isinstance(exception, BaseException):
+        return
+
+    exception_type = _bounded_langfuse_code_component(type(exception).__name__)
+    if exception_type:
+        record.langfuse_sdk_exception_type = exception_type
+    exception_traceback = (
+        exc_info[2] if len(exc_info) > 2 and exc_info[2] else exception.__traceback__
+    )
+    # Capture only the nearest SDK frame; never retain traceback or frame locals.
+    for _ in range(64):
+        if exception_traceback is None:
+            break
+        traceback_frame = exception_traceback.tb_frame
+        module = traceback_frame.f_globals.get("__name__")
+        if isinstance(module, str) and (
+            module == "langfuse" or module.startswith("langfuse.")
+        ):
+            safe_module = _bounded_langfuse_code_component(module)
+            safe_function = _bounded_langfuse_code_component(
+                traceback_frame.f_code.co_name
+            )
+            if safe_module and safe_function:
+                record.langfuse_sdk_exception_frame = (
+                    f"{safe_module}.{safe_function}"
+                )
+                if 0 < exception_traceback.tb_lineno < 2**31:
+                    record.langfuse_sdk_exception_line = exception_traceback.tb_lineno
+            break
+        exception_traceback = exception_traceback.tb_next
+
+
 def _apply_langfuse_support_string_diagnostics(record: logging.LogRecord) -> None:
     if record.name != "langfuse":
         return
@@ -1602,6 +1686,7 @@ def _apply_langfuse_support_string_diagnostics(record: logging.LogRecord) -> Non
     setattr(record, "failure_kind", "degraded_langfuse_sdk_background_ingestion")
     setattr(record, "langfuse_support_string", True)
     setattr(record, "langfuse_sdk_background_ingestion_failure", True)
+    _add_langfuse_support_string_provenance(record)
     setattr(
         record,
         "langfuse_failure_class",

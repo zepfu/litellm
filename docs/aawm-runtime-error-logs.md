@@ -232,6 +232,9 @@ Practical `context` fields to inspect are:
 - `callback_phase`
 - `handler_branch`
 - `langfuse_failure_class`
+- `langfuse_sdk_emitter`, `langfuse_sdk_emitter_line`,
+  `langfuse_sdk_exception_type`, `langfuse_sdk_exception_frame`, and
+  `langfuse_sdk_exception_line`
 - `event_type`
 - `worker_timeout_seconds`
 - `queue_depth`
@@ -672,11 +675,21 @@ adds structured context for triage:
 - `callback_phase=sdk_background_ingestion_upload`
 - `langfuse_failure_class=langfuse_sdk_background_ingestion_upload_failure`
 - `failure_kind=degraded_langfuse_sdk_background_ingestion`
+- `langfuse_sdk_emitter` (`module.function`) and
+  `langfuse_sdk_emitter_line` identify the SDK log call site without file paths
+- when exception context is available, `langfuse_sdk_exception_type`,
+  `langfuse_sdk_exception_frame` (`module.function`), and
+  `langfuse_sdk_exception_line` identify the exception type and nearest SDK
+  frame
 - `langfuse_payload_size_state` when recent enqueue audit context is available
 - compact payload-size fields such as `langfuse_total_size_bytes`,
   `langfuse_max_event_size_bytes`, `langfuse_generation_id`, and
   `langfuse_call_type`
 - `recommended_operator_action` with an operator-facing diagnostic hint
+
+These provenance fields are bounded code labels and line numbers. They do not
+include exception text, file paths, raw traceback, locals, or payload. They are
+excluded from error fingerprints and support-string coalescing identity.
 
 Treat that class as telemetry-only degradation. Client requests should not fail
 because of this callback error. Check Langfuse web/worker/blob-storage logs near

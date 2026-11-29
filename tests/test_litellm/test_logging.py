@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+import types
 from typing import List
 
 import pytest
@@ -339,17 +340,35 @@ def test_aawm_error_log_includes_langfuse_support_string_context(tmp_path, monke
     record = logging.LogRecord(
         name="langfuse",
         level=logging.ERROR,
-        pathname="",
-        lineno=0,
+        pathname="/private/site-packages/langfuse/parse_error.py",
+        lineno=73,
         msg=_LANGFUSE_SUPPORT_STRING,
         args=(),
         exc_info=None,
+        func="handle_exception",
     )
-    handler.emit(record)
+    def handle_exception():
+        private_local = "private local sentinel"
+        assert private_local
+        raise ValueError("private exception sentinel")
+
+    sdk_frame = types.FunctionType(
+        handle_exception.__code__,
+        {"__name__": "langfuse.parse_error", "__builtins__": __builtins__},
+    )
+    try:
+        sdk_frame()
+    except ValueError:
+        # Match Langfuse's logger call inside an except block without exc_info.
+        handler.emit(record)
     handler.flush()
 
     error_log_path = tmp_path / "dev-error.jsonl"
-    error_record = json.loads(error_log_path.read_text().strip())
+    persisted_line = error_log_path.read_text().strip()
+    error_record = json.loads(persisted_line)
+    context = error_record["context"]
+    assert error_record["message"] == _LANGFUSE_SUPPORT_STRING
+    assert error_record["traceback"] is None
     assert error_record["context"]["source"] == "langfuse_sdk"
     assert error_record["context"]["callback_phase"] == "sdk_background_ingestion_upload"
     assert (
@@ -365,6 +384,16 @@ def test_aawm_error_log_includes_langfuse_support_string_context(tmp_path, monke
     assert error_record["context"]["trace_id"] == "trace-near"
     assert error_record["context"]["langfuse_generation_id"] == "generation-near"
     assert error_record["context"]["langfuse_total_size_bytes"] == 950_000
+    assert context["langfuse_sdk_emitter"] == "parse_error.handle_exception"
+    assert context["langfuse_sdk_emitter_line"] == 73
+    assert context["langfuse_sdk_exception_type"] == "ValueError"
+    assert context["langfuse_sdk_exception_frame"] == (
+        "langfuse.parse_error.handle_exception"
+    )
+    assert context["langfuse_sdk_exception_line"] > 0
+    assert "/private/site-packages" not in persisted_line
+    assert "private exception sentinel" not in persisted_line
+    assert "private local sentinel" not in persisted_line
 
 
 
@@ -407,6 +436,12 @@ def test_aawm_error_log_coalesces_duplicate_langfuse_support_string_rows(
         exc_info=None,
     )
     handler.emit(record)
+    # Provenance must not split a repeated support-string row's coalesce key.
+    record.langfuse_sdk_emitter = "worker.handle_exception"
+    record.langfuse_sdk_emitter_line = 91
+    record.langfuse_sdk_exception_type = "RuntimeError"
+    record.langfuse_sdk_exception_frame = "langfuse.worker.handle_exception"
+    record.langfuse_sdk_exception_line = 92
     handler.emit(record)
     handler.flush()
 
