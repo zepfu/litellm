@@ -321,9 +321,10 @@ Leave that variable unset on `litellm-dev` and production. When unset,
 - Alpha-only. `musel` / `muselt` are not this route.
 - Muse `--base-url` is origin-only. A base that already ends in `/v1`
   is a different join and is not the `musela` contract.
-- Tool execution (shell, filesystem, MCP) stays in the Muse client.
-  LiteLLM must not run those tools. Namespace tool bodies are forwarded
-  unmodified.
+- Tool execution (shell, filesystem, MCP) stays in the client; LiteLLM
+  does not run tools. Native Muse namespace tool bodies are forwarded
+  unchanged. Codex-to-Muse function schemas with optional properties
+  use `strict: false` while preserving `properties` and `required`.
 - Approvals are local Muse/MSP, not Meta HTTP.
 - The Harness v2 Spark 1.3 contributor smoke test uses
   `scripts/harnessv2/config/overlays/codex_muse_spark_contributor.yaml`.

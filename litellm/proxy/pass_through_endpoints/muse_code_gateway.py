@@ -389,6 +389,24 @@ def _flatten_muse_code_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return replaced if isinstance(replaced, dict) else flattened
 
 
+def _schema_has_optional_properties(value: Any) -> bool:
+    if isinstance(value, dict):
+        properties = value.get("properties")
+        if isinstance(properties, dict):
+            required = value.get("required")
+            required_names = (
+                {name for name in required if isinstance(name, str)}
+                if isinstance(required, list)
+                else set()
+            )
+            if any(name not in required_names for name in properties):
+                return True
+        return any(_schema_has_optional_properties(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_schema_has_optional_properties(item) for item in value)
+    return False
+
+
 _MUSE_CODE_SUPPORTED_INPUT_ITEM_TYPES: frozenset[str] = frozenset(
     {
         "message",
@@ -508,7 +526,17 @@ def _rewrite_muse_code_tool_schema(value: Any) -> Any:
         }
         parameters = rewritten.get("parameters")
         if isinstance(parameters, dict) and _schema_contains_ref(parameters):
-            rewritten["parameters"] = _flatten_muse_code_json_schema(parameters)
+            parameters = _flatten_muse_code_json_schema(parameters)
+            rewritten["parameters"] = parameters
+        # Meta strict mode requires every property in `required`; keep optional
+        # schema properties optional by using the function's non-strict mode.
+        if (
+            rewritten.get("type") == "function"
+            and rewritten.get("strict") is True
+            and isinstance(parameters, dict)
+            and _schema_has_optional_properties(parameters)
+        ):
+            rewritten["strict"] = False
         return rewritten
     if isinstance(value, list):
         return [_rewrite_muse_code_tool_schema(item) for item in value]
@@ -520,16 +548,18 @@ def _prepare_codex_muse_code_request_body(
     request_body: bytes,
     parsed_body: Optional[dict[str, Any]],
 ) -> bytes:
-    """Flatten Codex recursive tool JSON schemas for Meta. Muse TUI bodies stay intact."""
+    """Adapt Codex tool schemas for Meta; keep native Muse bodies intact."""
 
     if _is_muse_client_identity(request) or not parsed_body:
         return request_body
     rewritten = dict(parsed_body)
     changed = False
     tools = rewritten.get("tools")
-    if isinstance(tools, list) and _schema_contains_ref(tools):
-        rewritten["tools"] = _rewrite_muse_code_tool_schema(tools)
-        changed = True
+    if isinstance(tools, list):
+        rewritten_tools = _rewrite_muse_code_tool_schema(tools)
+        if rewritten_tools != tools:
+            rewritten["tools"] = rewritten_tools
+            changed = True
     inbound_input = rewritten.get("input")
     converted_input = _rewrite_muse_code_input(inbound_input)
     if converted_input != inbound_input:

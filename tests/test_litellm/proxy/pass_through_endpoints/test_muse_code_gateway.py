@@ -780,3 +780,87 @@ async def test_muse_candidate_upstream_400_does_not_copy_content_length(
     assert (exc.headers or {}).get("retry-after") == "2"
     assert (exc.headers or {}).get("x-request-id") == "muse-req-1"
     assert (exc.headers or {}).get("content-type") == "application/json"
+
+
+@pytest.mark.asyncio
+async def test_codex_muse_candidate_preserves_optional_tool_properties(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Request
+
+    tool = {
+        "type": "function",
+        "name": "search",
+        "strict": True,
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1},
+            },
+            "required": ["query"],
+        },
+    }
+    required_tool = {
+        "type": "function",
+        "name": "search_all_required",
+        "strict": True,
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    }
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            json={
+                "id": "resp_meta",
+                "model": "muse-spark-1.3-contributor",
+                "output": [],
+            },
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/openai_passthrough/v1/responses",
+            "raw_path": b"/openai_passthrough/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"user-agent", b"codex-cli/0.144.6"),
+            ],
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+        }
+    )
+
+    response = await muse_code_gateway.proxy_muse_code_responses_candidate(
+        request,
+        {
+            "model": "muse-spark-1.3-contributor",
+            "input": "hi",
+            "stream": False,
+            "tools": [tool, required_tool],
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(requests) == 1
+    forwarded_tools = json.loads(requests[0].content)["tools"]
+    assert forwarded_tools == [{**tool, "strict": False}, required_tool]
+    forwarded_tool = forwarded_tools[0]
+    assert forwarded_tool["parameters"]["required"] == ["query"]
