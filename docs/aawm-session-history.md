@@ -79,7 +79,9 @@ The object contains `version`, increasing `sequence`, `status`, UTC
 `started_at`/`updated_at`, `current_waits` (`type` and UTC `started_at`), cumulative
 closed `durations_ms`, and invocation `counts`. Status is `running`, `completed`,
 `failed`, `cancelled`, or `disconnected`; `completed` means the ASGI response
-finished, and provider content has its own outcome. A terminal snapshot includes
+finished, or a 2xx Responses stream delivered its `response.completed` or
+`response.done` terminal event before the client disconnected. Provider content
+has its own outcome. A terminal snapshot includes
 `response_status_code` when ASGI sent response headers. If alias selection
 fails, the terminal checkpoint includes the exception class and the deepest
 LiteLLM source location in `candidate_selection_failure`. A local Codex alias

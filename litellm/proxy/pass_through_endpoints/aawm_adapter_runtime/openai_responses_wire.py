@@ -1166,6 +1166,15 @@ class OpenAIResponsesStreamingResponse(StreamingResponse):
         super().__init__(content, **kwargs)
         self.wire_trace = wire_trace
         self._on_disposition = on_disposition
+        from litellm.integrations.aawm_session_history.waits import (
+            get_request_wait_call_id,
+            record_responses_terminal_delivery,
+        )
+
+        if get_request_wait_call_id() is not None:
+            wire_trace.register_post_finalization_callback(
+                record_responses_terminal_delivery
+            )
 
     async def listen_for_disconnect(self, receive: Any) -> None:
         while True:

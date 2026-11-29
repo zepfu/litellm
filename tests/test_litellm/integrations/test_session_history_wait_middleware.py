@@ -10,7 +10,6 @@ from litellm.integrations.aawm_session_history import writer
 from litellm.integrations.aawm_session_history.waits import (
     SessionHistoryWaitMiddleware,
     record_candidate_selection_failure,
-    record_responses_terminal_delivery,
 )
 from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
     OpenAIResponsesStreamingResponse,
@@ -106,7 +105,6 @@ async def test_disconnect_after_delivered_responses_terminal(
         chunks, trace = wrap_openai_responses_stream(
             source(), upstream_response=httpx.Response(200)
         )
-        trace.register_post_finalization_callback(record_responses_terminal_delivery)
         await OpenAIResponsesStreamingResponse(chunks, wire_trace=trace)(scope, receive, send)
 
     async def receive():
