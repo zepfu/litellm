@@ -1547,6 +1547,12 @@ async def test_codex_muse_outbound_headers_use_native_contract_and_keep_attribut
     assert "x-api-version" not in outbound
     assert outbound["x-tbh-session-id"] == session_id
     assert outbound["x-meta-ai-gateway-session-id"] == session_id
+    assert outbound["x-tbh-thread-id"] == session_id
+    assert outbound["x-tbh-agent-role"] == muse_code_gateway.MUSE_CODE_OUTBOUND_AGENT_ROLE
+    assert (
+        outbound["x-tbh-contributor-mode"]
+        == muse_code_gateway.MUSE_CODE_OUTBOUND_CONTRIBUTOR_MODE
+    )
     assert outbound["authorization"] == "Bearer muse-host-bearer"
     assert "litellm-virtual-key" not in outbound["authorization"]
     assert codex_user_agent not in outbound["user-agent"]

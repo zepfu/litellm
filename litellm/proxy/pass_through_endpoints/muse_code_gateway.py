@@ -110,6 +110,13 @@ _MUSE_CODE_INBOUND_CODEX_SESSION_HEADER_NAMES: tuple[str, ...] = (
     "session_id",
     "x-codex-session-id",
 )
+# Muse Code 1.4.25 ``POST /v1/responses`` also sends these. They are not
+# identity headers, but the successful native request includes them.
+MUSE_CODE_OUTBOUND_AGENT_ROLE = "main"
+MUSE_CODE_OUTBOUND_CONTRIBUTOR_MODE = "1"
+_MUSE_CODE_OUTBOUND_THREAD_HEADER = "x-tbh-thread-id"
+_MUSE_CODE_OUTBOUND_AGENT_ROLE_HEADER = "x-tbh-agent-role"
+_MUSE_CODE_OUTBOUND_CONTRIBUTOR_HEADER = "x-tbh-contributor-mode"
 _MUSE_CODE_FORWARDED_REQUEST_HEADERS: frozenset[str] = frozenset(
     {
         "authorization",
@@ -943,9 +950,15 @@ def _apply_muse_outbound_identity(
     if session_id:
         for name in _MUSE_CODE_SESSION_HEADER_NAMES:
             headers[name] = session_id
+        headers[_MUSE_CODE_OUTBOUND_THREAD_HEADER] = session_id
     else:
         for name in _MUSE_CODE_SESSION_HEADER_NAMES:
             headers.pop(name, None)
+        headers.pop(_MUSE_CODE_OUTBOUND_THREAD_HEADER, None)
+    headers[_MUSE_CODE_OUTBOUND_AGENT_ROLE_HEADER] = MUSE_CODE_OUTBOUND_AGENT_ROLE
+    headers[_MUSE_CODE_OUTBOUND_CONTRIBUTOR_HEADER] = (
+        MUSE_CODE_OUTBOUND_CONTRIBUTOR_MODE
+    )
 
 
 def _get_upstream_headers(request: Request) -> dict[str, str]:
