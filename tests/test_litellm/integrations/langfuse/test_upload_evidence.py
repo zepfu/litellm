@@ -1,4 +1,10 @@
 import json
+import logging
+import os
+import queue
+import sys
+import types
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -8,6 +14,125 @@ from packaging.version import Version
 
 import litellm
 from litellm.integrations.langfuse import langfuse as integration
+
+
+def test_pending_ingestion_backlog_sample_is_persisted_and_throttled(
+    tmp_path, monkeypatch
+):
+    from litellm._logging import AawmErrorLogFileHandler
+    from litellm.integrations.langfuse.upload_evidence import (
+        observe_langfuse_uploads,
+    )
+
+    class APIError(Exception):
+        pass
+
+    class APIErrors(Exception):
+        pass
+
+    langfuse_package = types.ModuleType("langfuse")
+    langfuse_package.__path__ = []
+    langfuse_request = types.ModuleType("langfuse.request")
+    langfuse_request.APIError = APIError
+    langfuse_request.APIErrors = APIErrors
+    monkeypatch.setitem(sys.modules, "langfuse", langfuse_package)
+    monkeypatch.setitem(sys.modules, "langfuse.request", langfuse_request)
+
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENABLED", "1")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENV", "dev")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_DIR", str(tmp_path))
+
+    def make_manager(*, pending_count, oldest_age_minutes):
+        ingestion_queue = queue.Queue(maxsize=3)
+        oldest_timestamp = (
+            datetime.now(timezone.utc) - timedelta(minutes=oldest_age_minutes)
+        ).isoformat()
+        for _ in range(pending_count):
+            ingestion_queue.put(
+                {
+                    "id": "private-event-id-marker",
+                    "input": "private-event-content-marker",
+                    "timestamp": oldest_timestamp,
+                },
+                block=False,
+            )
+
+        manager = SimpleNamespace(
+            _client=SimpleNamespace(
+                batch_post=lambda *_args, **_kwargs: httpx.Response(200)
+            ),
+            _enabled=True,
+            _ingestion_consumers=[],
+            _ingestion_queue=ingestion_queue,
+        )
+
+        def add_task(event):
+            if not manager._enabled:
+                return None
+            try:
+                event["timestamp"] = datetime.now(timezone.utc).isoformat()
+                manager._ingestion_queue.put(event, block=False)
+            except queue.Full:
+                return False
+            except Exception:
+                return False
+
+        manager.add_task = add_task
+        return manager
+
+    manager = make_manager(pending_count=1, oldest_age_minutes=5)
+    logger = logging.getLogger("langfuse")
+    monkeypatch.setattr(logger, "level", logging.ERROR)
+    monkeypatch.setattr(logger, "propagate", False)
+    handler = AawmErrorLogFileHandler()
+    logger.addHandler(handler)
+    try:
+        observe_langfuse_uploads(SimpleNamespace(task_manager=manager))
+
+        assert manager.add_task(
+            {"id": "private-event-id-marker-2", "input": "private-content-2"}
+        ) is None
+        assert manager.add_task(
+            {"id": "private-event-id-marker-3", "input": "private-content-3"}
+        ) is None
+        assert manager.add_task(
+            {"id": "private-event-id-marker-4", "input": "private-content-4"}
+        ) is False
+        other_manager = make_manager(pending_count=2, oldest_age_minutes=7)
+        observe_langfuse_uploads(SimpleNamespace(task_manager=other_manager))
+        assert other_manager.add_task(
+            {"id": "private-event-id-marker-5", "input": "private-content-5"}
+        ) is None
+        handler.flush()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    error_log_path = tmp_path / "dev-error.jsonl"
+    persisted_lines = error_log_path.read_text().splitlines()
+    assert len(persisted_lines) == 2
+    records = [json.loads(line) for line in persisted_lines]
+    first_context, second_context = [record["context"] for record in records]
+    assert first_context["source"] == "langfuse_sdk"
+    assert (
+        first_context["callback_phase"]
+        == "sdk_background_ingestion_queue_pending"
+    )
+    assert first_context["failure_kind"] == (
+        "degraded_langfuse_sdk_ingestion_backlog"
+    )
+    assert first_context["langfuse_ingestion_state"] == "pending_backlog_sample"
+    assert first_context["langfuse_ingestion_queue_depth"] == 2
+    assert first_context["langfuse_ingestion_oldest_age_seconds"] >= 299
+    assert second_context["langfuse_ingestion_queue_depth"] == 3
+    assert second_context["langfuse_ingestion_oldest_age_seconds"] >= 419
+    assert first_context["langfuse_process_pid"] == os.getpid()
+    assert second_context["langfuse_process_pid"] == os.getpid()
+    assert records[0]["fingerprint"] == records[1]["fingerprint"]
+    for persisted_line in persisted_lines:
+        assert "private-event-id-marker" not in persisted_line
+        assert "private-event-content-marker" not in persisted_line
+        assert "private-content-" not in persisted_line
 
 
 def test_sdk_ingestion_failure_and_recovery_share_batch_identity(caplog, monkeypatch):

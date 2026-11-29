@@ -414,6 +414,10 @@ _AAWM_ERROR_LOG_DEFAULT_CONTEXT_FIELDS = (
     "langfuse_upload_exception_type",
     "langfuse_upload_post_entered",
     "langfuse_upload_statuses",
+    "langfuse_ingestion_state",
+    "langfuse_ingestion_queue_depth",
+    "langfuse_ingestion_oldest_age_seconds",
+    "langfuse_process_pid",
     "aiohttp_owner_kind",
     "aiohttp_creation_site",
     "aiohttp_litellm_owns_session",
@@ -458,13 +462,17 @@ _AAWM_ERROR_LOG_CONTEXT_FIELDS = (
     _AAWM_ERROR_LOG_DEFAULT_CONTEXT_FIELDS
     + _AAWM_ERROR_LOG_CONTENT_BEARING_CONTEXT_FIELDS
 )
-_LANGFUSE_SUPPORT_STRING_PROVENANCE_FIELDS = frozenset(
+_AAWM_ERROR_LOG_FINGERPRINT_EXCLUDED_CONTEXT_FIELDS = frozenset(
     {
         "langfuse_sdk_emitter",
         "langfuse_sdk_emitter_line",
         "langfuse_sdk_exception_type",
         "langfuse_sdk_exception_frame",
         "langfuse_sdk_exception_line",
+        "langfuse_ingestion_state",
+        "langfuse_ingestion_queue_depth",
+        "langfuse_ingestion_oldest_age_seconds",
+        "langfuse_process_pid",
     }
 )
 
@@ -501,7 +509,7 @@ def _build_aawm_error_log_fingerprint(
     fingerprint_context = {
         field: value
         for field, value in context.items()
-        if field not in _LANGFUSE_SUPPORT_STRING_PROVENANCE_FIELDS
+        if field not in _AAWM_ERROR_LOG_FINGERPRINT_EXCLUDED_CONTEXT_FIELDS
     }
     fingerprint_source = {
         "context": fingerprint_context,

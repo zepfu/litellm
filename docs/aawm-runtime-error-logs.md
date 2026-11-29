@@ -70,6 +70,14 @@ The generic LiteLLM ERROR sink (`AawmErrorLogFileHandler` in
   records the exception class and whether the SDK entered `batch_post`.
   Batch IDs are available for events with recognized identifiers. Correlate
   the batch with downstream evidence to determine remote delivery.
+  For SDK v2 queue backlogs, a throttled `pending_backlog_sample` records queue
+  depth, age of the oldest pending item, and process PID after that item has
+  waited at least 60 seconds, at most once per minute per SDK instance. It
+  contains no event IDs or content and does not establish batch membership or
+  remote delivery. It does not change SDK enqueue, retry, acknowledgement, or
+  flush behavior. Queue snapshot fields remain in context but are excluded from
+  the error fingerprint so changing depth, age, or PID does not split the
+  failure-class identity.
 
 For example, the dev proxy writes `/app/.analysis/dev-error.jsonl` inside the
 container, mounted to this repo's `.analysis/dev-error.jsonl`. The matching
@@ -235,6 +243,8 @@ Practical `context` fields to inspect are:
 - `langfuse_sdk_emitter`, `langfuse_sdk_emitter_line`,
   `langfuse_sdk_exception_type`, `langfuse_sdk_exception_frame`, and
   `langfuse_sdk_exception_line`
+- `langfuse_ingestion_state`, `langfuse_ingestion_queue_depth`,
+  `langfuse_ingestion_oldest_age_seconds`, and `langfuse_process_pid`
 - `event_type`
 - `worker_timeout_seconds`
 - `queue_depth`
@@ -696,6 +706,10 @@ because of this callback error. Check Langfuse web/worker/blob-storage logs near
 the same timestamp and use `langfuse_payload_size_state` to distinguish
 near-limit, over-limit-before-enqueue, fit-failed-before-enqueue, and
 enqueued-but-sdk-failed cases.
+
+A `pending_backlog_sample` shows aggregate SDK queue state while timestamped
+items remain pending. It does not identify queue members or show whether those
+items later reached batch upload or remote storage.
 
 Repeated Langfuse SDK support-string rows with the same active error fingerprint
 and stable Langfuse context (trace/generation/payload-state fields) are

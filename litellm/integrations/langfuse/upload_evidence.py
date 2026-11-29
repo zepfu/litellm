@@ -4,14 +4,129 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
-from threading import local
+import time
+from datetime import datetime, timezone
+from threading import Lock, local
 from typing import Any, Callable
 
 import httpx
 
 _logger = logging.getLogger("langfuse")
 _event_id = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+_INGESTION_BACKLOG_MIN_AGE_SECONDS = 60
+_INGESTION_BACKLOG_SAMPLE_INTERVAL_SECONDS = 60
+_INGESTION_BACKLOG_VALUE_MAX = 2_147_483_647
+
+
+def _timestamp_epoch(value: Any) -> float | None:
+    if isinstance(value, datetime):
+        timestamp = value
+    elif isinstance(value, str):
+        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            timestamp = datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    try:
+        return timestamp.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _pending_ingestion_metrics(ingestion_queue: Any) -> dict[str, int] | None:
+    try:
+        with ingestion_queue.mutex:
+            pending = ingestion_queue.queue
+            queue_depth = len(pending)
+            oldest_event = pending[0] if queue_depth else None
+            oldest_timestamp = (
+                oldest_event.get("timestamp")
+                if isinstance(oldest_event, dict)
+                else None
+            )
+    except Exception:
+        return None
+
+    oldest_epoch = _timestamp_epoch(oldest_timestamp)
+    if queue_depth <= 0 or oldest_epoch is None:
+        return None
+
+    oldest_age_seconds = min(
+        _INGESTION_BACKLOG_VALUE_MAX,
+        max(0, int(time.time() - oldest_epoch)),
+    )
+    if oldest_age_seconds < _INGESTION_BACKLOG_MIN_AGE_SECONDS:
+        return None
+
+    return {
+        "langfuse_ingestion_queue_depth": min(
+            _INGESTION_BACKLOG_VALUE_MAX, queue_depth
+        ),
+        "langfuse_ingestion_oldest_age_seconds": oldest_age_seconds,
+    }
+
+
+def _observe_pending_ingestion_backlog(manager: Any) -> None:
+    """Record throttled, content-free snapshots of old pending SDK queue work."""
+    try:
+        ingestion_queue = manager._ingestion_queue
+        queue_put = ingestion_queue.put
+    except AttributeError:
+        return
+
+    sample_state: dict[str, float | None] = {"last_sample_at": None}
+    sample_lock = Lock()
+
+    def record_pending_backlog() -> None:
+        metrics = _pending_ingestion_metrics(ingestion_queue)
+        if metrics is None:
+            return
+
+        now = time.monotonic()
+        with sample_lock:
+            last_sample_at = sample_state["last_sample_at"]
+            if (
+                last_sample_at is not None
+                and now - last_sample_at < _INGESTION_BACKLOG_SAMPLE_INTERVAL_SECONDS
+            ):
+                return
+            sample_state["last_sample_at"] = now
+
+        _logger.error(
+            "Langfuse SDK ingestion queue has a pending backlog",
+            extra={
+                "source": "langfuse_sdk",
+                "callback_name": "langfuse",
+                "callback_phase": "sdk_background_ingestion_queue_pending",
+                "langfuse_failure_class": "langfuse_sdk_pending_ingestion_backlog",
+                "failure_kind": "degraded_langfuse_sdk_ingestion_backlog",
+                "langfuse_ingestion_state": "pending_backlog_sample",
+                "langfuse_process_pid": os.getpid(),
+                **metrics,
+            },
+        )
+
+    def observed_put(*args: Any, **kwargs: Any) -> Any:
+        result = queue_put(*args, **kwargs)
+        try:
+            record_pending_backlog()
+        except Exception:
+            # Evidence capture must not change the SDK's enqueue result.
+            pass
+        return result
+
+    try:
+        ingestion_queue.put = observed_put
+    except Exception:
+        # Keep the SDK path unchanged when its queue cannot be observed.
+        pass
 
 
 def _batch_evidence(batch: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -140,3 +255,5 @@ def observe_langfuse_uploads(sdk: Any) -> None:
         upload_batch = getattr(consumer, "_upload_batch", None)
         if callable(upload_batch):
             consumer._upload_batch = _observe_terminal_batch(upload_batch, worker)
+
+    _observe_pending_ingestion_backlog(manager)
