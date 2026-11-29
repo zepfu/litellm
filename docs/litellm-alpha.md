@@ -313,7 +313,9 @@ tool adaptation stays on and native forwarding stays unchanged. At the
 outbound HTTP boundary the gateway replaces Codex `User-Agent` and
 `x-client-id` with the native contract (`muse-build/…` and `tbh:exec`),
 omits `x-api-version`, and copies the inbound `session_id` onto both
-native session headers. The original Codex user agent, client id, and
+native session headers plus `x-tbh-thread-id`. It also sends
+`x-tbh-agent-role: main` and `x-tbh-contributor-mode: 1`, matching the
+Muse Code 1.4.25 responses capture. The original Codex user agent, client id, and
 `originator` stay on the internal attribution path and are not sent to
 Meta. Direct catalog-model calls and managed alias candidates share
 that gateway. Another Muse alias is configuration only.
