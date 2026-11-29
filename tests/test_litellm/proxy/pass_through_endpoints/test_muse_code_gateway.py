@@ -783,44 +783,93 @@ async def test_muse_candidate_upstream_400_does_not_copy_content_length(
 
 
 @pytest.mark.asyncio
-async def test_codex_muse_candidate_preserves_optional_tool_properties(
+async def test_codex_muse_candidate_adapts_stock_tool_search_and_continuation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fastapi import Request
 
-    tool = {
+    function_tool = {
         "type": "function",
-        "name": "search",
-        "strict": True,
+        "name": "read_file",
         "parameters": {
             "type": "object",
-            "additionalProperties": False,
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    }
+    tool_search = {
+        "type": "tool_search",
+        "execution": "client",
+        "description": "Search deferred tool definitions.",
+        "parameters": {
+            "type": "object",
             "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1},
+                "query": {
+                    "type": "string",
+                    "description": "Search query for deferred tools.",
+                },
+                "limit": {
+                    "type": "number",
+                    "description": "Maximum number of tools to return. Defaults to 8.",
+                },
             },
             "required": ["query"],
+            "additionalProperties": False,
         },
     }
-    required_tool = {
-        "type": "function",
-        "name": "search_all_required",
-        "strict": True,
-        "parameters": {
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"],
-        },
+    namespace_tool = {
+        "type": "namespace",
+        "name": "apps",
+        "tools": [
+            {
+                "type": "function",
+                "name": "list_events",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                },
+            }
+        ],
     }
+    search_call = {
+        "type": "tool_search_call",
+        "id": "ts_1",
+        "call_id": "call_tool_search_1",
+        "execution": "client",
+        "arguments": {"query": "calendar tools", "limit": None},
+    }
+    search_output = {
+        "type": "tool_search_output",
+        "id": "ts_2",
+        "call_id": "call_tool_search_1",
+        "status": "completed",
+        "execution": "client",
+        "tools": [
+            {
+                "type": "function",
+                "name": "create_event",
+                "namespace": "calendar",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}},
+                    "required": ["title"],
+                },
+            }
+        ],
+    }
+    provider_response = {
+        "id": "resp_meta_tool_search",
+        "model": "muse-spark-1.3-contributor",
+        "output": [search_call],
+    }
+    provider_response_body = json.dumps(provider_response).encode("utf-8")
     requests = _set_upstream(
         monkeypatch,
         lambda request: httpx.Response(
             200,
-            json={
-                "id": "resp_meta",
-                "model": "muse-spark-1.3-contributor",
-                "output": [],
-            },
+            content=provider_response_body,
+            headers={"content-type": "application/json"},
             request=request,
         ),
     )
@@ -852,15 +901,24 @@ async def test_codex_muse_candidate_preserves_optional_tool_properties(
         request,
         {
             "model": "muse-spark-1.3-contributor",
-            "input": "hi",
+            "input": [search_call, search_output],
+            "previous_response_id": "resp_meta_tool_search",
             "stream": False,
-            "tools": [tool, required_tool],
+            "tools": [function_tool, tool_search, namespace_tool],
         },
     )
 
     assert response.status_code == 200
+    assert response.body == provider_response_body
     assert len(requests) == 1
-    forwarded_tools = json.loads(requests[0].content)["tools"]
-    assert forwarded_tools == [{**tool, "strict": False}, required_tool]
-    forwarded_tool = forwarded_tools[0]
-    assert forwarded_tool["parameters"]["required"] == ["query"]
+    forwarded = json.loads(requests[0].content)
+    forwarded_search = json.loads(json.dumps(tool_search))
+    forwarded_search["parameters"]["properties"]["limit"]["type"] = [
+        "number",
+        "null",
+    ]
+    forwarded_search["parameters"]["required"].append("limit")
+    assert forwarded["tools"] == [function_tool, forwarded_search, namespace_tool]
+    assert "strict" not in forwarded["tools"][1]
+    assert forwarded["input"] == [search_call, search_output]
+    assert forwarded["previous_response_id"] == "resp_meta_tool_search"

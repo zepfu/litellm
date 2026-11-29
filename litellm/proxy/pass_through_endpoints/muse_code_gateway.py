@@ -389,24 +389,6 @@ def _flatten_muse_code_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return replaced if isinstance(replaced, dict) else flattened
 
 
-def _schema_has_optional_properties(value: Any) -> bool:
-    if isinstance(value, dict):
-        properties = value.get("properties")
-        if isinstance(properties, dict):
-            required = value.get("required")
-            required_names = (
-                {name for name in required if isinstance(name, str)}
-                if isinstance(required, list)
-                else set()
-            )
-            if any(name not in required_names for name in properties):
-                return True
-        return any(_schema_has_optional_properties(item) for item in value.values())
-    if isinstance(value, list):
-        return any(_schema_has_optional_properties(item) for item in value)
-    return False
-
-
 _MUSE_CODE_SUPPORTED_INPUT_ITEM_TYPES: frozenset[str] = frozenset(
     {
         "message",
@@ -414,6 +396,8 @@ _MUSE_CODE_SUPPORTED_INPUT_ITEM_TYPES: frozenset[str] = frozenset(
         "function_call_output",
         "reasoning",
         "item_reference",
+        "tool_search_call",
+        "tool_search_output",
     }
 )
 _MUSE_CODE_SUPPORTED_CONTENT_TYPES: frozenset[str] = frozenset(
@@ -528,15 +512,32 @@ def _rewrite_muse_code_tool_schema(value: Any) -> Any:
         if isinstance(parameters, dict) and _schema_contains_ref(parameters):
             parameters = _flatten_muse_code_json_schema(parameters)
             rewritten["parameters"] = parameters
-        # Meta strict mode requires every property in `required`; keep optional
-        # schema properties optional by using the function's non-strict mode.
         if (
-            rewritten.get("type") == "function"
-            and rewritten.get("strict") is True
+            rewritten.get("type") == "tool_search"
             and isinstance(parameters, dict)
-            and _schema_has_optional_properties(parameters)
         ):
-            rewritten["strict"] = False
+            properties = parameters.get("properties")
+            limit_schema = (
+                properties.get("limit") if isinstance(properties, dict) else None
+            )
+            required = parameters.get("required")
+            if (
+                isinstance(properties, dict)
+                and isinstance(limit_schema, dict)
+                and limit_schema.get("type") == "number"
+                and isinstance(required, list)
+                and "limit" not in required
+            ):
+                updated_properties = dict(properties)
+                updated_properties["limit"] = {
+                    **limit_schema,
+                    "type": ["number", "null"],
+                }
+                rewritten["parameters"] = {
+                    **parameters,
+                    "properties": updated_properties,
+                    "required": [*required, "limit"],
+                }
         return rewritten
     if isinstance(value, list):
         return [_rewrite_muse_code_tool_schema(item) for item in value]
