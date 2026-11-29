@@ -2347,14 +2347,15 @@ class TestCFG029NonstreamRouteIdentityRequestBody:
         call_kwargs = self._kimi_call_kwargs(prepared_request_body)
         call_kwargs["client_requested_stream"] = True
         with unittest.mock.patch(
-            "litellm.responses.litellm_completion_transformation.streaming_iterator.LiteLLMCompletionStreamingIterator",
+            "litellm.llms.kimi_code.adapters.responses_streaming.KimiCodexResponsesStreamingIterator",
             return_value=MagicMock(name="kimi_iterator"),
-        ):
+        ) as kimi_iterator:
             result = await host["_perform_codex_kimi_chat_completions_adapter_call"](
                 **call_kwargs
             )
 
         assert result == "STREAM_RESPONSE"
+        kimi_iterator.assert_called_once()
         sse = host["_responses_sse_from_iterator"]
         sse.assert_called_once()
         assert sse.call_args.kwargs["request_body"] is prepared_request_body

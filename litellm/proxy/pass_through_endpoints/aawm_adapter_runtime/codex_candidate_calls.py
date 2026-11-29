@@ -10339,8 +10339,8 @@ async def _perform_codex_kimi_chat_completions_adapter_call(
     upstream_model: str,
 ) -> Response:
     """Execute Kimi chat completions and reuse the standard Responses wrapper."""
-    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
-        LiteLLMCompletionStreamingIterator,
+    from litellm.llms.kimi_code.adapters.responses_streaming import (
+        KimiCodexResponsesStreamingIterator,
     )
     from litellm.responses.litellm_completion_transformation.transformation import (
         LiteLLMCompletionResponsesConfig,
@@ -10388,7 +10388,7 @@ async def _perform_codex_kimi_chat_completions_adapter_call(
     if client_requested_stream:
         return StreamingResponse(
             _responses_sse_from_iterator(
-                LiteLLMCompletionStreamingIterator(
+                KimiCodexResponsesStreamingIterator(
                     model=upstream_model,
                     litellm_custom_stream_wrapper=completion_response,
                     request_input=request_input,

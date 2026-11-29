@@ -1149,6 +1149,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         # instead of converting them into a synthetic successful completion.
         return self.custom_llm_provider == "cohere"
 
+    def _should_emit_pending_tool_events(self) -> bool:
+        return True
+
     def _fallback_terminal_response_event(self) -> ResponseCompletedEvent:
         response_data = self._default_response_created_event_data()
         response_data["status"] = "completed"
@@ -1324,7 +1327,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         self._pending_response_events.pop(0)
                     )
                 # Emit any pending tool events before reading a new chunk
-                if self._pending_tool_events:
+                if self._pending_tool_events and self._should_emit_pending_tool_events():
                     return self._record_response_stream_event(
                         self._pending_tool_events.pop(0)
                     )
@@ -1407,7 +1410,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         self._pending_response_events.pop(0)
                     )
                 # Emit any pending tool events before reading a new chunk
-                if self._pending_tool_events:
+                if self._pending_tool_events and self._should_emit_pending_tool_events():
                     return self._record_response_stream_event(
                         self._pending_tool_events.pop(0)
                     )
