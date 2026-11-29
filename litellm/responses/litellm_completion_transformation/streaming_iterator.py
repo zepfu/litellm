@@ -1152,6 +1152,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _should_emit_pending_tool_events(self) -> bool:
         return True
 
+    def _should_emit_pending_tool_events_before_default_done_events(self) -> bool:
+        return True
+
     def _fallback_terminal_response_event(self) -> ResponseCompletedEvent:
         response_data = self._default_response_created_event_data()
         response_data["status"] = "completed"
@@ -1185,14 +1188,20 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             elif not isinstance(self.litellm_model_response, ModelResponse):
                 self.litellm_model_response = self._minimal_terminal_model_response()
         if isinstance(self.litellm_model_response, ModelResponse):
-            # If tool calls exist, emit tool events before finishing/response.completed.
+            # Queue any final tool events before closing the response items.
             self._queue_final_tool_call_done_events(self.litellm_model_response)
-            if self._pending_tool_events:
+            if (
+                self._pending_tool_events
+                and self._should_emit_pending_tool_events_before_default_done_events()
+            ):
                 return self._pending_tool_events.pop(0)
 
             done_event = self.return_default_done_events(self.litellm_model_response)
             if done_event:
                 return done_event
+
+            if self._pending_tool_events:
+                return self._pending_tool_events.pop(0)
 
             self.finished = self.is_stream_finished()
             response_completed_event = self._emit_response_completed_event(

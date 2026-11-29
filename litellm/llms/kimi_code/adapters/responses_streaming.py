@@ -20,9 +20,15 @@ class KimiCodexResponsesStreamingIterator(LiteLLMCompletionStreamingIterator):
         self._kimi_tool_name_by_call_id: dict[str, str] = {}
         self._kimi_provider_id_by_call_id: dict[str, str] = {}
         self._kimi_deferred_call_ids: set[str] = set()
+        self._kimi_terminal_message_done_pending = False
 
     def _should_emit_pending_tool_events(self) -> bool:
+        if self._kimi_terminal_message_done_pending:
+            return self.sent_output_item_done_event
         return self._kimi_codex_text_seen
+
+    def _should_emit_pending_tool_events_before_default_done_events(self) -> bool:
+        return not self._message_output_item_added
 
     def _reindex_kimi_tool_events(self, *, first_index: int) -> None:
         call_ids = sorted(
@@ -148,6 +154,8 @@ class KimiCodexResponsesStreamingIterator(LiteLLMCompletionStreamingIterator):
     def _queue_final_tool_call_done_events(self, litellm_complete_object) -> None:
         self._materialize_kimi_tool_events()
         super()._queue_final_tool_call_done_events(litellm_complete_object)
+        if self._message_output_item_added:
+            self._kimi_terminal_message_done_pending = True
 
     @staticmethod
     def _component_chunk(
@@ -188,9 +196,10 @@ class KimiCodexResponsesStreamingIterator(LiteLLMCompletionStreamingIterator):
         if has_text:
             self._reserve_kimi_message_index()
             self._kimi_codex_text_seen = True
-            super()._ensure_output_item_for_chunk(
-                self._component_chunk(chunk, "text")
-            )
+            if not has_reasoning:
+                super()._ensure_output_item_for_chunk(
+                    self._component_chunk(chunk, "text")
+                )
         elif not has_reasoning:
             super()._ensure_output_item_for_chunk(chunk)
 
@@ -250,6 +259,10 @@ class KimiCodexResponsesStreamingIterator(LiteLLMCompletionStreamingIterator):
             return None
 
         for component in components:
+            if component == "text" and "reasoning" in components:
+                super()._ensure_output_item_for_chunk(
+                    self._component_chunk(chunk, "text")
+                )
             event = super()._transform_chat_completion_chunk_to_response_api_chunk(
                 self._component_chunk(chunk, component)
             )
@@ -272,6 +285,7 @@ class KimiCodexResponsesStreamingIterator(LiteLLMCompletionStreamingIterator):
         self._kimi_tool_name_by_call_id.clear()
         self._kimi_provider_id_by_call_id.clear()
         self._kimi_deferred_call_ids.clear()
+        self._kimi_terminal_message_done_pending = False
         self.collected_chat_completion_chunks.clear()
         self._accumulated_reasoning_content_parts.clear()
         self._kimi_codex_text_seen = False
@@ -282,7 +296,7 @@ class KimiCodexResponsesStreamingIterator(LiteLLMCompletionStreamingIterator):
         except StopAsyncIteration:
             raise
         except BaseException:
-            await self.aclose()
+            self._clear_kimi_pending_events()
             raise
 
     def __next__(self):
@@ -296,12 +310,9 @@ class KimiCodexResponsesStreamingIterator(LiteLLMCompletionStreamingIterator):
             if callable(close):
                 try:
                     close()
-                except Exception:
+                except BaseException:
                     pass
             raise
 
     async def aclose(self) -> None:
         self._clear_kimi_pending_events()
-        close = getattr(self.litellm_custom_stream_wrapper, "aclose", None)
-        if callable(close):
-            await close()
