@@ -130,6 +130,26 @@ def _set_upstream(
     return requests
 
 
+def _capture_muse_success_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[Any, Any, Any, Any]]:
+    from litellm.integrations.aawm_agent_identity import (
+        aawm_agent_identity_instance,
+    )
+
+    records: list[tuple[Any, Any, Any, Any]] = []
+
+    async def capture(kwargs: Any, result: Any, start_time: Any, end_time: Any) -> None:
+        records.append((kwargs, result, start_time, end_time))
+
+    monkeypatch.setattr(
+        aawm_agent_identity_instance,
+        "async_log_success_event",
+        capture,
+    )
+    return records
+
+
 def _muse_responses_payload(*, stream: bool = True) -> dict[str, Any]:
     return {
         "model": "muse-spark-1.3-contributor",
@@ -538,13 +558,37 @@ async def test_codex_muse_gateway_ingress_adapts_and_restores_apply_patch(
 def test_muse_responses_preserves_raw_sse_bytes_including_done(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    captured = _capture_muse_success_callback(monkeypatch)
+    terminal_response = {
+        "id": "resp_muse_native_usage",
+        "object": "response",
+        "status": "completed",
+        "model": "muse-spark-1.3-contributor",
+        "usage": {
+            "input_tokens": 21976,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 29,
+            "total_tokens": 22005,
+        },
+    }
     raw_sse = (
         b"event: response.created\n"
         b'data: {"type":"response.created","sequence_number":0}\n\n'
         b"event: response.in_progress\n"
         b'data: {"type":"response.in_progress","sequence_number":1}\n\n'
         b"event: response.completed\n"
-        b'data: {"type":"response.completed","sequence_number":2}\n\n'
+        + b"data: "
+        + json.dumps(
+            {
+                "type": "response.completed",
+                "sequence_number": 2,
+                "response": terminal_response,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n\n"
+        b"event: response.subscription_usage\n"
+        b'data: {"type":"response.subscription_usage","subscription":{"remaining":1}}\n\n'
         b"data: [DONE]\n\n"
     )
     _set_upstream(
@@ -574,6 +618,78 @@ def test_muse_responses_preserves_raw_sse_bytes_including_done(
     assert response.content.index(b"response.completed") < response.content.index(
         b"[DONE]"
     )
+    assert len(captured) == 1
+    kwargs, result, start_time, end_time = captured[0]
+    assert kwargs["model"] == "muse-spark-1.3-contributor"
+    assert kwargs["custom_llm_provider"] == "muse_code"
+    assert kwargs["litellm_params"]["metadata"]["session_id"] == (
+        "11111111-1111-1111-1111-111111111111"
+    )
+    assert kwargs["litellm_params"]["metadata"]["muse_code_response_id"] == (
+        "resp_muse_native_usage"
+    )
+    assert "passthrough_logging_payload" not in kwargs
+    assert result["usage"] == terminal_response["usage"]
+    assert start_time <= end_time
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+    history_record = _build_session_history_record(
+        kwargs=kwargs,
+        result=result,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert history_record is not None
+    assert history_record["session_id"] == "11111111-1111-1111-1111-111111111111"
+    assert history_record["provider"] == "muse_code"
+    assert history_record["model"] == "muse-spark-1.3-contributor"
+    assert history_record["input_tokens"] == 21976
+    assert history_record["cache_read_input_tokens"] == 0
+    assert history_record["output_tokens"] == 29
+
+
+def test_muse_responses_incomplete_native_stream_does_not_record_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_muse_success_callback(monkeypatch)
+    incomplete_response = {
+        "id": "resp_muse_native_incomplete",
+        "object": "response",
+        "status": "incomplete",
+        "model": "muse-spark-1.3-contributor",
+        "usage": {"input_tokens": 100, "output_tokens": 5},
+    }
+    raw_sse = (
+        b"event: response.incomplete\n"
+        b"data: "
+        + json.dumps(
+            {"type": "response.incomplete", "response": incomplete_response},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n\n"
+        b"data: [DONE]\n\n"
+    )
+    _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_RawAsyncByteStream((raw_sse,)),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        ),
+    )
+
+    response = _request(
+        _app(),
+        "POST",
+        "/responses",
+        content=_muse_responses_body(),
+        headers=_muse_identity_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw_sse
+    assert captured == []
 
 
 def test_muse_responses_stream_read_failure_is_logged_without_asgi_exception(
@@ -581,6 +697,7 @@ def test_muse_responses_stream_read_failure_is_logged_without_asgi_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     caplog.set_level(logging.ERROR, logger=verbose_proxy_logger.name)
+    captured = _capture_muse_success_callback(monkeypatch)
     _set_upstream(
         monkeypatch,
         lambda request: httpx.Response(
@@ -601,6 +718,7 @@ def test_muse_responses_stream_read_failure_is_logged_without_asgi_exception(
 
     assert response.status_code == 200
     assert b"response.created" in response.content
+    assert captured == []
     error_records = [
         record
         for record in caplog.records

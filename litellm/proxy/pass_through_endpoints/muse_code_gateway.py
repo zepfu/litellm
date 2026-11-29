@@ -19,7 +19,9 @@ Muse TUI/exec traffic forwards the client's Meta ``Authorization: Bearer``.
 Codex traffic that only names a Muse catalog id uses the host Muse auth file
 when the inbound Bearer is a LiteLLM key. Catalog and call bodies are not
 rewritten onto LiteLLM aliases. Observability is a side channel
-(``route_family=muse_code``) and never persists credentials.
+(``route_family=muse_code``) and never persists credentials. A successful
+native Muse CLI SSE response also sends only terminal usage and request,
+session, and model identity through AawmAgentIdentity session history.
 
 When the facade is disabled, ``GET /muse-code/models`` is unregistered and
 ``POST /responses`` stays on the stock LiteLLM handler.
@@ -30,7 +32,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import fastapi
@@ -132,6 +136,205 @@ class _GatewayRequestPayload(dict[str, object]):
 
 class _GatewayRouteKwargs(dict[str, object]):
     pass
+
+
+class _NativeMuseUsageObserver:
+    """Retain only a bounded terminal usage event from an unchanged SSE body."""
+
+    def __init__(self) -> None:
+        self._buffer = b""
+        self._done_seen = False
+        self._invalid = False
+        self._terminal: Optional[dict[str, Any]] = None
+
+    def _invalidate(self) -> None:
+        self._invalid = True
+        self._buffer = b""
+        self._terminal = None
+
+    def _observe_block(self, block: bytes) -> None:
+        event_type, payload, saw_done, malformed = _parse_sse_block(block)
+        if malformed:
+            self._invalidate()
+            return
+        if saw_done:
+            if self._terminal is None or self._done_seen:
+                self._invalidate()
+            else:
+                self._done_seen = True
+            return
+        if self._done_seen and (event_type is not None or payload is not None):
+            self._invalidate()
+            return
+        if event_type in {"response.failed", "response.incomplete"}:
+            self._invalidate()
+            return
+        if self._terminal is not None:
+            if (
+                event_type == "response.subscription_usage"
+                and isinstance(payload, dict)
+                and payload.get("type") == "response.subscription_usage"
+                and isinstance(payload.get("subscription"), dict)
+                and payload.keys() <= {"type", "subscription"}
+            ):
+                return
+            if event_type is not None or payload is not None:
+                self._invalidate()
+            return
+        if event_type != "response.completed":
+            return
+        response = payload.get("response") if isinstance(payload, dict) else None
+        if not isinstance(response, dict) or response.get("status") != "completed":
+            self._invalidate()
+            return
+        usage = response.get("usage")
+        if not isinstance(usage, dict) or any(
+            isinstance(usage.get(key), bool)
+            or not isinstance(usage.get(key), int)
+            or usage[key] < 0
+            for key in ("input_tokens", "output_tokens")
+        ):
+            self._invalidate()
+            return
+        self._terminal = {
+            "usage": dict(usage),
+            "response_id": response.get("id"),
+            "response_model": response.get("model"),
+        }
+
+    def feed(self, chunk: bytes) -> None:
+        if self._invalid:
+            return
+        if (
+            not isinstance(chunk, bytes)
+            or len(chunk) > _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES
+        ):
+            self._invalidate()
+            return
+        blocks, remainder = _split_sse_blocks(self._buffer + chunk)
+        self._buffer = remainder
+        for block in blocks:
+            if len(block) > _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES:
+                self._invalidate()
+                return
+            self._observe_block(block)
+            if self._invalid:
+                return
+        if len(self._buffer) > _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES:
+            self._invalidate()
+
+    def finish(self) -> Optional[dict[str, Any]]:
+        if self._invalid:
+            return None
+        if self._buffer:
+            if len(self._buffer) > _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES:
+                self._invalidate()
+            else:
+                self._observe_block(self._buffer)
+        if self._invalid:
+            return None
+        return self._terminal
+
+
+def _bounded_native_identity(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 256:
+        return None
+    return cleaned
+
+
+def _build_native_muse_session_history_kwargs(
+    *,
+    request: Request,
+    request_payload: _GatewayRequestPayload,
+    terminal: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    session_id = _bounded_native_identity(_muse_code_session_id(request))
+    model = _bounded_native_identity(request_payload.get("model"))
+    if not session_id or not model or model == "muse_code/unknown":
+        return None
+
+    request_id = _bounded_native_identity(_header_value(request, "x-request-id"))
+    call_id = _bounded_native_identity(_header_value(request, "x-litellm-call-id"))
+    if call_id is None:
+        call_id = request_id or str(uuid.uuid4())
+    tags = ["route:muse_code", "muse-code", "muse-native-cli"]
+    metadata: dict[str, Any] = {
+        "custom_llm_provider": "muse_code",
+        "route_family": MUSE_CODE_ROUTE_FAMILY,
+        "passthrough_route_family": MUSE_CODE_ROUTE_FAMILY,
+        "aawm_passthrough_endpoint_type": MUSE_CODE_ROUTE_FAMILY,
+        "session_id": session_id,
+        "muse_code_session_id": session_id,
+        "muse_code_request_id": request_id,
+        "muse_code_response_id": _bounded_native_identity(
+            terminal.get("response_id")
+        ),
+        "muse_code_response_model": _bounded_native_identity(
+            terminal.get("response_model")
+        ),
+        "tags": tags,
+    }
+    return {
+        "model": model,
+        "custom_llm_provider": "muse_code",
+        "call_type": "pass_through_endpoint",
+        "litellm_call_id": call_id,
+        "litellm_params": {
+            "custom_llm_provider": "muse_code",
+            "metadata": metadata,
+        },
+        "standard_logging_object": {
+            "metadata": dict(metadata),
+            "request_tags": tags,
+            "session_id": session_id,
+            "custom_llm_provider": "muse_code",
+        },
+    }
+
+
+async def _record_native_muse_session_history_success(
+    *,
+    request: Request,
+    request_payload: _GatewayRequestPayload,
+    terminal: dict[str, Any],
+    start_time: datetime,
+    end_time: datetime,
+) -> None:
+    kwargs = _build_native_muse_session_history_kwargs(
+        request=request,
+        request_payload=request_payload,
+        terminal=terminal,
+    )
+    if kwargs is None:
+        return
+    response_model = _bounded_native_identity(terminal.get("response_model"))
+    result = {
+        "id": _bounded_native_identity(terminal.get("response_id"))
+        or kwargs["litellm_call_id"],
+        "object": "response",
+        "status": "completed",
+        "model": response_model or kwargs["model"],
+        "usage": terminal["usage"],
+    }
+    try:
+        from litellm.integrations.aawm_agent_identity import (
+            aawm_agent_identity_instance,
+        )
+
+        await aawm_agent_identity_instance.async_log_success_event(
+            kwargs,
+            result,
+            start_time,
+            end_time,
+        )
+    except Exception as exc:
+        verbose_proxy_logger.warning(
+            "Muse Code native session-history success callback failed (%s)",
+            type(exc).__name__,
+        )
 
 
 def is_muse_code_facade_enabled() -> bool:
@@ -932,8 +1135,13 @@ async def _stream_response(
     session_id: str,
     provider_bound_body: Optional[dict[str, Any]] = None,
     alias_subscription_snapshots: Optional[list[dict[str, Any]]] = None,
+    capture_native_usage: bool = False,
 ) -> AsyncIterator[bytes]:
     body_iterator: Any = response.aiter_raw()
+    usage_observer = (
+        _NativeMuseUsageObserver() if capture_native_usage else None
+    )
+    start_time = datetime.now(timezone.utc) if usage_observer is not None else None
     if alias_subscription_snapshots is not None:
         body_iterator = _stream_muse_code_alias_response(
             body_iterator,
@@ -942,6 +1150,8 @@ async def _stream_response(
         )
     try:
         async for chunk in body_iterator:
+            if usage_observer is not None:
+                usage_observer.feed(chunk)
             yield chunk
     except httpx.HTTPError:
         _log_gateway_failure(
@@ -977,6 +1187,16 @@ async def _stream_response(
         )
         raise
     else:
+        if usage_observer is not None and start_time is not None:
+            terminal = usage_observer.finish()
+            if terminal is not None:
+                await _record_native_muse_session_history_success(
+                    request=request,
+                    request_payload=request_payload,
+                    terminal=terminal,
+                    start_time=start_time,
+                    end_time=datetime.now(timezone.utc),
+                )
         record_aawm_route_rollup_turn(route_kwargs)
     finally:
         if alias_subscription_snapshots is not None:
@@ -1191,6 +1411,12 @@ async def _proxy_muse_code_request(
                 session_id=session_id,
                 provider_bound_body=provider_bound_body,
                 alias_subscription_snapshots=alias_subscription_snapshots,
+                capture_native_usage=(
+                    not catalog
+                    and is_sse_response
+                    and alias_subscription_snapshots is None
+                    and _is_muse_client_identity(request)
+                ),
             ),
             status_code=upstream_response.status_code,
             headers=response_headers,
