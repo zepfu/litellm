@@ -43548,16 +43548,16 @@
                     "token_unit": "token",
                     "basis": {
                         "provider": "muse_code",
-                        "model": "muse-spark-1.3-contributor"
+                        "model": "muse-spark-1.3"
                     },
                     "rates": {
-                        "input_usd_per_million_tokens": 0.1,
-                        "cache_read_usd_per_million_tokens": 0.002,
-                        "output_usd_per_million_tokens": 0.2
+                        "input_usd_per_million_tokens": 1.25,
+                        "cache_read_usd_per_million_tokens": 0.15,
+                        "output_usd_per_million_tokens": 4.25
                     },
                     "cache_mode": "provider_cache_read",
                     "equivalence_status": "direct_reference",
-                    "equivalence_evidence": "Official Meta Model API Contributor table: input $0.1/1M, cached input $0.002/1M, output $0.2/1M. Web search grounding is $2.50 per 1,000 queries in addition.",
+                    "equivalence_evidence": "Official Meta Model API Standard table: input $1.25/1M, cached input $0.15/1M, output $4.25/1M. Web search grounding is $2.50 per 1,000 queries in addition.",
                     "source": {
                         "kind": "official_provider_catalog",
                         "label": "Meta Model API Pricing and rate limits",
@@ -43674,16 +43674,16 @@
                     "token_unit": "token",
                     "basis": {
                         "provider": "muse_code",
-                        "model": "muse_code/muse-spark-1.3-contributor"
+                        "model": "muse_code/muse-spark-1.3"
                     },
                     "rates": {
-                        "input_usd_per_million_tokens": 0.1,
-                        "cache_read_usd_per_million_tokens": 0.002,
-                        "output_usd_per_million_tokens": 0.2
+                        "input_usd_per_million_tokens": 1.25,
+                        "cache_read_usd_per_million_tokens": 0.15,
+                        "output_usd_per_million_tokens": 4.25
                     },
                     "cache_mode": "provider_cache_read",
                     "equivalence_status": "direct_reference",
-                    "equivalence_evidence": "Official Meta Model API Contributor table: input $0.1/1M, cached input $0.002/1M, output $0.2/1M. Web search grounding is $2.50 per 1,000 queries in addition.",
+                    "equivalence_evidence": "Official Meta Model API Standard table: input $1.25/1M, cached input $0.15/1M, output $4.25/1M. Web search grounding is $2.50 per 1,000 queries in addition.",
                     "source": {
                         "kind": "official_provider_catalog",
                         "label": "Meta Model API Pricing and rate limits",
