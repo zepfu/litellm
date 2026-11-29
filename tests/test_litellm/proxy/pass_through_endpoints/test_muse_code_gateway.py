@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from litellm._logging import (
     AawmRouteAccessLogReplacementFilter,
@@ -169,6 +169,47 @@ def _muse_responses_payload(*, stream: bool = True) -> dict[str, Any]:
 
 def _muse_responses_body(*, stream: bool = True) -> bytes:
     return json.dumps(_muse_responses_payload(stream=stream)).encode("utf-8")
+
+
+def _codex_responses_request(
+    body: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+) -> Request:
+    body_bytes = json.dumps(body).encode("utf-8")
+    delivered = False
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": body_bytes, "more_body": False}
+
+    request_headers = {
+        "content-type": "application/json",
+        "user-agent": "codex-cli/0.144.6",
+        **(headers or {}),
+    }
+    return Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/openai_passthrough/v1/responses",
+            "raw_path": b"/openai_passthrough/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (name.lower().encode("latin-1"), value.encode("latin-1"))
+                for name, value in request_headers.items()
+            ],
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+        },
+        _receive,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -342,6 +383,155 @@ def test_muse_responses_forwards_unmodified_body_and_identity_headers(
     assert forwarded["previous_response_id"] == "resp_meta_native_not_litellm"
     assert forwarded["model"] == "muse-spark-1.3-contributor"
     assert "meta-oauth-secret-token" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_codex_muse_gateway_ingress_adapts_and_restores_apply_patch(
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        openai_proxy_route,
+    )
+
+    patch_text = "*** Begin Patch\n*** End Patch"
+    from litellm.responses.litellm_completion_transformation.function_call_identity import (
+        generate_responses_custom_tool_call_item_id,
+    )
+
+    custom_tool_item_id = generate_responses_custom_tool_call_item_id(
+        "call_apply_patch"
+    )
+    function_call = {
+        "type": "function_call",
+        "id": "fc_apply_patch",
+        "call_id": "call_apply_patch",
+        "name": "apply_patch",
+        "arguments": json.dumps({"input": patch_text}),
+        "status": "completed",
+    }
+    response_body = {
+        "object": "response",
+        "id": "resp_muse_apply_patch",
+        "status": "completed",
+        "model": "muse-spark-1.3",
+        "output": [function_call],
+    }
+    if stream:
+        raw_sse = (
+            "event: response.output_item.done\n"
+            + "data: "
+            + json.dumps(
+                {
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": function_call,
+                }
+            )
+            + "\n\n"
+            + "event: response.completed\n"
+            + "data: "
+            + json.dumps(
+                {"type": "response.completed", "response": response_body}
+            )
+            + "\n\n"
+        ).encode("utf-8")
+
+        def upstream_response(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                stream=_RawAsyncByteStream((raw_sse,)),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+    else:
+        response_bytes = json.dumps(response_body).encode("utf-8")
+
+        def upstream_response(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=response_bytes,
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+
+    requests = _set_upstream(monkeypatch, upstream_response)
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    request_body = {
+        "model": "muse-spark-1.3",
+        "input": [
+            {"type": "message", "role": "user", "content": "Apply this patch."}
+        ],
+        "stream": stream,
+        "store": False,
+        "tools": [
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch to the workspace.",
+                "format": {"type": "text"},
+            }
+        ],
+        "tool_choice": {"type": "custom", "name": "apply_patch"},
+    }
+
+    response = await openai_proxy_route(
+        endpoint="v1/responses",
+        request=_codex_responses_request(
+            request_body,
+            headers={"authorization": "Bearer sk-litellm-test"},
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=None,
+    )
+
+    assert len(requests) == 1
+    assert requests[0].headers["authorization"] == "Bearer muse-host-bearer"
+    forwarded = json.loads(requests[0].content)
+    assert forwarded["model"] == "muse-spark-1.3"
+    assert forwarded["tools"][0]["type"] == "function"
+    assert forwarded["tools"][0]["name"] == "apply_patch"
+    assert forwarded["tools"][0]["parameters"]["required"] == ["input"]
+    assert forwarded["tool_choice"] == {
+        "type": "function",
+        "name": "apply_patch",
+    }
+
+    if stream:
+        rendered_chunks = [
+            chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk)
+            async for chunk in response.body_iterator
+        ]
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in "".join(rendered_chunks).splitlines()
+            if line.startswith("data: ")
+        ]
+        output_item_done = next(
+            event for event in events if event.get("type") == "response.output_item.done"
+        )
+        assert output_item_done["item"] == {
+            "type": "custom_tool_call",
+            "id": custom_tool_item_id,
+            "call_id": "call_apply_patch",
+            "name": "apply_patch",
+            "input": patch_text,
+            "status": "completed",
+        }
+    else:
+        assert json.loads(response.body)["output"][0] == {
+            "type": "custom_tool_call",
+            "id": custom_tool_item_id,
+            "call_id": "call_apply_patch",
+            "name": "apply_patch",
+            "input": patch_text,
+            "status": "completed",
+        }
 
 
 def test_muse_responses_preserves_raw_sse_bytes_including_done(
@@ -922,3 +1112,109 @@ async def test_codex_muse_candidate_adapts_stock_tool_search_and_continuation(
     assert "strict" not in forwarded["tools"][1]
     assert forwarded["input"] == [search_call, search_output]
     assert forwarded["previous_response_id"] == "resp_meta_tool_search"
+
+
+@pytest.mark.asyncio
+async def test_codex_muse_alias_adapts_apply_patch_for_resolved_wonder_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        _perform_codex_auto_agent_muse_code_responses_request,
+    )
+    from litellm.responses.litellm_completion_transformation.function_call_identity import (
+        generate_responses_custom_tool_call_item_id,
+    )
+
+    patch_text = "*** Begin Patch\n*** End Patch"
+    custom_tool_item_id = generate_responses_custom_tool_call_item_id(
+        "call_wonder_apply_patch"
+    )
+    provider_response = {
+        "object": "response",
+        "id": "resp_wonder_apply_patch",
+        "status": "completed",
+        "model": "muse-wonder-1.0-contributor",
+        "output": [
+            {
+                "type": "function_call",
+                "id": "fc_wonder_apply_patch",
+                "call_id": "call_wonder_apply_patch",
+                "name": "apply_patch",
+                "arguments": json.dumps({"input": patch_text}),
+                "status": "completed",
+            }
+        ],
+    }
+    provider_response_body = json.dumps(provider_response).encode("utf-8")
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            content=provider_response_body,
+            headers={"content-type": "application/json"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    request = _codex_responses_request({"model": "sota-meta"})
+    request_body = {
+        "model": "sota-meta",
+        "input": [
+            {"type": "message", "role": "user", "content": "Apply this patch."}
+        ],
+        "stream": False,
+        "store": False,
+        "tools": [
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch to the workspace.",
+                "format": {"type": "text"},
+            }
+        ],
+        "tool_choice": {"type": "custom", "name": "apply_patch"},
+    }
+
+    response = await _perform_codex_auto_agent_muse_code_responses_request(
+        request=request,
+        candidate={
+            "route_family": "muse_code",
+            "model": "muse-wonder-1.0-contributor",
+        },
+        request_body=request_body,
+    )
+
+    assert len(requests) == 1
+    forwarded = json.loads(requests[0].content)
+    assert forwarded["model"] == "muse-wonder-1.0-contributor"
+    assert forwarded["tools"][0]["type"] == "function"
+    assert forwarded["tool_choice"] == {
+        "type": "function",
+        "name": "apply_patch",
+    }
+    restored_item = json.loads(response.body)["output"][0]
+    assert {
+        key: restored_item[key]
+        for key in (
+            "type",
+            "id",
+            "call_id",
+            "name",
+            "input",
+            "status",
+        )
+    } == {
+        "type": "custom_tool_call",
+        "id": custom_tool_item_id,
+        "call_id": "call_wonder_apply_patch",
+        "name": "apply_patch",
+        "input": patch_text,
+        "status": "completed",
+    }
+    assert restored_item["aawm_route_identity"]["producer_model"] == (
+        "muse-wonder-1.0-contributor"
+    )

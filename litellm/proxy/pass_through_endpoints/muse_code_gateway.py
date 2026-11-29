@@ -554,7 +554,17 @@ def _prepare_codex_muse_code_request_body(
     if _is_muse_client_identity(request) or not parsed_body:
         return request_body
     rewritten = dict(parsed_body)
-    changed = False
+    # Codex's hosted ``custom`` tools are not accepted by Meta's Responses
+    # endpoint. Reuse the existing model-capability policy so only tools
+    # explicitly declared adaptable for this resolved model are translated.
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        _adapt_codex_custom_tools_to_functions_from_request_body,
+    )
+
+    rewritten, _adapted_custom_tools = (
+        _adapt_codex_custom_tools_to_functions_from_request_body(rewritten)
+    )
+    changed = rewritten != parsed_body
     tools = rewritten.get("tools")
     if isinstance(tools, list):
         rewritten_tools = _rewrite_muse_code_tool_schema(tools)
@@ -571,6 +581,58 @@ def _prepare_codex_muse_code_request_body(
     return json.dumps(rewritten, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"
     )
+
+
+def _restore_codex_custom_tool_response(
+    response: Response,
+    *,
+    request: Request,
+    request_body: Optional[dict[str, Any]],
+) -> Response:
+    """Restore adapted custom calls on Codex gateway responses."""
+
+    if (
+        _is_muse_client_identity(request)
+        or not isinstance(request_body, dict)
+        or not isinstance(request_body.get("model"), str)
+    ):
+        return response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        _restore_adapted_custom_tool_calls_in_response_body,
+        _restore_adapted_custom_tool_calls_in_streaming_response,
+    )
+
+    adapter_model = request_body["model"]
+    if isinstance(response, StreamingResponse):
+        return _restore_adapted_custom_tool_calls_in_streaming_response(
+            response,
+            request_body=request_body,
+            adapter_model=adapter_model,
+        )
+
+    try:
+        response_body = json.loads(response.body)
+    except (TypeError, ValueError):
+        return response
+    if not isinstance(response_body, dict):
+        return response
+    restored_body, restored_count, _adapter_error = (
+        _restore_adapted_custom_tool_calls_in_response_body(
+            response_body,
+            request_body=request_body,
+            adapter_model=adapter_model,
+        )
+    )
+    if not restored_count:
+        return response
+    response.body = json.dumps(
+        restored_body,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    response.headers["content-length"] = str(len(response.body))
+    return response
 
 
 def _get_upstream_headers(request: Request) -> dict[str, str]:
@@ -1031,6 +1093,7 @@ async def _proxy_muse_code_request(
         catalog=catalog,
         session_id=session_id,
     )
+    canonical_provider_bound_body = provider_bound_body
     if not catalog:
         request_body = _prepare_codex_muse_code_request_body(
             request,
@@ -1102,7 +1165,7 @@ async def _proxy_muse_code_request(
     if 200 <= upstream_response.status_code < 300 and (
         is_sse_response or _request_requires_streaming_response(request_body)
     ):
-        return StreamingResponse(
+        response = StreamingResponse(
             _stream_response(
                 upstream_response,
                 client,
@@ -1117,6 +1180,11 @@ async def _proxy_muse_code_request(
             status_code=upstream_response.status_code,
             headers=response_headers,
             media_type=None,
+        )
+        return _restore_codex_custom_tool_response(
+            response,
+            request=request,
+            request_body=canonical_provider_bound_body,
         )
 
     try:
@@ -1159,12 +1227,19 @@ async def _proxy_muse_code_request(
         )
     else:
         record_aawm_route_rollup_turn(route_kwargs)
-    return Response(
+    response = Response(
         content=response_body,
         status_code=upstream_response.status_code,
         headers=response_headers,
         media_type=None,
     )
+    if 200 <= upstream_response.status_code < 300:
+        return _restore_codex_custom_tool_response(
+            response,
+            request=request,
+            request_body=canonical_provider_bound_body,
+        )
+    return response
 
 
 async def _stream_muse_code_alias_response(  # noqa: PLR0915

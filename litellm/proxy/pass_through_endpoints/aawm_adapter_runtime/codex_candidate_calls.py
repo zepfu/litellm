@@ -8874,8 +8874,12 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
         raise ValueError("Muse Code alias candidates require muse_code.")
     adapter_model = candidate["model"]
     canonical_request_body = request_body
+    resolved_request_body = dict(request_body)
+    resolved_request_body["model"] = adapter_model
     request_body, _adapted_custom_tools = (
-        _adapt_codex_custom_tools_to_functions_from_request_body(request_body)
+        _adapt_codex_custom_tools_to_functions_from_request_body(
+            resolved_request_body
+        )
     )
     metadata = request_body.get("litellm_metadata")
     identity_request_body = {
