@@ -501,6 +501,7 @@ async def test_codex_muse_gateway_ingress_adapts_and_restores_apply_patch(
         "type": "function",
         "name": "apply_patch",
     }
+    assert "litellm_metadata" not in forwarded
 
     if stream:
         rendered_chunks = [

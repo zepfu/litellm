@@ -1132,11 +1132,26 @@ async def _proxy_muse_code_request(
         kwargs=route_kwargs,
         provider_bound_body=provider_bound_body,
     )
+    outbound_request_body = request_body
+    if not catalog and not _is_muse_client_identity(request):
+        from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_body import (
+            sanitize_wire_envelope,
+        )
+
+        wire_body, wire_body_changed = sanitize_wire_envelope(provider_bound_body)
+        if wire_body_changed and isinstance(wire_body, dict):
+            # Keep adapter metadata in the local route context above; only the
+            # provider-bound Codex payload drops server-owned envelope fields.
+            outbound_request_body = json.dumps(
+                wire_body,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
     try:
         client, upstream_response = await _send_upstream_with_transient_retry(
             request=request,
             upstream_url=upstream_url,
-            request_body=request_body,
+            request_body=outbound_request_body,
             request_payload=request_payload,
             session_id=session_id,
         )
