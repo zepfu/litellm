@@ -341,6 +341,146 @@ def _build_native_muse_session_history_kwargs(
     }
 
 
+def _coerce_sse_bytes(value: Any) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        return value.encode()
+    if isinstance(value, list):
+        return b"".join(_coerce_sse_bytes(item) for item in value)
+    return b""
+
+
+def _response_output_items_from_sse(chunks: bytes) -> list[dict[str, Any]]:
+    """Collect completed Responses output items from an SSE body.
+
+    Uses the OpenAI passthrough stream reconstructor so function-call argument
+    events become the same output items session history already stores.
+    """
+
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
+        OpenAIPassthroughLoggingHandler,
+    )
+
+    text = chunks.decode("utf-8", errors="replace")
+    try:
+        parsed_body = json.loads(text)
+    except (TypeError, ValueError):
+        parsed_body = None
+    if isinstance(parsed_body, dict) and isinstance(parsed_body.get("output"), list):
+        return [item for item in parsed_body["output"] if isinstance(item, dict)]
+    lines = [line for line in text.splitlines() if line.startswith("data:")]
+    reconstructed = (
+        OpenAIPassthroughLoggingHandler._reconstruct_responses_output_items_from_stream(
+            lines
+        )
+    )
+    items = [item for item in reconstructed if isinstance(item, dict)]
+    if items:
+        return items
+    blocks, remainder = _split_sse_blocks(chunks)
+    if remainder:
+        blocks = [*blocks, remainder]
+    for block in blocks:
+        event_type, payload, _saw_done, malformed = _parse_sse_block(block)
+        if malformed or event_type != "response.completed" or not isinstance(payload, dict):
+            continue
+        response = payload.get("response")
+        output = response.get("output") if isinstance(response, dict) else None
+        if isinstance(output, list):
+            return [item for item in output if isinstance(item, dict)]
+    return []
+
+
+def _codex_body_session_id(provider_bound_body: Optional[dict[str, Any]]) -> str:
+    """Session id Codex puts in the body when it does not send ``session_id``."""
+
+    if not isinstance(provider_bound_body, dict):
+        return ""
+    for key in ("prompt_cache_key", "session_id"):
+        value = provider_bound_body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:256]
+    metadata = provider_bound_body.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("session_id", "thread_id"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:256]
+    return ""
+
+
+async def _record_adapted_muse_tool_activity(
+    *,
+    request_payload: _GatewayRequestPayload,
+    session_id: str,
+    chunks: bytes,
+    start_time: datetime,
+    end_time: datetime,
+    provider_bound_body: Optional[dict[str, Any]] = None,
+) -> None:
+    """Store Codex function calls that the Muse stream actually carried."""
+
+    if not session_id:
+        session_id = _codex_body_session_id(provider_bound_body)
+    if not session_id:
+        return
+    output_items = _response_output_items_from_sse(chunks)
+    if not any(
+        isinstance(item.get("type"), str)
+        and item["type"] in {"function_call", "custom_tool_call", "apply_patch_call"}
+        for item in output_items
+    ):
+        return
+    model = request_payload.get("model")
+    call_id = f"muse_code:tool:{session_id}:{start_time.timestamp():.6f}"
+    kwargs = {
+        "model": model if isinstance(model, str) else "muse_code/unknown",
+        "custom_llm_provider": "muse_code",
+        "call_type": "pass_through_endpoint",
+        "litellm_call_id": call_id,
+        "litellm_params": {
+            "custom_llm_provider": "muse_code",
+            "metadata": {
+                "session_id": session_id,
+                "custom_llm_provider": "muse_code",
+                "route_family": MUSE_CODE_ROUTE_FAMILY,
+            },
+        },
+        "standard_logging_object": {
+            "metadata": {"session_id": session_id},
+            "session_id": session_id,
+            "custom_llm_provider": "muse_code",
+        },
+    }
+    result = type(
+        "_AdaptedMuseToolResult",
+        (),
+        {
+            "object": "response",
+            "status": "completed",
+            "model": kwargs["model"],
+            "_hidden_params": {"responses_output": output_items},
+        },
+    )()
+    try:
+        from litellm.integrations.aawm_agent_identity import (
+            aawm_agent_identity_instance,
+        )
+
+        await aawm_agent_identity_instance.async_log_success_event(
+            kwargs,
+            result,
+            start_time,
+            end_time,
+        )
+    except Exception as exc:  # noqa: BLE001 - history telemetry must not alter delivered streams
+        verbose_proxy_logger.warning(
+            "Muse Code adapted tool-activity callback failed (%s)",
+            type(exc).__name__,
+        )
+
+
 async def _record_native_muse_session_history_success(
     *,
     request: Request,
@@ -1337,12 +1477,19 @@ async def _stream_response(
     provider_bound_body: Optional[dict[str, Any]] = None,
     alias_subscription_snapshots: Optional[list[dict[str, Any]]] = None,
     capture_native_usage: bool = False,
+    capture_adapted_tool_activity: bool = False,
 ) -> AsyncIterator[bytes]:
     body_iterator: Any = response.aiter_raw()
     usage_observer = (
         _NativeMuseUsageObserver() if capture_native_usage else None
     )
-    start_time = datetime.now(timezone.utc) if usage_observer is not None else None
+    capture_tool_activity = capture_adapted_tool_activity and not capture_native_usage
+    tool_activity_chunks = bytearray() if capture_tool_activity else None
+    start_time = (
+        datetime.now(timezone.utc)
+        if usage_observer is not None or capture_tool_activity
+        else None
+    )
     if alias_subscription_snapshots is not None:
         body_iterator = _stream_muse_code_alias_response(
             body_iterator,
@@ -1353,6 +1500,12 @@ async def _stream_response(
         async for chunk in body_iterator:
             if usage_observer is not None:
                 usage_observer.feed(chunk)
+            if tool_activity_chunks is not None and len(tool_activity_chunks) < (
+                _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES
+            ):
+                tool_activity_chunks.extend(_coerce_sse_bytes(chunk))
+            if isinstance(chunk, list):
+                chunk = b"".join(_coerce_sse_bytes(piece) for piece in chunk)
             yield chunk
     except httpx.HTTPError:
         _log_gateway_failure(
@@ -1402,6 +1555,19 @@ async def _stream_response(
                     start_time=start_time,
                     end_time=datetime.now(timezone.utc),
                 )
+        if (
+            capture_tool_activity
+            and tool_activity_chunks is not None
+            and start_time is not None
+        ):
+            await _record_adapted_muse_tool_activity(
+                request_payload=request_payload,
+                session_id=session_id,
+                chunks=bytes(tool_activity_chunks),
+                start_time=start_time,
+                end_time=datetime.now(timezone.utc),
+                provider_bound_body=provider_bound_body,
+            )
         record_aawm_route_rollup_turn(route_kwargs)
     finally:
         if alias_subscription_snapshots is not None:
@@ -1626,6 +1792,10 @@ async def _proxy_muse_code_request(
                     and alias_subscription_snapshots is None
                     and _is_muse_client_identity(request)
                 ),
+                capture_adapted_tool_activity=(
+                    not catalog
+                    and not _is_muse_client_identity(request)
+                ),
             ),
             status_code=upstream_response.status_code,
             headers=response_headers,
@@ -1677,6 +1847,15 @@ async def _proxy_muse_code_request(
         )
     else:
         record_aawm_route_rollup_turn(route_kwargs)
+        if not catalog and not _is_muse_client_identity(request):
+            await _record_adapted_muse_tool_activity(
+                request_payload=request_payload,
+                session_id=session_id,
+                chunks=response_body,
+                start_time=datetime.now(timezone.utc),
+                end_time=datetime.now(timezone.utc),
+                provider_bound_body=provider_bound_body,
+            )
     response = Response(
         content=response_body,
         status_code=upstream_response.status_code,

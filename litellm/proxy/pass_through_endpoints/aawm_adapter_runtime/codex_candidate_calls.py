@@ -8911,7 +8911,11 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
         request_body=canonical_request_body,
     )
     if isinstance(response, StreamingResponse):
+        from datetime import datetime, timezone
+
         original_iterator = response.body_iterator
+        delivered_sse = bytearray()
+        started_at = datetime.now(timezone.utc)
 
         async def _provenance_iterator() -> Any:
             event_blocks = _iter_sse_event_blocks_with_separator(original_iterator)
@@ -8953,14 +8957,31 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
                                     ),
                                 )
                                 event_block = "\n".join(stamped_lines)
-                    yield event_block + ("\n\n" if has_separator else "")
+                    delivered = event_block + ("\n\n" if has_separator else "")
+                    if len(delivered_sse) < 8 * 1024 * 1024:
+                        delivered_sse.extend(delivered.encode())
+                    yield delivered
             finally:
                 try:
-                    await event_blocks.aclose()
+                    from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
+                        _record_adapted_muse_tool_activity,
+                    )
+
+                    await _record_adapted_muse_tool_activity(
+                        request_payload={"model": adapter_model},
+                        session_id="",
+                        chunks=bytes(delivered_sse),
+                        start_time=started_at,
+                        end_time=datetime.now(timezone.utc),
+                        provider_bound_body=canonical_request_body,
+                    )
                 finally:
-                    close = getattr(original_iterator, "aclose", None)
-                    if callable(close):
-                        await close()
+                    try:
+                        await event_blocks.aclose()
+                    finally:
+                        close = getattr(original_iterator, "aclose", None)
+                        if callable(close):
+                            await close()
 
         # Apply after validation so both lazy forwarding and exhausted replay
         # retain this candidate's identity, independent of HTTP chunking.

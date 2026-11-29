@@ -1629,6 +1629,121 @@ async def test_codex_muse_omits_tools_meta_subscription_rejects(
 
 
 @pytest.mark.asyncio
+async def test_codex_muse_stream_records_function_call_tool_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.aawm_session_history.record import (
+        _build_session_history_record,
+    )
+
+    function_call = {
+        "type": "function_call",
+        "id": "fc_pwd",
+        "call_id": "call_pwd",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"pwd\"}",
+        "status": "completed",
+    }
+    completed = {
+        "type": "response.completed",
+        "response": {
+            "id": "resp_pwd",
+            "status": "completed",
+            "model": "muse-spark-1.3-contributor",
+            "output": [function_call],
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+        },
+    }
+    sse = (
+        b"event: response.output_item.done\n"
+        + b"data: "
+        + json.dumps(
+            {"type": "response.output_item.done", "item": function_call},
+            separators=(",", ":"),
+        ).encode()
+        + b"\n\n"
+        + b"event: response.completed\n"
+        + b"data: "
+        + json.dumps(completed, separators=(",", ":")).encode()
+        + b"\n\n"
+        + b"data: [DONE]\n\n"
+    )
+    class _ReplayStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield sse
+
+        async def aclose(self) -> None:
+            return None
+
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_ReplayStream(),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    from litellm.integrations.aawm_agent_identity import (
+        aawm_agent_identity_instance,
+    )
+
+    recorded: list[Any] = []
+
+    async def capture(
+        kwargs: Any, result: Any, start_time: Any, end_time: Any, **extra: Any
+    ) -> None:
+        recorded.append((kwargs, result, start_time, end_time))
+
+    monkeypatch.setattr(
+        aawm_agent_identity_instance,
+        "async_log_success_event",
+        capture,
+    )
+    session_id = "44444444-4444-4444-4444-444444444444"
+    body = {
+        "model": "muse-spark-1.3-contributor",
+        "input": "Run pwd.",
+        "stream": True,
+        "prompt_cache_key": session_id,
+    }
+    request = _codex_responses_request(body)
+
+    response = await muse_code_gateway.proxy_muse_code_responses_candidate(
+        request,
+        body,
+    )
+
+    assert response.status_code == 200
+    rendered = b""
+    body_iterator = getattr(response, "body_iterator", None)
+    assert body_iterator is not None
+    async for chunk in body_iterator:
+        rendered += chunk if isinstance(chunk, bytes) else str(chunk).encode()
+    assert b"function_call" in rendered
+    assert len(requests) == 1
+    parsed = muse_code_gateway._response_output_items_from_sse(rendered)
+    assert any(item.get("type") == "function_call" for item in parsed)
+    assert recorded
+    kwargs, result, start_time, end_time = recorded[0]
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result=result,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert record is not None
+    assert record.get("litellm_call_id")
+    assert record.get("session_id") == session_id
+    assert "exec_command" in json.dumps(record, default=str)
+
+
+@pytest.mark.asyncio
 async def test_codex_muse_alias_adapts_apply_patch_for_resolved_wonder_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
