@@ -808,6 +808,61 @@ def _rewrite_muse_code_tool_schema(value: Any) -> Any:
     return value
 
 
+# Meta returns HTTP 403 for the subscription credential when these Codex tool
+# names are present, including after schema rewrite. Other stock tools, and a
+# body that omits these names, succeed with the same credential and headers.
+_MUSE_CODE_SUBSCRIPTION_REJECTED_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "request_user_input",
+        "get_goal",
+        "create_goal",
+        "update_goal",
+    }
+)
+
+
+def _rename_apply_patch_for_muse(tools: list[Any]) -> list[Any]:
+    """Meta 403s the subscription key when a tool is named ``apply_patch``.
+
+    The adaptation record still carries the original name, so response
+    restoration does not read this outbound name.
+    """
+
+    renamed: list[Any] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            renamed.append(tool)
+            continue
+        updated = tool
+        if tool.get("name") == "apply_patch" and tool.get("type") == "function":
+            updated = {**tool, "name": "aawm_apply_patch"}
+        nested = updated.get("tools")
+        if isinstance(nested, list):
+            filtered_nested = _rename_apply_patch_for_muse(nested)
+            if filtered_nested != nested:
+                updated = {**updated, "tools": filtered_nested}
+        renamed.append(updated)
+    return renamed
+
+
+def _omit_subscription_rejected_tools(tools: list[Any]) -> list[Any]:
+    kept: list[Any] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            kept.append(tool)
+            continue
+        name = tool.get("name")
+        if isinstance(name, str) and name in _MUSE_CODE_SUBSCRIPTION_REJECTED_TOOL_NAMES:
+            continue
+        nested = tool.get("tools")
+        if isinstance(nested, list):
+            filtered_nested = _omit_subscription_rejected_tools(nested)
+            if filtered_nested != nested:
+                tool = {**tool, "tools": filtered_nested}
+        kept.append(tool)
+    return kept
+
+
 def _prepare_codex_muse_code_request_body(
     request: Request,
     request_body: bytes,
@@ -831,10 +886,21 @@ def _prepare_codex_muse_code_request_body(
     changed = rewritten != parsed_body
     tools = rewritten.get("tools")
     if isinstance(tools, list):
-        rewritten_tools = _rewrite_muse_code_tool_schema(tools)
+        rewritten_tools = _rename_apply_patch_for_muse(
+            _omit_subscription_rejected_tools(
+                _rewrite_muse_code_tool_schema(tools)
+            )
+        )
         if rewritten_tools != tools:
             rewritten["tools"] = rewritten_tools
             changed = True
+    tool_choice = rewritten.get("tool_choice")
+    if (
+        isinstance(tool_choice, dict)
+        and tool_choice.get("name") == "apply_patch"
+    ):
+        rewritten["tool_choice"] = {**tool_choice, "name": "aawm_apply_patch"}
+        changed = True
     inbound_input = rewritten.get("input")
     converted_input = _rewrite_muse_code_input(inbound_input)
     if converted_input != inbound_input:

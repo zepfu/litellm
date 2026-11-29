@@ -526,11 +526,11 @@ async def test_codex_muse_gateway_ingress_adapts_and_restores_apply_patch(
     forwarded = json.loads(requests[0].content)
     assert forwarded["model"] == "muse-spark-1.3"
     assert forwarded["tools"][0]["type"] == "function"
-    assert forwarded["tools"][0]["name"] == "apply_patch"
+    assert forwarded["tools"][0]["name"] == "aawm_apply_patch"
     assert forwarded["tools"][0]["parameters"]["required"] == ["input"]
     assert forwarded["tool_choice"] == {
         "type": "function",
-        "name": "apply_patch",
+        "name": "aawm_apply_patch",
     }
     assert "litellm_metadata" not in forwarded
 
@@ -1573,6 +1573,62 @@ async def test_codex_muse_outbound_headers_use_native_contract_and_keep_attribut
 
 
 @pytest.mark.asyncio
+async def test_codex_muse_omits_tools_meta_subscription_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            json={"id": "resp_meta_tools", "model": "muse-spark-1.3-contributor"},
+            headers={"content-type": "application/json"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    kept_tool = {
+        "type": "function",
+        "name": "exec_command",
+        "parameters": {
+            "type": "object",
+            "properties": {"cmd": {"type": "string"}},
+            "required": ["cmd"],
+        },
+    }
+    rejected = [
+        {"type": "function", "name": name, "parameters": {"type": "object"}}
+        for name in (
+            "request_user_input",
+            "get_goal",
+            "create_goal",
+            "update_goal",
+        )
+    ]
+    body = {
+        "model": "muse-spark-1.3-contributor",
+        "input": "Reply exactly pong.",
+        "stream": False,
+        "tools": [kept_tool, *rejected],
+    }
+    request = _codex_responses_request(body)
+
+    response = await muse_code_gateway.proxy_muse_code_responses_candidate(
+        request,
+        body,
+    )
+
+    assert response.status_code == 200
+    forwarded = json.loads(requests[0].content)
+    names = [tool.get("name") for tool in forwarded["tools"]]
+    assert names == ["exec_command"]
+    assert forwarded["tools"][0]["parameters"]["properties"]["cmd"]["type"] == "string"
+
+
+@pytest.mark.asyncio
 async def test_codex_muse_alias_adapts_apply_patch_for_resolved_wonder_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1650,9 +1706,10 @@ async def test_codex_muse_alias_adapts_apply_patch_for_resolved_wonder_model(
     forwarded = json.loads(requests[0].content)
     assert forwarded["model"] == "muse-wonder-1.0-contributor"
     assert forwarded["tools"][0]["type"] == "function"
+    assert forwarded["tools"][0]["name"] == "aawm_apply_patch"
     assert forwarded["tool_choice"] == {
         "type": "function",
-        "name": "apply_patch",
+        "name": "aawm_apply_patch",
     }
     restored_item = json.loads(response.body)["output"][0]
     assert {
