@@ -191,6 +191,17 @@ def _muse_responses_body(*, stream: bool = True) -> bytes:
     return json.dumps(_muse_responses_payload(stream=stream)).encode("utf-8")
 
 
+def _muse_completed_sse(response: dict[str, Any]) -> bytes:
+    event = {"type": "response.completed", "response": response}
+    return (
+        b"event: response.completed\n"
+        + b"data: "
+        + json.dumps(event, separators=(",", ":")).encode("utf-8")
+        + b"\n\n"
+        b"data: [DONE]\n\n"
+    )
+
+
 def _codex_responses_request(
     body: dict[str, Any],
     *,
@@ -606,7 +617,11 @@ def test_muse_responses_preserves_raw_sse_bytes_including_done(
         "POST",
         "/responses",
         content=_muse_responses_body(),
-        headers=_muse_identity_headers(),
+        headers={
+            **_muse_identity_headers(),
+            "x-litellm-call-id": "caller-call-reused",
+            "x-request-id": "caller-request-1",
+        },
     )
 
     assert response.status_code == 200
@@ -628,8 +643,22 @@ def test_muse_responses_preserves_raw_sse_bytes_including_done(
     assert kwargs["litellm_params"]["metadata"]["muse_code_response_id"] == (
         "resp_muse_native_usage"
     )
+    assert kwargs["litellm_call_id"] == (
+        "muse_code:response:resp_muse_native_usage"
+    )
+    assert kwargs["litellm_params"]["metadata"]["muse_code_client_request_id"] == (
+        "caller-request-1"
+    )
+    assert kwargs["litellm_params"]["metadata"][
+        "muse_code_client_litellm_call_id"
+    ] == "caller-call-reused"
     assert "passthrough_logging_payload" not in kwargs
-    assert result["usage"] == terminal_response["usage"]
+    assert result["usage"]["input_tokens_details"] == {
+        "cached_tokens": 0
+    }
+    assert result["usage"]["prompt_tokens_details"] == {
+        "cached_tokens": 0
+    }
     assert start_time <= end_time
     from litellm.integrations.aawm_agent_identity import _build_session_history_record
 
@@ -646,6 +675,170 @@ def test_muse_responses_preserves_raw_sse_bytes_including_done(
     assert history_record["input_tokens"] == 21976
     assert history_record["cache_read_input_tokens"] == 0
     assert history_record["output_tokens"] == 29
+    assert history_record["provider_response_id"] == "resp_muse_native_usage"
+    reference_cost = history_record["metadata"]
+    assert reference_cost["reference_cost_status"] == "priced"
+    assert reference_cost["reference_cost_total_usd"] == pytest.approx(0.02759325)
+    assert reference_cost["reference_cost_basis_model"] == (
+        "muse_code/muse-spark-1.3"
+    )
+    assert reference_cost["actual_invoice_cost_known"] is False
+
+
+def test_muse_responses_missing_cached_usage_remains_unpriced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_muse_success_callback(monkeypatch)
+    terminal_response = {
+        "object": "response",
+        "status": "completed",
+        "model": "muse-spark-1.3-contributor",
+        "usage": {
+            "input_tokens": 21976,
+            "output_tokens": 29,
+            "total_tokens": 22005,
+        },
+    }
+    raw_sse = _muse_completed_sse(terminal_response)
+    _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_RawAsyncByteStream((raw_sse,)),
+            headers={"content-type": "text/event-stream", "x-request-id": "upstream-1"},
+            request=request,
+        ),
+    )
+
+    response = _request(
+        _app(),
+        "POST",
+        "/responses",
+        content=_muse_responses_body(),
+        headers=_muse_identity_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw_sse
+    assert len(captured) == 1
+    kwargs, result, start_time, end_time = captured[0]
+    assert "input_tokens_details" not in result["usage"]
+    assert "prompt_tokens_details" not in result["usage"]
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+    history_record = _build_session_history_record(
+        kwargs=kwargs,
+        result=result,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert history_record is not None
+    assert history_record["metadata"]["reference_cost_status"] == "unpriced"
+    assert history_record["metadata"]["reference_cost_unpriced_reason"] == (
+        "cache_token_count_unknown"
+    )
+
+
+def test_muse_responses_uses_upstream_request_id_without_faking_response_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_muse_success_callback(monkeypatch)
+    terminal_response = {
+        "object": "response",
+        "status": "completed",
+        "model": "muse-spark-1.3-contributor",
+        "usage": {
+            "input_tokens": 21976,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 29,
+            "total_tokens": 22005,
+        },
+    }
+    raw_sse = _muse_completed_sse(terminal_response)
+    _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_RawAsyncByteStream((raw_sse,)),
+            headers={
+                "content-type": "text/event-stream",
+                "x-request-id": "upstream-request-42",
+            },
+            request=request,
+        ),
+    )
+
+    response = _request(
+        _app(),
+        "POST",
+        "/responses",
+        content=_muse_responses_body(),
+        headers={
+            **_muse_identity_headers(),
+            "x-litellm-call-id": "caller-call-reused",
+            "x-request-id": "caller-request-1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw_sse
+    assert len(captured) == 1
+    kwargs, result, start_time, end_time = captured[0]
+    assert kwargs["litellm_call_id"] == "muse_code:request:upstream-request-42"
+    metadata = kwargs["litellm_params"]["metadata"]
+    assert metadata["muse_code_upstream_request_id"] == "upstream-request-42"
+    assert metadata["muse_code_client_request_id"] == "caller-request-1"
+    assert metadata["muse_code_client_litellm_call_id"] == "caller-call-reused"
+    assert "id" not in result
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+    history_record = _build_session_history_record(
+        kwargs=kwargs,
+        result=result,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert history_record is not None
+    assert history_record["litellm_call_id"] == "muse_code:request:upstream-request-42"
+    assert history_record["provider_response_id"] is None
+
+
+def test_muse_responses_without_upstream_identity_skips_history_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture_muse_success_callback(monkeypatch)
+    terminal_response = {
+        "object": "response",
+        "status": "completed",
+        "model": "muse-spark-1.3-contributor",
+        "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+    }
+    raw_sse = _muse_completed_sse(terminal_response)
+    _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_RawAsyncByteStream((raw_sse,)),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        ),
+    )
+
+    response = _request(
+        _app(),
+        "POST",
+        "/responses",
+        content=_muse_responses_body(),
+        headers={
+            **_muse_identity_headers(),
+            "x-litellm-call-id": "caller-call-reused",
+            "x-request-id": "caller-request-1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw_sse
+    assert captured == []
 
 
 def test_muse_responses_incomplete_native_stream_does_not_record_usage(

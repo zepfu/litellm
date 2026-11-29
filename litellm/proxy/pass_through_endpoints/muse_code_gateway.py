@@ -32,7 +32,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import uuid
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -145,7 +144,7 @@ class _NativeMuseUsageObserver:
         self._buffer = b""
         self._done_seen = False
         self._invalid = False
-        self._terminal: Optional[dict[str, Any]] = None
+        self._terminal: dict[str, Any] | None = None
 
     def _invalidate(self) -> None:
         self._invalid = True
@@ -196,8 +195,23 @@ class _NativeMuseUsageObserver:
         ):
             self._invalidate()
             return
+        normalized_usage = dict(usage)
+        input_details = usage.get("input_tokens_details")
+        if isinstance(input_details, dict):
+            cached_tokens = input_details.get("cached_tokens")
+            if (
+                isinstance(cached_tokens, int)
+                and not isinstance(cached_tokens, bool)
+                and cached_tokens >= 0
+            ):
+                prompt_details = usage.get("prompt_tokens_details")
+                normalized_prompt_details = (
+                    dict(prompt_details) if isinstance(prompt_details, dict) else {}
+                )
+                normalized_prompt_details["cached_tokens"] = cached_tokens
+                normalized_usage["prompt_tokens_details"] = normalized_prompt_details
         self._terminal = {
-            "usage": dict(usage),
+            "usage": normalized_usage,
             "response_id": response.get("id"),
             "response_model": response.get("model"),
         }
@@ -223,7 +237,7 @@ class _NativeMuseUsageObserver:
         if len(self._buffer) > _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES:
             self._invalidate()
 
-    def finish(self) -> Optional[dict[str, Any]]:
+    def finish(self) -> dict[str, Any] | None:
         if self._invalid:
             return None
         if self._buffer:
@@ -236,7 +250,7 @@ class _NativeMuseUsageObserver:
         return self._terminal
 
 
-def _bounded_native_identity(value: Any) -> Optional[str]:
+def _bounded_native_identity(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
@@ -250,16 +264,21 @@ def _build_native_muse_session_history_kwargs(
     request: Request,
     request_payload: _GatewayRequestPayload,
     terminal: dict[str, Any],
-) -> Optional[dict[str, Any]]:
+    upstream_request_id: str | None,
+) -> dict[str, Any] | None:
     session_id = _bounded_native_identity(_muse_code_session_id(request))
     model = _bounded_native_identity(request_payload.get("model"))
     if not session_id or not model or model == "muse_code/unknown":
         return None
 
-    request_id = _bounded_native_identity(_header_value(request, "x-request-id"))
-    call_id = _bounded_native_identity(_header_value(request, "x-litellm-call-id"))
-    if call_id is None:
-        call_id = request_id or str(uuid.uuid4())
+    response_id = _bounded_native_identity(terminal.get("response_id"))
+    upstream_request_id = _bounded_native_identity(upstream_request_id)
+    if response_id is not None:
+        call_id = f"muse_code:response:{response_id}"
+    elif upstream_request_id is not None:
+        call_id = f"muse_code:request:{upstream_request_id}"
+    else:
+        return None
     tags = ["route:muse_code", "muse-code", "muse-native-cli"]
     metadata: dict[str, Any] = {
         "custom_llm_provider": "muse_code",
@@ -268,10 +287,14 @@ def _build_native_muse_session_history_kwargs(
         "aawm_passthrough_endpoint_type": MUSE_CODE_ROUTE_FAMILY,
         "session_id": session_id,
         "muse_code_session_id": session_id,
-        "muse_code_request_id": request_id,
-        "muse_code_response_id": _bounded_native_identity(
-            terminal.get("response_id")
+        "muse_code_client_request_id": _bounded_native_identity(
+            _header_value(request, "x-request-id")
         ),
+        "muse_code_client_litellm_call_id": _bounded_native_identity(
+            _header_value(request, "x-litellm-call-id")
+        ),
+        "muse_code_upstream_request_id": upstream_request_id,
+        "muse_code_response_id": response_id,
         "muse_code_response_model": _bounded_native_identity(
             terminal.get("response_model")
         ),
@@ -300,6 +323,7 @@ async def _record_native_muse_session_history_success(
     request: Request,
     request_payload: _GatewayRequestPayload,
     terminal: dict[str, Any],
+    upstream_request_id: str | None,
     start_time: datetime,
     end_time: datetime,
 ) -> None:
@@ -307,18 +331,20 @@ async def _record_native_muse_session_history_success(
         request=request,
         request_payload=request_payload,
         terminal=terminal,
+        upstream_request_id=upstream_request_id,
     )
     if kwargs is None:
         return
+    response_id = _bounded_native_identity(terminal.get("response_id"))
     response_model = _bounded_native_identity(terminal.get("response_model"))
     result = {
-        "id": _bounded_native_identity(terminal.get("response_id"))
-        or kwargs["litellm_call_id"],
         "object": "response",
         "status": "completed",
         "model": response_model or kwargs["model"],
         "usage": terminal["usage"],
     }
+    if response_id is not None:
+        result["id"] = response_id
     try:
         from litellm.integrations.aawm_agent_identity import (
             aawm_agent_identity_instance,
@@ -330,7 +356,7 @@ async def _record_native_muse_session_history_success(
             start_time,
             end_time,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - history telemetry must not alter delivered streams
         verbose_proxy_logger.warning(
             "Muse Code native session-history success callback failed (%s)",
             type(exc).__name__,
@@ -1194,6 +1220,10 @@ async def _stream_response(
                     request=request,
                     request_payload=request_payload,
                     terminal=terminal,
+                    upstream_request_id=(
+                        response.headers.get("x-request-id")
+                        or response.headers.get("x-fb-request-id")
+                    ),
                     start_time=start_time,
                     end_time=datetime.now(timezone.utc),
                 )
