@@ -33,7 +33,7 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncIterator, Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Optional
 
 import fastapi
@@ -392,7 +392,7 @@ def _response_output_items_from_sse(chunks: bytes) -> list[dict[str, Any]]:
     return []
 
 
-def _codex_body_session_id(provider_bound_body: Optional[dict[str, Any]]) -> str:
+def _codex_body_session_id(provider_bound_body: dict[str, Any] | None) -> str:
     """Session id Codex puts in the body when it does not send ``session_id``."""
 
     if not isinstance(provider_bound_body, dict):
@@ -417,7 +417,7 @@ async def _record_adapted_muse_tool_activity(
     chunks: bytes,
     start_time: datetime,
     end_time: datetime,
-    provider_bound_body: Optional[dict[str, Any]] = None,
+    provider_bound_body: dict[str, Any] | None = None,
 ) -> None:
     """Store Codex function calls that the Muse stream actually carried."""
 
@@ -1486,7 +1486,7 @@ async def _stream_response(
     capture_tool_activity = capture_adapted_tool_activity and not capture_native_usage
     tool_activity_chunks = bytearray() if capture_tool_activity else None
     start_time = (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         if usage_observer is not None or capture_tool_activity
         else None
     )
@@ -1553,7 +1553,7 @@ async def _stream_response(
                         or response.headers.get("x-fb-request-id")
                     ),
                     start_time=start_time,
-                    end_time=datetime.now(timezone.utc),
+                    end_time=datetime.now(UTC),
                 )
         if (
             capture_tool_activity
@@ -1565,7 +1565,7 @@ async def _stream_response(
                 session_id=session_id,
                 chunks=bytes(tool_activity_chunks),
                 start_time=start_time,
-                end_time=datetime.now(timezone.utc),
+                end_time=datetime.now(UTC),
                 provider_bound_body=provider_bound_body,
             )
         record_aawm_route_rollup_turn(route_kwargs)
@@ -1665,6 +1665,30 @@ async def _send_upstream_with_transient_retry(
             attempt += 1
             continue
         return client, upstream_response
+
+
+async def _record_nonstream_adapted_muse_tool_activity(
+    *,
+    request: Request,
+    catalog: bool,
+    request_payload: _GatewayRequestPayload,
+    session_id: str,
+    response_body: bytes,
+    provider_bound_body: dict[str, Any] | None,
+) -> None:
+    """Store function calls from a non-streaming adapted Muse response."""
+
+    if catalog or _is_muse_client_identity(request):
+        return
+    recorded_at = datetime.now(UTC)
+    await _record_adapted_muse_tool_activity(
+        request_payload=request_payload,
+        session_id=session_id,
+        chunks=response_body,
+        start_time=recorded_at,
+        end_time=recorded_at,
+        provider_bound_body=provider_bound_body,
+    )
 
 
 async def _proxy_muse_code_request(
@@ -1847,15 +1871,14 @@ async def _proxy_muse_code_request(
         )
     else:
         record_aawm_route_rollup_turn(route_kwargs)
-        if not catalog and not _is_muse_client_identity(request):
-            await _record_adapted_muse_tool_activity(
-                request_payload=request_payload,
-                session_id=session_id,
-                chunks=response_body,
-                start_time=datetime.now(timezone.utc),
-                end_time=datetime.now(timezone.utc),
-                provider_bound_body=provider_bound_body,
-            )
+        await _record_nonstream_adapted_muse_tool_activity(
+            request=request,
+            catalog=catalog,
+            request_payload=request_payload,
+            session_id=session_id,
+            response_body=response_body,
+            provider_bound_body=provider_bound_body,
+        )
     response = Response(
         content=response_body,
         status_code=upstream_response.status_code,

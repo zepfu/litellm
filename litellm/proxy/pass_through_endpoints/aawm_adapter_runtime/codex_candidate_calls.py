@@ -8848,6 +8848,97 @@ async def _handle_codex_nvidia_completion_adapter_route(
     return validated_response
 
 
+def _muse_code_alias_tool_activity_stream(
+    original_iterator: Any,
+    *,
+    provenance: Any,
+    adapter_model: str,
+    provider_bound_body: dict[str, Any],
+) -> Any:
+    """Stamp alias provenance and record delivered Muse function calls."""
+
+    from datetime import UTC, datetime
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.encrypted_reasoning_provenance import (
+        _stamp_encrypted_reasoning_in_sse_event,
+        _stamp_route_identity_in_sse_event,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.sse import (
+        _iter_sse_event_blocks_with_separator,
+    )
+
+    delivered_sse = bytearray()
+    started_at = datetime.now(UTC)
+
+    async def _provenance_iterator() -> Any:
+        event_blocks = _iter_sse_event_blocks_with_separator(original_iterator)
+        try:
+            async for event_block, has_separator in event_blocks:
+                lines = event_block.split("\n")
+                data_indexes = [
+                    index
+                    for index, line in enumerate(lines)
+                    if line == "data" or line.startswith("data:")
+                ]
+                if data_indexes:
+                    data = "\n".join(
+                        lines[index][5:].removeprefix(" ")
+                        for index in data_indexes
+                    )
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        event = None
+                    if isinstance(event, dict):
+                        encrypted_changed = _stamp_encrypted_reasoning_in_sse_event(
+                            event, provenance
+                        )
+                        identity_changed = _stamp_route_identity_in_sse_event(
+                            event, provenance
+                        )
+                        if encrypted_changed or identity_changed:
+                            stamped_lines = [
+                                line
+                                for line in lines
+                                if line != "data" and not line.startswith("data:")
+                            ]
+                            stamped_lines.insert(
+                                data_indexes[0],
+                                "data: "
+                                + json.dumps(
+                                    event, ensure_ascii=False, separators=(",", ":")
+                                ),
+                            )
+                            event_block = "\n".join(stamped_lines)
+                delivered = event_block + ("\n\n" if has_separator else "")
+                if len(delivered_sse) < 8 * 1024 * 1024:
+                    delivered_sse.extend(delivered.encode())
+                yield delivered
+        finally:
+            try:
+                from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
+                    _record_adapted_muse_tool_activity,
+                )
+
+                await _record_adapted_muse_tool_activity(
+                    request_payload={"model": adapter_model},
+                    session_id="",
+                    chunks=bytes(delivered_sse),
+                    start_time=started_at,
+                    end_time=datetime.now(UTC),
+                    provider_bound_body=provider_bound_body,
+                )
+            finally:
+                try:
+                    await event_blocks.aclose()
+                finally:
+                    close = getattr(original_iterator, "aclose", None)
+                    if callable(close):
+                        await close()
+
+    return _provenance_iterator()
+
+
 async def _perform_codex_auto_agent_muse_code_responses_request(
     *,
     request: Request,
@@ -8855,14 +8946,9 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
     request_body: dict[str, Any],
 ) -> Response:
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.encrypted_reasoning_provenance import (
-        _stamp_encrypted_reasoning_in_sse_event,
-        _stamp_route_identity_in_sse_event,
         build_producer_provenance_from_egress_context,
         stamp_encrypted_reasoning_provenance_in_response,
         stamp_route_identity_in_response,
-    )
-    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.sse import (
-        _iter_sse_event_blocks_with_separator,
     )
     from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
         MUSE_CODE_RESPONSES_UPSTREAM_URL,
@@ -8911,81 +8997,14 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
         request_body=canonical_request_body,
     )
     if isinstance(response, StreamingResponse):
-        from datetime import datetime, timezone
-
-        original_iterator = response.body_iterator
-        delivered_sse = bytearray()
-        started_at = datetime.now(timezone.utc)
-
-        async def _provenance_iterator() -> Any:
-            event_blocks = _iter_sse_event_blocks_with_separator(original_iterator)
-            try:
-                async for event_block, has_separator in event_blocks:
-                    lines = event_block.split("\n")
-                    data_indexes = [
-                        index
-                        for index, line in enumerate(lines)
-                        if line == "data" or line.startswith("data:")
-                    ]
-                    if data_indexes:
-                        data = "\n".join(
-                            lines[index][5:].removeprefix(" ")
-                            for index in data_indexes
-                        )
-                        try:
-                            event = json.loads(data)
-                        except json.JSONDecodeError:
-                            event = None
-                        if isinstance(event, dict):
-                            encrypted_changed = _stamp_encrypted_reasoning_in_sse_event(
-                                event, provenance
-                            )
-                            identity_changed = _stamp_route_identity_in_sse_event(
-                                event, provenance
-                            )
-                            if encrypted_changed or identity_changed:
-                                stamped_lines = [
-                                    line
-                                    for line in lines
-                                    if line != "data" and not line.startswith("data:")
-                                ]
-                                stamped_lines.insert(
-                                    data_indexes[0],
-                                    "data: "
-                                    + json.dumps(
-                                        event, ensure_ascii=False, separators=(",", ":")
-                                    ),
-                                )
-                                event_block = "\n".join(stamped_lines)
-                    delivered = event_block + ("\n\n" if has_separator else "")
-                    if len(delivered_sse) < 8 * 1024 * 1024:
-                        delivered_sse.extend(delivered.encode())
-                    yield delivered
-            finally:
-                try:
-                    from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
-                        _record_adapted_muse_tool_activity,
-                    )
-
-                    await _record_adapted_muse_tool_activity(
-                        request_payload={"model": adapter_model},
-                        session_id="",
-                        chunks=bytes(delivered_sse),
-                        start_time=started_at,
-                        end_time=datetime.now(timezone.utc),
-                        provider_bound_body=canonical_request_body,
-                    )
-                finally:
-                    try:
-                        await event_blocks.aclose()
-                    finally:
-                        close = getattr(original_iterator, "aclose", None)
-                        if callable(close):
-                            await close()
-
         # Apply after validation so both lazy forwarding and exhausted replay
         # retain this candidate's identity, independent of HTTP chunking.
-        response.body_iterator = _provenance_iterator()
+        response.body_iterator = _muse_code_alias_tool_activity_stream(
+            response.body_iterator,
+            provenance=provenance,
+            adapter_model=adapter_model,
+            provider_bound_body=canonical_request_body,
+        )
         response = _bind_responses_wire_stream(
             response,
             request=request,
