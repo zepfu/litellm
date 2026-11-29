@@ -1426,6 +1426,146 @@ async def test_codex_muse_candidate_adapts_stock_tool_search_and_continuation(
     assert forwarded["previous_response_id"] == "resp_meta_tool_search"
 
 
+def test_native_muse_request_forwards_identity_headers_unmodified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = _muse_responses_body(stream=False)
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            json={"id": "resp_meta", "model": "muse-spark-1.3-contributor"},
+            headers={"content-type": "application/json"},
+            request=request,
+        ),
+    )
+    headers = _muse_identity_headers()
+    headers["x-api-version"] = "1.0.0"
+
+    response = _request(
+        _app(),
+        "POST",
+        "/responses",
+        content=body,
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    outbound = requests[0].headers
+    assert outbound["user-agent"] == headers["user-agent"]
+    assert outbound["x-client-id"] == "tbh:exec"
+    assert outbound["x-api-version"] == "1.0.0"
+    assert outbound["x-tbh-session-id"] == headers["x-tbh-session-id"]
+    assert (
+        outbound["x-meta-ai-gateway-session-id"]
+        == headers["x-meta-ai-gateway-session-id"]
+    )
+    assert outbound["authorization"] == headers["Authorization"]
+    assert json.loads(requests[0].content) == json.loads(body)
+
+
+@pytest.mark.asyncio
+async def test_codex_muse_outbound_headers_use_native_contract_and_keep_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            json={"id": "resp_meta_headers", "model": "muse-spark-1.3-contributor"},
+            headers={"content-type": "application/json"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    session_id = "22222222-2222-2222-2222-222222222222"
+    codex_user_agent = "codex_exec/0.172.0"
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/openai_passthrough/v1/responses",
+            "raw_path": b"/openai_passthrough/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"accept", b"text/event-stream"),
+                (b"authorization", b"Bearer litellm-virtual-key"),
+                (b"user-agent", codex_user_agent.encode("latin-1")),
+                (b"originator", b"codex_exec"),
+                (b"x-client-id", b"codex-cli"),
+                (b"x-api-version", b"2026-01-01"),
+                (b"session_id", session_id.encode("latin-1")),
+                (b"x-tbh-session-id", b"codex-session-must-not-pass"),
+            ],
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+        }
+    )
+    tool = {
+        "type": "function",
+        "name": "read_file",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "limit": {"type": "number", "description": "Optional line cap."},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    }
+
+    response = await muse_code_gateway.proxy_muse_code_responses_candidate(
+        request,
+        {
+            "model": "muse-spark-1.3-contributor",
+            "input": "Reply exactly pong.",
+            "stream": False,
+            "tools": [tool],
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(requests) == 1
+    outbound = requests[0].headers
+    assert outbound["user-agent"] == muse_code_gateway.MUSE_CODE_OUTBOUND_USER_AGENT
+    assert outbound["user-agent"].startswith(
+        muse_code_gateway.MUSE_CODE_USER_AGENT_PREFIX
+    )
+    assert outbound["x-client-id"] == muse_code_gateway.MUSE_CODE_OUTBOUND_CLIENT_ID
+    assert outbound["x-client-id"].startswith(
+        muse_code_gateway.MUSE_CODE_CLIENT_ID_PREFIX
+    )
+    assert "x-api-version" not in outbound
+    assert outbound["x-tbh-session-id"] == session_id
+    assert outbound["x-meta-ai-gateway-session-id"] == session_id
+    assert outbound["authorization"] == "Bearer muse-host-bearer"
+    assert "litellm-virtual-key" not in outbound["authorization"]
+    assert codex_user_agent not in outbound["user-agent"]
+    assert outbound.get("x-client-id") != "codex-cli"
+    assert "originator" not in {name.lower() for name in outbound}
+    attribution = muse_code_gateway.muse_code_adapted_client_attribution(request)
+    assert attribution["user_agent"] == codex_user_agent
+    assert attribution["client_id"] == "codex-cli"
+    assert attribution["originator"] == "codex_exec"
+    forwarded = json.loads(requests[0].content)
+    limit_schema = forwarded["tools"][0]["parameters"]["properties"]["limit"]
+    assert limit_schema["type"] == "number"
+    assert limit_schema["description"] == "Optional line cap."
+    assert forwarded["tools"][0]["parameters"]["required"] == ["path"]
+    assert muse_code_gateway.muse_code_adapted_client_attribution(request)[
+        "user_agent"
+    ] == codex_user_agent
+
+
 @pytest.mark.asyncio
 async def test_codex_muse_alias_adapts_apply_patch_for_resolved_wonder_model(
     monkeypatch: pytest.MonkeyPatch,

@@ -75,6 +75,16 @@ MUSE_CODE_GATEWAY_PREFIX = "/muse-code"
 MUSE_CODE_ROUTE_FAMILY = "muse_code"
 MUSE_CODE_CLIENT_ID_PREFIX = "tbh:"
 MUSE_CODE_USER_AGENT_PREFIX = "muse-build"
+# Captured from Muse Code 1.4.25 ``exec --base-url`` against a local witness.
+# Authorization is supplied by the existing auth path and is not part of this
+# identity contract. ``x-api-version`` is absent on ``POST /v1/responses``.
+MUSE_CODE_OUTBOUND_CLIENT_ID = "tbh:exec"
+MUSE_CODE_OUTBOUND_USER_AGENT = (
+    "muse-build/1.4.25 (non-interactive; linux-x86_64; "
+    "build 277a7fe7b7a0138f86e86ee242b96cdde25dfe2b)"
+)
+_MUSE_CODE_OUTBOUND_API_VERSION_HEADER = "x-api-version"
+_MUSE_CODE_ADAPTED_CLIENT_ATTRIBUTION_STATE = "aawm_muse_adapted_client"
 MUSE_CODE_MODEL_ID_PREFIX = "muse-"
 MUSE_CODE_CATALOG_UPSTREAM_URL = "https://api.meta.ai/muse-code/models"
 MUSE_CODE_RESPONSES_UPSTREAM_URL = "https://api.meta.ai/v1/responses"
@@ -93,6 +103,12 @@ _MUSE_CODE_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 _MUSE_CODE_SESSION_HEADER_NAMES: tuple[str, ...] = (
     "x-meta-ai-gateway-session-id",
     "x-tbh-session-id",
+)
+# Stock Codex sends its session on ``session_id``. Adapted requests copy that
+# value onto the native Muse session headers. It is not a native header.
+_MUSE_CODE_INBOUND_CODEX_SESSION_HEADER_NAMES: tuple[str, ...] = (
+    "session_id",
+    "x-codex-session-id",
 )
 _MUSE_CODE_FORWARDED_REQUEST_HEADERS: frozenset[str] = frozenset(
     {
@@ -398,6 +414,18 @@ def _is_muse_client_identity(request: Request) -> bool:
 
 
 def _muse_code_session_id(request: Request) -> str:
+    """Session id for the outbound Muse contract.
+
+    Native Muse clients keep ``x-tbh-session-id`` /
+    ``x-meta-ai-gateway-session-id``. Adapted Codex requests prefer the
+    inbound ``session_id`` and copy it onto those native names.
+    """
+
+    if not _is_muse_client_identity(request):
+        for name in _MUSE_CODE_INBOUND_CODEX_SESSION_HEADER_NAMES:
+            value = _header_value(request, name)
+            if value:
+                return value
     for name in _MUSE_CODE_SESSION_HEADER_NAMES:
         value = _header_value(request, name)
         if value:
@@ -864,6 +892,62 @@ def _restore_codex_custom_tool_response(
     return response
 
 
+def muse_code_adapted_client_attribution(request: Request) -> dict[str, str]:
+    """Original Codex identity retained for internal attribution.
+
+    Outbound Meta headers do not carry these values. The map is stored on the
+    request before the wire headers are replaced.
+    """
+
+    state = getattr(request, "state", None)
+    stored = getattr(state, _MUSE_CODE_ADAPTED_CLIENT_ATTRIBUTION_STATE, None)
+    if isinstance(stored, dict):
+        return {
+            key: value
+            for key, value in stored.items()
+            if isinstance(key, str) and isinstance(value, str) and value
+        }
+    return {}
+
+
+def _remember_adapted_client_attribution(request: Request) -> None:
+    user_agent = _muse_code_user_agent(request)
+    client_id = _muse_code_client_id(request)
+    originator = _header_value(request, "originator")
+    attribution = {
+        key: value
+        for key, value in (
+            ("user_agent", user_agent),
+            ("client_id", client_id),
+            ("originator", originator),
+        )
+        if value
+    }
+    state = getattr(request, "state", None)
+    if state is not None:
+        setattr(state, _MUSE_CODE_ADAPTED_CLIENT_ATTRIBUTION_STATE, attribution)
+
+
+def _apply_muse_outbound_identity(
+    headers: dict[str, str],
+    *,
+    request: Request,
+) -> None:
+    """Replace Codex client identity with the captured native Muse contract."""
+
+    _remember_adapted_client_attribution(request)
+    headers["user-agent"] = MUSE_CODE_OUTBOUND_USER_AGENT
+    headers["x-client-id"] = MUSE_CODE_OUTBOUND_CLIENT_ID
+    headers.pop(_MUSE_CODE_OUTBOUND_API_VERSION_HEADER, None)
+    session_id = _muse_code_session_id(request)
+    if session_id:
+        for name in _MUSE_CODE_SESSION_HEADER_NAMES:
+            headers[name] = session_id
+    else:
+        for name in _MUSE_CODE_SESSION_HEADER_NAMES:
+            headers.pop(name, None)
+
+
 def _get_upstream_headers(request: Request) -> dict[str, str]:
     headers: dict[str, str] = {}
     muse_client = _is_muse_client_identity(request)
@@ -874,7 +958,14 @@ def _get_upstream_headers(request: Request) -> dict[str, str]:
                 continue
             if lowered == "content-length":
                 continue
+            if (
+                not muse_client
+                and lowered == _MUSE_CODE_OUTBOUND_API_VERSION_HEADER
+            ):
+                continue
             headers[lowered] = value
+    if not muse_client:
+        _apply_muse_outbound_identity(headers, request=request)
     if "authorization" not in headers:
         bearer = load_muse_code_server_bearer()
         if bearer is not None:
@@ -1050,6 +1141,7 @@ def _build_gateway_route_state(
     request_body: bytes,
     catalog: bool,
     session_id: str,
+    request: Request | None = None,
 ) -> tuple[_GatewayRequestPayload, _GatewayRouteKwargs, Optional[dict[str, Any]]]:
     parsed_body = None if catalog else _parse_gateway_json_body(request_body)
     model = _get_gateway_route_model(request_body, catalog=catalog)
@@ -1069,6 +1161,10 @@ def _build_gateway_route_state(
     if session_id:
         metadata["session_id"] = session_id
         metadata["muse_code_session_id"] = session_id
+    if request is not None and not _is_muse_client_identity(request):
+        attribution = muse_code_adapted_client_attribution(request)
+        if attribution:
+            metadata["muse_code_inbound_client"] = attribution
     kwargs = _GatewayRouteKwargs(litellm_params={"metadata": metadata})
     return request_payload, kwargs, parsed_body
 
@@ -1338,10 +1434,13 @@ async def _proxy_muse_code_request(
     if request_body is None:
         request_body = await request.body()
     session_id = _muse_code_session_id(request)
+    if not _is_muse_client_identity(request):
+        _remember_adapted_client_attribution(request)
     request_payload, route_kwargs, provider_bound_body = _build_gateway_route_state(
         request_body=request_body,
         catalog=catalog,
         session_id=session_id,
+        request=request,
     )
     canonical_provider_bound_body = provider_bound_body
     if not catalog:
@@ -1354,6 +1453,7 @@ async def _proxy_muse_code_request(
             request_body=request_body,
             catalog=catalog,
             session_id=session_id,
+            request=request,
         )
 
     try:

@@ -293,18 +293,30 @@ and are not these per-token rates.
 
 ### Credentials
 
-`musela` is Meta OAuth pass-through. Muse already authenticates with
-Meta; alpha forwards the inbound `Authorization: Bearer` plus
-`x-client-id` and, on model calls, `x-tbh-session-id` /
-`x-meta-ai-gateway-session-id` / `traceparent`. Missing or malformed
-Bearer from a Muse client fails closed. Do not treat the Meta token as
-a LiteLLM virtual key, and do not put Meta OAuth tokens or API keys in
-Compose, Langfuse, or `session_history`. Host Muse login stays in
-`~/.config/muse/auth.json`. Alpha mounts that directory read-only so
-Codex-selected `muse-spark-*` ids can use the same Meta credential
+`musela` is Meta OAuth pass-through. A native Muse client keeps its
+inbound `Authorization: Bearer`, `User-Agent`, `x-client-id`, and any
+`x-api-version` it sent. Model calls also keep
+`x-tbh-session-id`, `x-meta-ai-gateway-session-id`, and `traceparent`.
+Muse Code 1.4.25 does not send `x-api-version` on `POST /v1/responses`.
+Missing or malformed Bearer from a Muse client fails closed. Do not
+treat the Meta token as a LiteLLM virtual key, and do not put Meta
+OAuth tokens or API keys in Compose, Langfuse, or `session_history`.
+Host Muse login stays in `~/.config/muse/auth.json`. Alpha mounts that
+directory read-only so Codex-selected `muse-spark-*` ids and managed
+`muse_code` aliases can use the same Meta credential
 (`AAWM_MUSE_CODE_AUTH_FILE`, default
 `/home/zepfu/.config/muse/auth.json`) without forwarding Codex's
 LiteLLM Bearer.
+
+Adapted Codex requests are classified before header replacement, so
+tool adaptation stays on and native forwarding stays unchanged. At the
+outbound HTTP boundary the gateway replaces Codex `User-Agent` and
+`x-client-id` with the native contract (`muse-build/…` and `tbh:exec`),
+omits `x-api-version`, and copies the inbound `session_id` onto both
+native session headers. The original Codex user agent, client id, and
+`originator` stay on the internal attribution path and are not sent to
+Meta. Direct catalog-model calls and managed alias candidates share
+that gateway. Another Muse alias is configuration only.
 
 Enable the facade only on alpha:
 
