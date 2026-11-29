@@ -860,6 +860,183 @@ class TestSotaXaiCandidateToolAdaptation:
         assert restored_item["call_id"] == self._CALL_ID
 
 
+class TestMuseCustomToolAdaptation:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.asyncio
+    async def test_muse_candidate_adapts_patch_continuation_and_restores_output(
+        self,
+        stream: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        from fastapi.responses import Response, StreamingResponse
+
+        from litellm.proxy.pass_through_endpoints import (
+            llm_passthrough_endpoints as lpe,
+            muse_code_gateway,
+        )
+
+        patch_text = "\n".join(
+            (
+                "*** Begin Patch",
+                "*** Update File: answer.txt",
+                "@@",
+                "-old",
+                "+new",
+                "*** End Patch",
+            )
+        )
+        request_body = {
+            "model": "muse-spark-1.3",
+            "stream": stream,
+            "tools": [
+                {"type": "function", "name": "before_patch"},
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply a patch.",
+                    "format": {
+                        "type": "grammar",
+                        "syntax": "lark",
+                        "definition": "start: /.+/",
+                    },
+                },
+                {
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "tools": [{"type": "function", "name": "send_message"}],
+                },
+                {"type": "tool_search", "name": "tool_search"},
+                {"type": "web_search", "name": "web_search"},
+            ],
+            "tool_choice": {"type": "custom", "name": "apply_patch"},
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "name": "apply_patch",
+                    "call_id": "call_prior_patch",
+                    "input": patch_text,
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_prior_patch",
+                    "output": "Applied.",
+                },
+                {"type": "message", "role": "user", "content": "Continue."},
+            ],
+        }
+        original_request_body = deepcopy(request_body)
+        upstream_response = {
+            "id": "resp_muse_patch",
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "id": "fc_muse_patch",
+                "type": "function_call",
+                "call_id": "call_new_patch",
+                "name": "apply_patch",
+                "arguments": json.dumps({"input": patch_text}),
+            }],
+        }
+        proxied_request_bodies = []
+
+        async def _proxy_candidate(request: Any, *, request_body: dict[str, Any]):
+            proxied_request_bodies.append(deepcopy(request_body))
+            if stream:
+                return StreamingResponse(
+                    lpe._responses_sse_from_repaired_response_body(upstream_response),
+                    media_type="text/event-stream",
+                )
+            return Response(
+                content=json.dumps(upstream_response),
+                media_type="application/json",
+            )
+
+        monkeypatch.setattr(
+            muse_code_gateway,
+            "proxy_muse_code_responses_candidate",
+            _proxy_candidate,
+        )
+        monkeypatch.setattr(
+            lpe,
+            "_build_malformed_tool_call_intake_context",
+            lambda *args, **kwargs: {},
+        )
+
+        result = await lpe._perform_codex_auto_agent_muse_code_responses_request(
+            request=MagicMock(headers={}),
+            candidate={"route_family": "muse_code", "model": "muse-spark-1.3"},
+            request_body=request_body,
+        )
+
+        provider_body = proxied_request_bodies[0]
+        provider_tools = provider_body["tools"]
+        assert [tool["name"] for tool in provider_tools] == [
+            "before_patch",
+            "apply_patch",
+            "collaboration",
+            "tool_search",
+            "web_search",
+        ]
+        assert provider_tools[0] == original_request_body["tools"][0]
+        assert provider_tools[1]["type"] == "function"
+        assert provider_tools[1]["parameters"] == {
+            "type": "object",
+            "properties": {
+                "input": {
+                    "type": "string",
+                    "description": (
+                        "Raw input for the client-hosted custom tool. For "
+                        "apply_patch this must be the complete patch text."
+                    ),
+                }
+            },
+            "required": ["input"],
+            "additionalProperties": False,
+        }
+        assert provider_tools[2:] == original_request_body["tools"][2:]
+        assert provider_body["tool_choice"] == {
+            "type": "function",
+            "name": "apply_patch",
+        }
+        assert provider_body["input"][0]["type"] == "function_call"
+        assert provider_body["input"][0]["name"] == "apply_patch"
+        assert provider_body["input"][0]["call_id"] == "call_prior_patch"
+        assert json.loads(provider_body["input"][0]["arguments"]) == {
+            "input": patch_text
+        }
+        assert provider_body["input"][1] == {
+            "type": "function_call_output",
+            "call_id": "call_prior_patch",
+            "output": "Applied.",
+        }
+        assert provider_body["input"][2] == original_request_body["input"][2]
+        assert request_body == original_request_body
+
+        if isinstance(result, StreamingResponse):
+            chunks = [chunk async for chunk in result.body_iterator]
+            rendered = "".join(
+                chunk.decode() if isinstance(chunk, bytes) else str(chunk)
+                for chunk in chunks
+            )
+            payloads = [
+                json.loads(line.removeprefix("data: "))
+                for line in rendered.splitlines()
+                if line.startswith("data: {")
+            ]
+            restored_call = next(
+                payload["item"]
+                for payload in payloads
+                if isinstance(payload.get("item"), dict)
+                and payload["item"].get("type") == "custom_tool_call"
+            )
+        else:
+            restored_call = json.loads(result.body)["output"][0]
+        assert restored_call["type"] == "custom_tool_call"
+        assert restored_call["call_id"] == "call_new_patch"
+        assert restored_call["input"] == patch_text
+        assert "arguments" not in restored_call
+
+
 
 # -- Fix 1 regression: namespace tool adaptation before chat-completion --
 

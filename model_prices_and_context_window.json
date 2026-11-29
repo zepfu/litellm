@@ -43467,6 +43467,9 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
+        "custom_tool_function_adapters": [
+            "apply_patch"
+        ],
         "supports_vision": true,
         "supports_web_search": true,
         "source": "https://dev.meta.ai/docs/pricing-rate-limits.md",
@@ -43527,6 +43530,9 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
+        "custom_tool_function_adapters": [
+            "apply_patch"
+        ],
         "supports_vision": true,
         "supports_web_search": true,
         "source": "https://dev.meta.ai/docs/pricing-rate-limits.md",
@@ -43587,6 +43593,9 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
+        "custom_tool_function_adapters": [
+            "apply_patch"
+        ],
         "supports_vision": true,
         "supports_web_search": true,
         "source": "https://dev.meta.ai/docs/pricing-rate-limits.md",
@@ -43647,6 +43656,9 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
+        "custom_tool_function_adapters": [
+            "apply_patch"
+        ],
         "supports_vision": true,
         "supports_web_search": true,
         "source": "https://dev.meta.ai/docs/pricing-rate-limits.md",

@@ -8873,6 +8873,10 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
     if candidate.get("route_family") != MUSE_CODE_ROUTE_FAMILY:
         raise ValueError("Muse Code alias candidates require muse_code.")
     adapter_model = candidate["model"]
+    canonical_request_body = request_body
+    request_body, _adapted_custom_tools = (
+        _adapt_codex_custom_tools_to_functions_from_request_body(request_body)
+    )
     metadata = request_body.get("litellm_metadata")
     identity_request_body = {
         "model": adapter_model,
@@ -8894,13 +8898,13 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
         adapter_label="Muse Code",
         intake_context=_build_malformed_tool_call_intake_context(
             request,
-            request_body,
+            canonical_request_body,
             adapter="codex_auto_agent_muse_code_responses",
             upstream_url=MUSE_CODE_RESPONSES_UPSTREAM_URL,
             provider=MUSE_CODE_ROUTE_FAMILY,
         ),
         codex_request=request,
-        request_body=request_body,
+        request_body=canonical_request_body,
     )
     if isinstance(response, StreamingResponse):
         original_iterator = response.body_iterator

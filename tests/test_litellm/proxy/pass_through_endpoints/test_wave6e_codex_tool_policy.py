@@ -600,6 +600,38 @@ class TestModelCapabilityLookups:
                     == expected_namespaces
                 )
 
+    def test_muse_custom_tool_adapter_policy_in_canonical_and_bundled_catalogs(self):
+        from pathlib import Path
+
+        repo = Path(__file__).resolve().parents[4]
+        canonical = json.loads(
+            (repo / "model_prices_and_context_window.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        load_bundled_model_cost_map_for_codex_policy.cache_clear()
+        bundled = load_bundled_model_cost_map_for_codex_policy()
+        models = (
+            "muse-spark-1.3",
+            "muse-spark-1.3-contributor",
+            "muse_code/muse-spark-1.3",
+            "muse_code/muse-spark-1.3-contributor",
+        )
+        live_callbacks = _make_callbacks(canonical)
+        bundled_callbacks = _make_callbacks({})
+
+        for model in models:
+            assert canonical[model]["custom_tool_function_adapters"] == [
+                "apply_patch"
+            ]
+            assert bundled[model]["custom_tool_function_adapters"] == [
+                "apply_patch"
+            ]
+            for callbacks in (live_callbacks, bundled_callbacks):
+                assert get_custom_tool_function_adapter_names_for_model(
+                    model, callbacks=callbacks
+                ) == {"apply_patch"}
+
 
 # ---------------------------------------------------------------------------
 # Custom-tool-to-function adaptation
