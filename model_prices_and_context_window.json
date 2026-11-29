@@ -10800,9 +10800,10 @@
                     },
                     "rates": {
                         "input_usd_per_million_tokens": 0,
-                        "output_usd_per_million_tokens": 0
+                        "output_usd_per_million_tokens": 0,
+                        "cache_read_usd_per_million_tokens": 0
                     },
-                    "cache_mode": "none",
+                    "cache_mode": "provider_cache_read",
                     "equivalence_status": "not_applicable",
                     "equivalence_evidence": "Official Cohere North Mini Code page states both trial and production API keys are free until rate limits are reached. Model Vault production capacity pricing is separate and is not converted to API token rates.",
                     "source": {
