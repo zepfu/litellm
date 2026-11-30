@@ -8094,6 +8094,8 @@ def install(host_globals: dict) -> None:
         "_apply_cohere_credential_lane_cooldown",
         "_apply_zen_account_lane_cooldown",
         "_apply_openrouter_credit_lane_cooldown",
+        "_apply_kimi_code_request_gates",
+        "_kimi_quota_decision",
         "_is_finite_number",
         "_cohere_observation_exhausted",
         "_cohere_local_quota_exhausted",

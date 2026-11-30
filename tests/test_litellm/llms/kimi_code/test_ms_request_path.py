@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from litellm.llms.kimi_code.failure_policy import policy_for_kimi_code_failure
 from litellm.llms.kimi_code.metadata_gate import KimiMetadataGate
@@ -36,6 +38,9 @@ from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
 )
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing.admission import (
     reset_admission_state_for_tests,
+)
+from litellm.proxy.pass_through_endpoints.aawm_alias_routing.state import (
+    AliasRoutingStateManager,
 )
 
 _NOW = 1_700_000_000.0
@@ -353,24 +358,85 @@ def _loop_parallel_runner():
 
 
 @pytest.mark.asyncio
-async def test_candidate_loop_releases_on_completion_and_admits_the_next_call() -> None:
-    """N finished transports free the lease, so call N+1 reaches the provider."""
+async def test_candidate_loop_releases_on_completion_and_admits_the_next_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N finished handle_alias_route calls free the lease, so call N+1 is admitted."""
 
+    if "run_kimi_parallel_attempt" not in getattr(_nested_transport(), "co_names", ()):
+        raise AssertionError("candidate loop no longer calls run_kimi_parallel_attempt")
     reset_admission_state_for_tests()
-    runner = _loop_parallel_runner()
-    gate = KimiParallelGate(limit=1, account_hash=_ACCOUNT)
+    monkeypatch.setattr(candidate_loop, "alias_routing_state", AliasRoutingStateManager())
     contacts: list[str] = []
-    candidate = _kimi_candidate(parallel_limit=1)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai_passthrough/v1/responses",
+            "headers": [(b"user-agent", b"codex-cli/1.0")],
+            "query_string": b"",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+            "scheme": "http",
+        }
+    )
+    candidate = _kimi_candidate(parallel_limit=1, route_family="kimi_code_chat")
 
-    async def transport(**_kwargs: object) -> SimpleNamespace:
-        contacts.append("provider")
-        return SimpleNamespace(body="ok")
+    async def _select(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "candidate": dict(candidate),
+            "lane_key": "kimi-code:k3",
+            "cooldown_key": "kimi-code:k3",
+            "selection_reason": "first_available",
+            "skipped": [],
+        }
 
-    await runner(candidate, transport, gate=gate, candidate_body={})
-    await runner(candidate, transport, gate=gate, candidate_body={})
+    async def _perform(*, candidate: dict[str, Any], candidate_body: dict[str, Any]) -> dict[str, Any]:
+        contacts.append(str(candidate.get("model")))
+        return {"ok": True, "body": candidate_body}
 
-    assert contacts == ["provider", "provider"]
-    assert gate.try_acquire(now=time.time()).allowed is True
+    async def _no_cooldown(_key: str) -> tuple[float, str]:
+        return 0.0, "memory"
+
+    async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    services = SimpleNamespace(
+        select_candidate_fn=_select,
+        perform_candidate_request_fn=_perform,
+        resolve_cooldown_publication_fn=None,
+        publish_cooldown_memory_fn=None,
+        persist_cooldown_fn=None,
+        set_session_affinity_fn=_noop_async,
+        add_alias_metadata_fn=lambda body, **_kwargs: body,
+        raise_redispatch_fn=None,
+    )
+
+    async def _one_route() -> object:
+        return await candidate_loop.handle_alias_route(
+            services,
+            alias_family="codex_auto_agent",
+            alias_model="basic",
+            request=request,
+            prepared_request_body={"model": "basic", "input": "hello", "stream": False},
+            max_candidate_attempts=1,
+            get_active_cooldown_state_fn=_no_cooldown,
+            attempts_metadata_key="attempts",
+            skipped_candidates_metadata_key="skipped",
+            no_candidate_detail="no candidates",
+            log_label="Codex",
+        )
+
+    try:
+        first = await _one_route()
+        second = await _one_route()
+    finally:
+        monkeypatch.undo()
+        _configure_selection()
+
+    assert contacts == ["k3", "k3"]
+    assert first["ok"] is True
+    assert second["ok"] is True
 
 
 @pytest.mark.asyncio
