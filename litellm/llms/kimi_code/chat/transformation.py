@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator, List, Optional, Tuple, Union, cast
 
 import httpx
 
+from litellm.llms.kimi_code.credential_expiry import (
+    SAFETY_WINDOW_SECONDS,
+    kimi_expiry_action,
+    normalize_kimi_expiry_unix,
+)
 from litellm.llms.kimi_code.credential_path import (
     DEFAULT_KIMI_CREDENTIAL_PATH,
     LITELLM_KIMI_OAUTH_AUTH_FILE_ENV,
@@ -117,7 +121,12 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
         return Path(resolve_kimi_credential_path().path)
 
     @classmethod
-    def _get_access_token(cls) -> str:
+    def _get_access_token(
+        cls,
+        *,
+        now: Optional[float] = None,
+        window_seconds: float = SAFETY_WINDOW_SECONDS,
+    ) -> str:
         credential_path = cls._credential_path()
         try:
             payload = json.loads(credential_path.read_text(encoding="utf-8"))
@@ -133,33 +142,21 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
         if not isinstance(access_token, str) or not access_token.strip():
             raise KimiCodeAuthenticationError("access token is missing")
 
-        expires_at = cls._parse_expiry(payload.get("expires_at"))
-        if expires_at is None:
+        decision = kimi_expiry_action(
+            payload,
+            time.time() if now is None else now,
+            window_seconds,
+        )
+        if decision == "missing":
             raise KimiCodeAuthenticationError("credential expiry is missing or malformed")
-        if expires_at <= time.time():
+        if decision == "refresh":
             raise KimiCodeAuthenticationError("access token is expired")
 
         return access_token
 
     @staticmethod
     def _parse_expiry(value: object) -> Optional[float]:
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, (int, float)):
-            return float(value) / 1000 if value > 10_000_000_000 else float(value)
-        if isinstance(value, str):
-            try:
-                return KimiCodeChatConfig._parse_expiry(float(value))
-            except ValueError:
-                try:
-                    normalized_value = f"{value[:-1]}+00:00" if value.endswith("Z") else value
-                    parsed_value = datetime.fromisoformat(normalized_value)
-                    if parsed_value.tzinfo is None:
-                        parsed_value = parsed_value.replace(tzinfo=timezone.utc)
-                    return parsed_value.timestamp()
-                except ValueError:
-                    return None
-        return None
+        return normalize_kimi_expiry_unix(value)
 
     @staticmethod
     def _user_agent() -> str:
