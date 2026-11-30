@@ -375,6 +375,9 @@ DEFAULT_ALIBABA_QUOTA_POLL_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_ALIBABA_QUOTA_GATEWAY_URL = "https://bailian-singapore-cs.alibabacloud.com/cli/api.json"
 DEFAULT_ALIBABA_QUOTA_POLL_MAX_ATTEMPTS = 2
 DEFAULT_ALIBABA_QUOTA_POLL_RETRY_BACKOFF_SECONDS = 0.5
+# Opens the start early only. The end stays closed: now >= end_at is not usable.
+ALIBABA_SUBSCRIPTION_CLOCK_SKEW_SECONDS = 120.0
+ALIBABA_SUBSCRIPTION_REFRESH_LEAD_FLOOR_SECONDS = 60.0
 ALIBABA_TOKEN_PLAN_USAGE_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
 ALIBABA_TOKEN_PLAN_SUBSCRIPTION_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/subscription"
 ALIBABA_TOKEN_PLAN_RESET_CARD_LIST_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/reset-card/list"
@@ -394,12 +397,12 @@ ALIBABA_TOKEN_PLAN_MODEL = "qwen-token-plan"
 # same reported Credit windows. Rows are emitted for each exact model identity so
 # the availability query can match alias candidates.
 ALIBABA_TOKEN_PLAN_ACTIVE_MODELS = (
-    "alibaba_token_plan/qwen3.8-max",
-    "alibaba_token_plan/qwen3.7-max",
-    "alibaba_token_plan/deepseek-v4.1-flash",
-    "alibaba_token_plan/qwen3.6-flash",
     "alibaba_token_plan/deepseek-v4-pro",
-    "alibaba_token_plan/glm-5.2",
+    "alibaba_token_plan/deepseek-v4.1-flash",
+    "alibaba_token_plan/glm-5.3",
+    "alibaba_token_plan/qwen3.7-max",
+    "alibaba_token_plan/qwen3.8-flash",
+    "alibaba_token_plan/qwen3.8-max",
 )
 ALIBABA_TOKEN_PLAN_SOURCE = "alibaba_token_plan_usage"
 ALIBABA_TOKEN_PLAN_PARSER_VERSION = "alibaba_token_plan_usage_v3"
@@ -12005,6 +12008,8 @@ def _parse_alibaba_subscription_payload(
     )
     if end_at <= start_at:
         raise ValueError("Alibaba subscription period is invalid.")
+    # Period membership is checked by _alibaba_subscription_is_usable. Parse
+    # stays fail-closed on missing bounds via _parse_alibaba_timestamp_ms.
     remaining_days = payload.get("remainingDays")
     if (
         isinstance(remaining_days, bool)
@@ -12024,6 +12029,63 @@ def _parse_alibaba_subscription_payload(
         "start_at": start_at,
         "end_at": end_at,
     }
+
+
+def _alibaba_subscription_interval(
+    subscription: Mapping[str, Any],
+) -> tuple[datetime, datetime]:
+    start_at = subscription.get("start_at")
+    end_at = subscription.get("end_at")
+    if not isinstance(start_at, datetime) or not isinstance(end_at, datetime):
+        raise ValueError("Alibaba subscription period bounds are unavailable.")
+    if start_at.tzinfo is None or end_at.tzinfo is None:
+        raise ValueError("Alibaba subscription period bounds are not timezone-aware.")
+    if end_at <= start_at:
+        raise ValueError("Alibaba subscription period is invalid.")
+    return start_at, end_at
+
+
+def _alibaba_subscription_is_usable(
+    subscription: Optional[Mapping[str, Any]],
+    now: datetime,
+) -> bool:
+    """Usable iff start_at - 120s <= now < end_at.
+
+    Skew opens the start early. At and after end_at stay not usable.
+    """
+    if not subscription or subscription.get("status") != "VALID":
+        return False
+    if now.tzinfo is None:
+        return False
+    try:
+        start_at, end_at = _alibaba_subscription_interval(subscription)
+    except (TypeError, ValueError):
+        return False
+    skew = timedelta(seconds=ALIBABA_SUBSCRIPTION_CLOCK_SKEW_SECONDS)
+    return start_at - skew <= now < end_at
+
+
+def _require_alibaba_subscription_usable(
+    subscription: Mapping[str, Any],
+    observed_at: datetime,
+) -> None:
+    if _alibaba_subscription_is_usable(subscription, observed_at):
+        return
+    raise ValueError("Alibaba Token Plan subscription is outside its active interval.")
+
+
+def _alibaba_subscription_refresh_lead_seconds(
+    config: ProviderStatusLoopConfig,
+    subscription: Mapping[str, Any],
+) -> float:
+    start_at, end_at = _alibaba_subscription_interval(subscription)
+    duration_seconds = (end_at - start_at).total_seconds()
+    poll_interval = float(config.alibaba_subscription_poll_interval_seconds)
+    proportional = max(
+        ALIBABA_SUBSCRIPTION_REFRESH_LEAD_FLOOR_SECONDS,
+        0.05 * duration_seconds,
+    )
+    return min(poll_interval, proportional)
 
 
 def _parse_alibaba_reset_card_text(
@@ -12155,6 +12217,7 @@ def _build_alibaba_quota_rate_limit_payloads(
     subscription: Mapping[str, Any],
     auth_source: str = "unknown",
 ) -> list[tuple[Any, ...]]:
+    _require_alibaba_subscription_usable(subscription, observed_at)
     definitions = (
         (
             "5h",
@@ -17156,12 +17219,32 @@ def _alibaba_subscription_refresh_due(
     *,
     now_monotonic: float,
     credential_fingerprint: str,
+    observed_at: datetime,
 ) -> bool:
     auth_changed = state.alibaba_auth_fingerprint != credential_fingerprint
     state.alibaba_auth_fingerprint = credential_fingerprint
+    interval_due = False
+    subscription = state.alibaba_subscription_payload
+    if subscription is not None:
+        try:
+            start_at, end_at = _alibaba_subscription_interval(subscription)
+        except ValueError:
+            interval_due = True
+        else:
+            lead_seconds = _alibaba_subscription_refresh_lead_seconds(
+                config,
+                subscription,
+            )
+            # Due before either boundary can invalidate the cache: not yet
+            # inside the interval, or inside the lead window before end_at.
+            interval_due = bool(
+                observed_at < start_at
+                or observed_at >= end_at - timedelta(seconds=lead_seconds)
+            )
     return bool(
         auth_changed
-        or state.alibaba_subscription_payload is None
+        or subscription is None
+        or interval_due
         or state.alibaba_subscription_last_attempt_monotonic is None
         or now_monotonic - state.alibaba_subscription_last_attempt_monotonic
         >= config.alibaba_subscription_poll_interval_seconds
@@ -17304,31 +17387,45 @@ def _collect_alibaba_current_quota(
         state,
         now_monotonic=now_monotonic,
         credential_fingerprint=str(auth["credential_fingerprint"]),
+        observed_at=observed_at,
     )
     if subscription_due:
         state.alibaba_subscription_last_attempt_monotonic = now_monotonic
-        state.alibaba_subscription_payload = None
-        fetched_subscription = _fetch_alibaba_quota_payload(
-            config,
-            api_name=ALIBABA_TOKEN_PLAN_SUBSCRIPTION_API,
-            endpoint="subscription",
-            auth=auth,
-            session=session,
-            task_state=state,
-        )
-        _merge_alibaba_fetch_summary(
-            summary,
-            fetched_subscription,
-            endpoint="subscription",
-        )
-        state.alibaba_subscription_payload = _parse_alibaba_subscription_payload(
-            fetched_subscription["payload"],
-        )
+        previous_subscription = state.alibaba_subscription_payload
+        try:
+            fetched_subscription = _fetch_alibaba_quota_payload(
+                config,
+                api_name=ALIBABA_TOKEN_PLAN_SUBSCRIPTION_API,
+                endpoint="subscription",
+                auth=auth,
+                session=session,
+                task_state=state,
+            )
+            _merge_alibaba_fetch_summary(
+                summary,
+                fetched_subscription,
+                endpoint="subscription",
+            )
+            parsed_subscription = _parse_alibaba_subscription_payload(
+                fetched_subscription["payload"],
+            )
+            _require_alibaba_subscription_usable(parsed_subscription, observed_at)
+        except Exception:
+            if _alibaba_subscription_is_usable(previous_subscription, observed_at):
+                state.alibaba_subscription_payload = previous_subscription
+            else:
+                state.alibaba_subscription_payload = None
+            raise
+        state.alibaba_subscription_payload = parsed_subscription
         summary["subscription_refreshed"] = True
+        summary["subscription_freshness_status"] = "fresh"
 
     subscription = state.alibaba_subscription_payload
-    if subscription is None:
+    if not _alibaba_subscription_is_usable(subscription, observed_at):
+        state.alibaba_subscription_payload = None
         raise ValueError("Alibaba Token Plan subscription metadata is unavailable.")
+    if summary.get("subscription_freshness_status") != "fresh":
+        summary["subscription_freshness_status"] = "stale"
 
     fetched_usage = _fetch_alibaba_quota_payload(
         config,
@@ -17455,9 +17552,12 @@ def _collect_alibaba_reset_card_inventory(
 def _record_alibaba_poll_failure(
     summary: Dict[str, Any],
     exc: BaseException,
+    *,
+    last_good_state_retained: bool,
 ) -> None:
     summary["telemetry_status"] = "degraded"
-    summary["last_good_state_retained"] = True
+    summary["last_good_state_retained"] = last_good_state_retained
+    summary["subscription_freshness_status"] = "stale" if last_good_state_retained else "unavailable"
     summary["error_class"] = exc.__class__.__name__
     summary["error_message"] = _redacted_failure_message(str(exc))
     if isinstance(exc, AlibabaQuotaPollError):
@@ -17518,6 +17618,7 @@ def _run_alibaba_quota_poll_task(
         "credential_reloaded": False,
         "credential_reset": False,
         "last_good_state_retained": False,
+        "subscription_freshness_status": "unavailable",
         **_alibaba_quota_request_contract_summary(config),
     }
     reset_summary = _new_alibaba_reset_card_inventory_summary()
@@ -17532,7 +17633,17 @@ def _run_alibaba_quota_poll_task(
         )
     except Exception as exc:
         summary["token_cached"] = bool(state.alibaba_access_token)
-        _record_alibaba_poll_failure(summary, exc)
+        retained = _alibaba_subscription_is_usable(
+            state.alibaba_subscription_payload,
+            observed_at,
+        )
+        if not retained:
+            state.alibaba_subscription_payload = None
+        _record_alibaba_poll_failure(
+            summary,
+            exc,
+            last_good_state_retained=retained,
+        )
 
     if quota_context is None:
         _mark_alibaba_reset_card_inventory_not_collected(

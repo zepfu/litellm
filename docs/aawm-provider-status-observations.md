@@ -1167,10 +1167,18 @@ an HTTP 401/403 triggers at most one remint per endpoint fetch, followed by a
 single replay. A still-failing replay fails closed as `auth` with no second
 mint. Mint HTTP 401/403 or a `NoPermission` mint envelope is also `auth`.
 A failed usage or subscription poll keeps the last-good subscription payload in
-memory only when the refresh was not attempted. A due subscription refresh
-that fails clears the cached subscription and does not collect reset-card
-inventory. A failed reset-card inventory leaves stored reset-card current
-rows unchanged and does not mark the current quota poll degraded.
+memory only while that payload is still inside its active interval
+(`start_at - 120s <= now < end_at`). A due subscription refresh replaces the
+cache only after the replacement is fully fetched, parsed, and still inside
+that interval. Fetch or parse failure retains the previous subscription when
+it is still active (`last_good_state_retained=true`,
+`subscription_freshness_status=stale`) and clears it when it is missing or
+outside the interval (`last_good_state_retained=false`,
+`subscription_freshness_status=unavailable`). An expired retained state cannot
+authorize inference or healthy quota. A successful refresh reports
+`subscription_freshness_status=fresh`. Either failure leaves reset-card
+inventory uncollected. A failed reset-card inventory leaves stored reset-card
+current rows unchanged and does not mark the current quota poll degraded.
 
 Each `alibaba_quota_poll` event reports value-free mint telemetry:
 `auth_source`, `token_cached`, `mint_attempted`, `mint_succeeded`,

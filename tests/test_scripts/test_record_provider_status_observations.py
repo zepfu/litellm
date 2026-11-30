@@ -775,6 +775,16 @@ def _alibaba_subscription_payload() -> dict:
     }
 
 
+def _alibaba_subscription_payload_active_at(now: datetime) -> dict:
+    """VALID fixture whose interval contains ``now`` (open at the end)."""
+    start_at = now - timedelta(days=1)
+    end_at = now + timedelta(days=29)
+    payload = _alibaba_subscription_payload()
+    payload["startTime"] = int(start_at.timestamp() * 1000)
+    payload["endTime"] = int(end_at.timestamp() * 1000)
+    return payload
+
+
 def _alibaba_reset_card_payload() -> list[dict]:
     return [
         {
@@ -3488,37 +3498,15 @@ def test_alibaba_quota_payloads_map_consumed_fractions_and_hash_identity() -> No
         subscription=subscription,
     )
 
-    # 2 windows x 6 active models = 12 rows.  The account-wide quota is shared,
+    # 2 windows x one row per active model. The account-wide quota is shared,
     # so all models carry identical remaining_pct per window.
-    assert len(payloads) == 12
+    model_count = len(loop.ALIBABA_TOKEN_PLAN_ACTIVE_MODELS)
+    assert len(payloads) == model_count * 2
     assert [payload[6] for payload in payloads] == [
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
+        *([loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY] * model_count),
+        *([loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY] * model_count),
     ]
-    assert [payload[10] for payload in payloads] == [
-        75.0,
-        75.0,
-        75.0,
-        75.0,
-        75.0,
-        75.0,
-        50.0,
-        50.0,
-        50.0,
-        50.0,
-        50.0,
-        50.0,
-    ]
+    assert [payload[10] for payload in payloads] == [75.0] * model_count + [50.0] * model_count
     assert all(payload[11:14] == (None, None, None) for payload in payloads)
     assert all(payload[4] == loop.ALIBABA_TOKEN_PLAN_PROVIDER for payload in payloads)
     assert all(payload[8] == "credits" for payload in payloads)
@@ -3986,8 +3974,9 @@ def test_alibaba_quota_payloads_emit_exact_active_model_identities() -> None:
     by_window = {}
     for payload in payloads:
         by_window.setdefault(payload[6], []).append(payload[10])
-    assert by_window[loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY] == [75.0] * 6
-    assert by_window[loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY] == [50.0] * 6
+    model_count = len(loop.ALIBABA_TOKEN_PLAN_ACTIVE_MODELS)
+    assert by_window[loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY] == [75.0] * model_count
+    assert by_window[loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY] == [50.0] * model_count
     # Shared-quota scope recorded in evidence.
     for payload in payloads:
         evidence = json.loads(payload[17])
@@ -4070,6 +4059,140 @@ def test_alibaba_subscription_parser_rejects_inactive_plan() -> None:
         loop._parse_alibaba_subscription_payload(payload)
 
 
+def _alibaba_subscription_at(
+    *,
+    start_at: datetime,
+    end_at: datetime,
+    status: str = "VALID",
+) -> dict:
+    parsed = loop._parse_alibaba_subscription_payload(_alibaba_subscription_payload())
+    parsed["status"] = status
+    parsed["start_at"] = start_at
+    parsed["end_at"] = end_at
+    return parsed
+
+
+def test_alibaba_subscription_usable_only_inside_active_interval() -> None:
+    start_at = datetime(2026, 7, 21, 0, 0, tzinfo=timezone.utc)
+    end_at = datetime(2026, 8, 20, 0, 0, tzinfo=timezone.utc)
+    subscription = _alibaba_subscription_at(start_at=start_at, end_at=end_at)
+    skew = timedelta(seconds=loop.ALIBABA_SUBSCRIPTION_CLOCK_SKEW_SECONDS)
+    config = _alibaba_quota_poll_config()
+    usage = _alibaba_usage_payload()
+
+    assert loop._alibaba_subscription_is_usable(subscription, start_at - skew - timedelta(seconds=1)) is False
+    with pytest.raises(ValueError, match="outside its active interval"):
+        loop._build_alibaba_quota_rate_limit_payloads(
+            config,
+            observed_at=start_at - skew - timedelta(seconds=1),
+            usage_payload=usage,
+            subscription=subscription,
+        )
+
+    assert loop._alibaba_subscription_is_usable(subscription, start_at - skew) is True
+    assert loop._alibaba_subscription_is_usable(subscription, start_at - timedelta(seconds=1)) is True
+    assert loop._alibaba_subscription_is_usable(subscription, start_at) is True
+    rows = loop._build_alibaba_quota_rate_limit_payloads(
+        config,
+        observed_at=start_at,
+        usage_payload=usage,
+        subscription=subscription,
+    )
+    assert rows
+    assert loop._alibaba_subscription_is_usable(
+        subscription,
+        datetime(2026, 7, 21, 18, 0, tzinfo=timezone.utc),
+    ) is True
+    assert loop._alibaba_subscription_is_usable(subscription, end_at - timedelta(microseconds=1)) is True
+    assert loop._alibaba_subscription_is_usable(subscription, end_at) is False
+    assert loop._alibaba_subscription_is_usable(subscription, end_at + timedelta(seconds=1)) is False
+    assert loop._alibaba_subscription_is_usable(subscription, end_at + skew) is False
+    for observed_at in (end_at, end_at + timedelta(hours=1)):
+        with pytest.raises(ValueError, match="outside its active interval"):
+            loop._build_alibaba_quota_rate_limit_payloads(
+                config,
+                observed_at=observed_at,
+                usage_payload=usage,
+                subscription=subscription,
+            )
+
+
+@pytest.mark.parametrize("field_name", ["startTime", "endTime"])
+def test_alibaba_subscription_parser_rejects_missing_period_bound(field_name) -> None:
+    payload = _alibaba_subscription_payload()
+    payload.pop(field_name)
+
+    with pytest.raises(ValueError, match=field_name):
+        loop._parse_alibaba_subscription_payload(payload)
+
+
+def test_alibaba_subscription_refresh_due_follows_active_interval() -> None:
+    start_at = datetime(2026, 7, 21, 0, 0, tzinfo=timezone.utc)
+    end_at = datetime(2026, 8, 20, 0, 0, tzinfo=timezone.utc)
+    duration_seconds = (end_at - start_at).total_seconds()
+    config = _alibaba_quota_poll_config()
+    lead = min(
+        config.alibaba_subscription_poll_interval_seconds,
+        max(60.0, 0.05 * duration_seconds),
+    )
+    assert lead == config.alibaba_subscription_poll_interval_seconds
+    assert lead == min(
+        config.alibaba_subscription_poll_interval_seconds,
+        max(60.0, 0.05 * duration_seconds),
+    )
+    subscription = _alibaba_subscription_at(start_at=start_at, end_at=end_at)
+    state = loop.SidecarTaskState(
+        alibaba_auth_fingerprint="same-fingerprint",
+        alibaba_subscription_last_attempt_monotonic=0.0,
+        alibaba_subscription_payload=subscription,
+    )
+
+    assert loop._alibaba_subscription_refresh_due(
+        config,
+        state,
+        now_monotonic=10.0,
+        credential_fingerprint="same-fingerprint",
+        observed_at=start_at + timedelta(days=1),
+    ) is False
+    assert loop._alibaba_subscription_refresh_due(
+        config,
+        state,
+        now_monotonic=10.0,
+        credential_fingerprint="same-fingerprint",
+        observed_at=end_at - timedelta(seconds=lead),
+    ) is True
+    assert loop._alibaba_subscription_refresh_due(
+        config,
+        state,
+        now_monotonic=10.0,
+        credential_fingerprint="same-fingerprint",
+        observed_at=end_at - timedelta(seconds=lead) - timedelta(seconds=1),
+    ) is False
+    before_start = loop.SidecarTaskState(
+        alibaba_auth_fingerprint="same-fingerprint",
+        alibaba_subscription_last_attempt_monotonic=0.0,
+        alibaba_subscription_payload=subscription,
+    )
+    assert loop._alibaba_subscription_refresh_due(
+        config,
+        before_start,
+        now_monotonic=10.0,
+        credential_fingerprint="same-fingerprint",
+        observed_at=start_at - timedelta(seconds=1),
+    ) is True
+    assert loop._alibaba_subscription_refresh_due(
+        config,
+        loop.SidecarTaskState(
+            alibaba_auth_fingerprint="same-fingerprint",
+            alibaba_subscription_last_attempt_monotonic=0.0,
+            alibaba_subscription_payload=subscription,
+        ),
+        now_monotonic=config.alibaba_subscription_poll_interval_seconds,
+        credential_fingerprint="same-fingerprint",
+        observed_at=start_at + timedelta(days=1),
+    ) is True
+
+
 def test_alibaba_quota_payloads_emit_weekly_only_for_live_weekly_payload() -> None:
     # Live authenticated usage payload from 2026-08-08: the 5-hour pair is
     # wholly absent; only the weekly window is present.
@@ -4088,19 +4211,15 @@ def test_alibaba_quota_payloads_emit_weekly_only_for_live_weekly_payload() -> No
     )
 
     # Only the 7-day window, one row per active model identity.
+    model_count = len(loop.ALIBABA_TOKEN_PLAN_ACTIVE_MODELS)
     assert [payload[6] for payload in payloads] == [
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-    ]
-    assert [payload[7] for payload in payloads] == ["7d"] * 6
+        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY
+    ] * model_count
+    assert [payload[7] for payload in payloads] == ["7d"] * model_count
     assert [payload[5] for payload in payloads] == list(
         loop.ALIBABA_TOKEN_PLAN_ACTIVE_MODELS
     )
-    assert [payload[10] for payload in payloads] == [0.0] * 6
+    assert [payload[10] for payload in payloads] == [0.0] * model_count
     assert all(
         payload[9] == datetime(2026, 8, 9, 18, 12, tzinfo=timezone.utc)
         for payload in payloads
@@ -4188,7 +4307,7 @@ def test_alibaba_mint_permission_denied_is_auth_and_keeps_last_good(
     )
     auth = _alibaba_ram_auth(monkeypatch)
     last_good_subscription = loop._parse_alibaba_subscription_payload(
-        _alibaba_subscription_payload()
+        _alibaba_subscription_payload_active_at(datetime.now(timezone.utc))
     )
     state = loop.SidecarTaskState(
         alibaba_auth_fingerprint=str(auth["credential_fingerprint"]),
@@ -4217,6 +4336,8 @@ def test_alibaba_mint_permission_denied_is_auth_and_keeps_last_good(
     assert events[0]["telemetry_class"] == "auth"
     assert events[0]["error_endpoint"] == "authentication"
     assert events[0]["last_good_state_retained"] is True
+    assert events[0]["subscription_freshness_status"] == "stale"
+    assert events[0]["telemetry_status"] == "degraded"
     assert events[0]["mint_attempted"] is True
     assert events[0]["mint_succeeded"] is False
     assert events[0]["subscription_refreshed"] is False
@@ -4563,13 +4684,19 @@ def test_alibaba_quota_error_preserves_mint_telemetry() -> None:
         "refresh_succeeded": False,
     }
 
-    loop._record_alibaba_poll_failure(summary, exc)
+    loop._record_alibaba_poll_failure(
+        summary,
+        exc,
+        last_good_state_retained=True,
+    )
 
     assert summary["mint_attempted"] is True
     assert summary["mint_succeeded"] is True
     assert summary["refresh_attempted"] is True
     assert summary["refresh_succeeded"] is True
     assert summary["last_good_state_retained"] is True
+    assert summary["subscription_freshness_status"] == "stale"
+    assert summary["telemetry_status"] == "degraded"
 
 
 def test_run_due_sidecar_tasks_schedules_alibaba_quota_inventory(
@@ -4589,7 +4716,7 @@ def test_run_due_sidecar_tasks_schedules_alibaba_quota_inventory(
         assert isinstance(task_state, loop.SidecarTaskState)
         calls.append(endpoint)
         if api_name == loop.ALIBABA_TOKEN_PLAN_SUBSCRIPTION_API:
-            data = _alibaba_subscription_payload()
+            data = active_subscription
         elif api_name == loop.ALIBABA_TOKEN_PLAN_RESET_CARD_LIST_API:
             reset_fetch_count += 1
             data = _alibaba_reset_card_payload()
@@ -4622,15 +4749,17 @@ def test_run_due_sidecar_tasks_schedules_alibaba_quota_inventory(
         or (len(kwargs["observations"]),) * 2,
     )
 
+    frozen_now = datetime(2026, 8, 11, 12, 0, tzinfo=timezone.utc)
+
     class _FrozenPollClock(datetime):
         @classmethod
         def now(cls, tz=None):
-            frozen = datetime(2026, 8, 11, 12, 0, tzinfo=timezone.utc)
             if tz is None:
-                return frozen.replace(tzinfo=None)
-            return frozen.astimezone(tz)
+                return frozen_now.replace(tzinfo=None)
+            return frozen_now.astimezone(tz)
 
     monkeypatch.setattr(loop, "datetime", _FrozenPollClock)
+    active_subscription = _alibaba_subscription_payload_active_at(frozen_now)
 
     state = loop.SidecarTaskState()
     first_events = loop.run_due_sidecar_tasks(config, state, now_monotonic=100.0)
@@ -4716,13 +4845,19 @@ def test_run_due_sidecar_tasks_reuses_cached_alibaba_bearer_across_polls(
     monkeypatch,
 ) -> None:
     config = _alibaba_quota_poll_config(apply=False)
+    active_subscription = _alibaba_subscription_payload_active_at(
+        datetime.now(timezone.utc)
+    )
     auth = _alibaba_ram_auth(monkeypatch)
     mint_calls = _install_alibaba_mint(
         monkeypatch, _alibaba_mint_ok("console-bearer-secret")
     )
     gateway_calls = _install_alibaba_quota_open(
         monkeypatch,
-        _alibaba_gateway_success_handler(reset_cards=_alibaba_reset_card_payload()),
+        _alibaba_gateway_success_handler(
+            subscription_payload=active_subscription,
+            reset_cards=_alibaba_reset_card_payload(),
+        ),
     )
     state = loop.SidecarTaskState()
     first = _alibaba_poll_events(
@@ -4781,7 +4916,7 @@ def test_run_due_sidecar_tasks_resets_cached_token_when_ram_fingerprint_changes(
         calls.append(request.get_header("Authorization"))
         api_name = parse_qs(urlsplit(request.full_url).query)["api"][0]
         if api_name == loop.ALIBABA_TOKEN_PLAN_SUBSCRIPTION_API:
-            payload = _alibaba_subscription_payload()
+            payload = _alibaba_subscription_payload_active_at(datetime.now(timezone.utc))
         elif api_name == loop.ALIBABA_TOKEN_PLAN_RESET_CARD_LIST_API:
             payload = []
         else:
@@ -4855,11 +4990,53 @@ def test_run_due_sidecar_tasks_reports_missing_alibaba_auth_without_traceback(
     assert events[0]["error_endpoint"] == "authentication"
     assert events[0]["error_class"] == "AlibabaAuthError"
     assert events[0]["error_message"] == "Alibaba RAM credentials are incomplete."
-    assert events[0]["last_good_state_retained"] is True
+    assert events[0]["last_good_state_retained"] is False
+    assert events[0]["subscription_freshness_status"] == "unavailable"
     assert "traceback" not in events[0]
 
 
-def test_run_due_sidecar_tasks_clears_stale_subscription_on_refresh_failure(
+def test_run_due_sidecar_tasks_retains_active_subscription_on_refresh_failure(
+    monkeypatch,
+) -> None:
+    config = _alibaba_quota_poll_config()
+    _set_alibaba_ram_env(monkeypatch)
+    last_good_subscription = loop._parse_alibaba_subscription_payload(
+        _alibaba_subscription_payload_active_at(datetime.now(timezone.utc))
+    )
+    state = loop.SidecarTaskState(
+        alibaba_quota_last_attempt_monotonic=100.0,
+        alibaba_subscription_last_attempt_monotonic=100.0,
+        alibaba_access_token="last-good-bearer-secret",
+        alibaba_subscription_payload=last_good_subscription,
+    )
+
+    def fake_fetch(_config, *, api_name, endpoint, auth, session, task_state=None, **kwargs):
+        del api_name, endpoint, auth, session, task_state, kwargs
+        raise loop.AlibabaQuotaPollError(
+            "Alibaba Token Plan subscription poll failed with HTTP 503.",
+            status_code=503,
+            telemetry_class="upstream",
+            attempt_count=2,
+            retry_count=1,
+            endpoint="subscription",
+        )
+
+    monkeypatch.setattr(loop, "_fetch_alibaba_quota_payload", fake_fetch)
+    events = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=21700.0)
+    )
+
+    assert events[0]["telemetry_status"] == "degraded"
+    assert events[0]["telemetry_status"] != "valid"
+    assert events[0]["last_good_state_retained"] is True
+    assert events[0]["subscription_freshness_status"] == "stale"
+    assert events[0]["subscription_refreshed"] is False
+    assert events[0]["persisted"] is False
+    assert state.alibaba_subscription_payload is last_good_subscription
+    assert state.alibaba_access_token == "last-good-bearer-secret"
+
+
+def test_run_due_sidecar_tasks_clears_expired_subscription_on_refresh_failure(
     monkeypatch,
 ) -> None:
     config = _alibaba_quota_poll_config()
@@ -4890,9 +5067,209 @@ def test_run_due_sidecar_tasks_clears_stale_subscription_on_refresh_failure(
     )
 
     assert events[0]["telemetry_status"] == "degraded"
-    assert events[0]["last_good_state_retained"] is True
+    assert events[0]["last_good_state_retained"] is False
+    assert events[0]["subscription_freshness_status"] == "unavailable"
+    assert events[0]["persisted"] is False
+    assert events[0]["observation_count"] == 0
     assert state.alibaba_subscription_payload is None
     assert state.alibaba_access_token == "last-good-bearer-secret"
+
+
+def test_alibaba_subscription_fetch_failure_retains_active_last_good(monkeypatch) -> None:
+    config = _alibaba_quota_poll_config()
+    _set_alibaba_ram_env(monkeypatch)
+    previous = loop._parse_alibaba_subscription_payload(
+        _alibaba_subscription_payload_active_at(datetime.now(timezone.utc))
+    )
+    state = loop.SidecarTaskState(
+        alibaba_subscription_payload=previous,
+        alibaba_subscription_last_attempt_monotonic=0.0,
+    )
+
+    def fetch(_config, *, api_name, endpoint, auth, session, task_state=None, **kwargs):
+        del api_name, endpoint, auth, session, task_state, kwargs
+        raise loop.AlibabaQuotaPollError(
+            "Alibaba Token Plan subscription poll failed with HTTP 503.",
+            status_code=503,
+            telemetry_class="upstream",
+            attempt_count=2,
+            retry_count=1,
+            endpoint="subscription",
+        )
+
+    monkeypatch.setattr(loop, "_fetch_alibaba_quota_payload", fetch)
+    events = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=21_700.0)
+    )
+
+    assert state.alibaba_subscription_payload is previous
+    assert events[0]["subscription_refreshed"] is False
+    assert events[0]["last_good_state_retained"] is True
+    assert events[0]["subscription_freshness_status"] == "stale"
+    assert events[0]["telemetry_status"] == "degraded"
+    assert events[0]["telemetry_status"] != "valid"
+    assert events[0]["persisted"] is False
+
+
+def test_alibaba_subscription_parse_failure_retains_active_last_good(monkeypatch) -> None:
+    config = _alibaba_quota_poll_config()
+    _set_alibaba_ram_env(monkeypatch)
+    observed_at = datetime.now(timezone.utc)
+    previous = loop._parse_alibaba_subscription_payload(
+        _alibaba_subscription_payload_active_at(observed_at)
+    )
+    state = loop.SidecarTaskState(alibaba_subscription_payload=previous)
+
+    def fetch(_config, *, api_name, endpoint, auth, session, task_state=None, **kwargs):
+        del _config, api_name, endpoint, auth, session, task_state, kwargs
+        rejected = _alibaba_subscription_payload_active_at(observed_at)
+        rejected["status"] = "EXPIRED"
+        return {
+            "status_code": 200,
+            "payload": rejected,
+            "attempt_count": 1,
+            "retry_count": 0,
+        }
+
+    monkeypatch.setattr(loop, "_fetch_alibaba_quota_payload", fetch)
+    events = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=100.0)
+    )
+
+    assert state.alibaba_subscription_payload is previous
+    assert events[0]["subscription_refreshed"] is False
+    assert events[0]["last_good_state_retained"] is True
+    assert events[0]["subscription_freshness_status"] == "stale"
+    assert events[0]["telemetry_status"] == "degraded"
+
+
+def test_alibaba_subscription_success_replaces_cache_when_in_interval(monkeypatch) -> None:
+    config = _alibaba_quota_poll_config(apply=False)
+    _set_alibaba_ram_env(monkeypatch)
+    observed_at = datetime.now(timezone.utc)
+    previous = loop._parse_alibaba_subscription_payload(_alibaba_subscription_payload())
+    replacement = _alibaba_subscription_payload_active_at(observed_at)
+    state = loop.SidecarTaskState(alibaba_subscription_payload=previous)
+
+    def fetch(_config, *, api_name, endpoint, auth, session, task_state=None, **kwargs):
+        del _config, api_name, auth, session, task_state, kwargs
+        payload = replacement if endpoint == "subscription" else _alibaba_usage_payload()
+        if endpoint == "reset_cards":
+            payload = []
+        return {
+            "status_code": 200,
+            "payload": payload,
+            "attempt_count": 1,
+            "retry_count": 0,
+        }
+
+    monkeypatch.setattr(loop, "_fetch_alibaba_quota_payload", fetch)
+    events = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=100.0)
+    )
+
+    assert state.alibaba_subscription_payload is not previous
+    assert loop._alibaba_subscription_is_usable(
+        state.alibaba_subscription_payload,
+        observed_at,
+    )
+    assert events[0]["subscription_refreshed"] is True
+    assert events[0]["subscription_freshness_status"] == "fresh"
+    assert events[0]["telemetry_status"] == "valid"
+    assert events[0]["last_good_state_retained"] is False
+    assert events[0]["observation_count"] > 0
+    assert events[0]["persisted"] is False
+
+
+def test_alibaba_subscription_prolonged_failure_stays_stale_not_fresh(monkeypatch) -> None:
+    config = _alibaba_quota_poll_config()
+    _set_alibaba_ram_env(monkeypatch)
+    observed_at = datetime.now(timezone.utc)
+    previous = loop._parse_alibaba_subscription_payload(
+        _alibaba_subscription_payload_active_at(observed_at)
+    )
+    state = loop.SidecarTaskState(
+        alibaba_subscription_payload=previous,
+        alibaba_subscription_last_attempt_monotonic=0.0,
+    )
+
+    def fetch(_config, *, api_name, endpoint, auth, session, task_state=None, **kwargs):
+        del _config, api_name, endpoint, auth, session, task_state, kwargs
+        raise loop.AlibabaQuotaPollError(
+            "Alibaba Token Plan subscription poll failed with HTTP 503.",
+            status_code=503,
+            telemetry_class="upstream",
+            endpoint="subscription",
+        )
+
+    monkeypatch.setattr(loop, "_fetch_alibaba_quota_payload", fetch)
+    first = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=700.0)
+    )
+    second = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=22_300.0)
+    )
+
+    assert state.alibaba_subscription_payload is previous
+    assert first[0]["last_good_state_retained"] is True
+    assert second[0]["last_good_state_retained"] is True
+    assert first[0]["subscription_freshness_status"] == "stale"
+    assert second[0]["subscription_freshness_status"] == "stale"
+    assert first[0]["telemetry_status"] == "degraded"
+    assert second[0]["telemetry_status"] == "degraded"
+    assert first[0]["subscription_freshness_status"] != "fresh"
+    assert second[0]["subscription_freshness_status"] != "fresh"
+
+
+def test_alibaba_quota_poll_records_retained_active_subscription(monkeypatch) -> None:
+    config = _alibaba_quota_poll_config()
+    _set_alibaba_ram_env(monkeypatch)
+    previous = loop._parse_alibaba_subscription_payload(
+        _alibaba_subscription_payload_active_at(datetime.now(timezone.utc))
+    )
+    state = loop.SidecarTaskState(alibaba_subscription_payload=previous)
+
+    def fetch(_config, *, api_name, endpoint, auth, session, task_state=None, **kwargs):
+        del _config, api_name, endpoint, auth, session, task_state, kwargs
+        raise ValueError("subscription payload rejected")
+
+    monkeypatch.setattr(loop, "_fetch_alibaba_quota_payload", fetch)
+    events = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=100.0)
+    )
+
+    assert events[0]["last_good_state_retained"] is True
+    assert events[0]["subscription_freshness_status"] == "stale"
+    assert events[0]["telemetry_status"] == "degraded"
+    assert state.alibaba_subscription_payload is previous
+
+
+def test_alibaba_quota_poll_expired_last_good_is_not_retained(monkeypatch) -> None:
+    config = _alibaba_quota_poll_config()
+    _set_alibaba_ram_env(monkeypatch)
+    previous = loop._parse_alibaba_subscription_payload(_alibaba_subscription_payload())
+    state = loop.SidecarTaskState(alibaba_subscription_payload=previous)
+
+    def fetch(_config, *, api_name, endpoint, auth, session, task_state=None, **kwargs):
+        del _config, api_name, endpoint, auth, session, task_state, kwargs
+        raise loop.AlibabaQuotaPollError(
+            "Alibaba Token Plan subscription poll failed with HTTP 503.",
+            status_code=503,
+            telemetry_class="upstream",
+            endpoint="subscription",
+        )
+
+    monkeypatch.setattr(loop, "_fetch_alibaba_quota_payload", fetch)
+    events = _alibaba_poll_events(
+        loop.run_due_sidecar_tasks(config, state, now_monotonic=100.0)
+    )
+
+    assert events[0]["last_good_state_retained"] is False
+    assert events[0]["subscription_freshness_status"] == "unavailable"
+    assert events[0]["telemetry_status"] == "degraded"
+    assert events[0]["persisted"] is False
+    assert events[0]["observation_count"] == 0
+    assert state.alibaba_subscription_payload is None
 
 
 def test_alibaba_empty_reset_card_list_synthesizes_lifecycle(monkeypatch) -> None:
@@ -5004,7 +5381,8 @@ def test_persist_alibaba_quota_observations_uses_sidecar_db_path(
 
     inserted_count = loop._persist_alibaba_quota_observations(config, payloads)
 
-    assert inserted_count == 12
+    model_count = len(loop.ALIBABA_TOKEN_PLAN_ACTIVE_MODELS)
+    assert inserted_count == model_count * 2
     assert fake_conn.cursor_instance.execute_calls[:3] == [
         (
             "SELECT set_config('application_name', %s, false)",
@@ -5014,18 +5392,8 @@ def test_persist_alibaba_quota_observations_uses_sidecar_db_path(
         ("SELECT set_config('statement_timeout', %s, true)", ("456ms",)),
     ]
     assert [params[6] for _statement, params in fake_conn.cursor_instance.execute_calls[3:]] == [
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
-        loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY,
+        *([loop.ALIBABA_TOKEN_PLAN_5H_QUOTA_KEY] * model_count),
+        *([loop.ALIBABA_TOKEN_PLAN_7D_QUOTA_KEY] * model_count),
     ]
 
 
