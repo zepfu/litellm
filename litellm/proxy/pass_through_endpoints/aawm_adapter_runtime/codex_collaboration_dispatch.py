@@ -933,18 +933,65 @@ def _has_standard_responses_tool_catalog(tools: list[Any]) -> bool:
     )
 
 
+_CODEX_INCREMENTAL_UPDATE_NOTICE = (
+    "This is an incremental tools update. Previously declared tools remain "
+    "available for direct calls unless explicitly marked unavailable. If a tool "
+    "is redefined here, its latest definition replaces the earlier one."
+)
+_CODEX_WITHDRAWN_NAMESPACE_HEADER = (
+    "The following namespaces are no longer available. Do not call tools "
+    "in them unless those tools are declared in a later update:"
+)
+_CODEX_WITHDRAWN_TOOL_HEADER = (
+    "The following tools are no longer available. Do not call them:"
+)
+
+
+def _codex_catalog_notice_text(item: dict[str, Any]) -> Optional[str]:
+    content = item.get("content")
+    if not isinstance(content, list) or len(content) != 1:
+        return None
+    part = content[0]
+    if not isinstance(part, dict) or part.get("type") != "input_text":
+        return None
+    notice = part.get("text")
+    return notice if isinstance(notice, str) else None
+
+
+def _codex_catalog_notice_kind_from_text(notice: str) -> Optional[str]:
+    """Recognize stock Codex notice copy after kinds metadata is stripped.
+
+    Custom-provider routes call ``clear_content_item_kinds()`` and leave only
+    the developer notice text. Match the stock lead sentence and withdrawal
+    headers, not arbitrary developer prose.
+    """
+    stripped = notice.strip()
+    if stripped.startswith(_CODEX_INCREMENTAL_UPDATE_NOTICE):
+        return "update"
+    for section in stripped.split("\n\n"):
+        header = section.splitlines()[0] if section else ""
+        if header in (
+            _CODEX_WITHDRAWN_NAMESPACE_HEADER,
+            _CODEX_WITHDRAWN_TOOL_HEADER,
+        ):
+            return "withdrawal"
+    return None
+
+
 def _codex_catalog_notice_kind(item: dict[str, Any]) -> Optional[str]:
     if item.get("type") != "message" or item.get("role") != "developer":
         return None
     metadata = item.get("internal_chat_message_metadata_passthrough")
-    if not isinstance(metadata, dict):
+    if isinstance(metadata, dict):
+        kinds = metadata.get("content_item_kinds")
+        if kinds == ["tools.incremental_update"]:
+            return "update"
+        if kinds == ["tools.removed_definition"]:
+            return "withdrawal"
+    notice = _codex_catalog_notice_text(item)
+    if notice is None:
         return None
-    kinds = metadata.get("content_item_kinds")
-    if kinds == ["tools.incremental_update"]:
-        return "update"
-    if kinds == ["tools.removed_definition"]:
-        return "withdrawal"
-    return None
+    return _codex_catalog_notice_kind_from_text(notice)
 
 
 def _codex_tool_key(tool: Any) -> str:
@@ -957,12 +1004,8 @@ def _codex_tool_key(tool: Any) -> str:
 def _apply_codex_tool_withdrawal(
     catalog: dict[str, dict[str, Any]], item: dict[str, Any]
 ) -> None:
-    content = item.get("content")
-    if not isinstance(content, list) or len(content) != 1:
-        return
-    part = content[0]
-    notice = part.get("text") if isinstance(part, dict) else None
-    if not isinstance(notice, str) or part.get("type") != "input_text":
+    notice = _codex_catalog_notice_text(item)
+    if notice is None:
         return
     # The stock client uses separate sections for whole namespaces and tools.
     # Granular functions.exec definition notices share the metadata kind.
@@ -970,17 +1013,14 @@ def _apply_codex_tool_withdrawal(
         if not section:
             continue
         header, *lines = section.splitlines()
-        if header == (
-            "The following namespaces are no longer available. Do not call tools "
-            "in them unless those tools are declared in a later update:"
-        ):
+        if header == _CODEX_WITHDRAWN_NAMESPACE_HEADER:
             for line in lines:
                 if not line.startswith("- "):
                     continue
                 key = line[2:]
                 if catalog.get(key, {}).get("type") == "namespace":
                     catalog.pop(key)
-        elif header == "The following tools are no longer available. Do not call them:":
+        elif header == _CODEX_WITHDRAWN_TOOL_HEADER:
             for line in lines:
                 if not line.startswith("- "):
                     continue

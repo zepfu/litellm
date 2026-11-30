@@ -100,6 +100,13 @@ def test_should_normalize_latest_accumulated_declaration(declaration):
     assert repeated == result
 
 
+_INCREMENTAL_UPDATE_TEXT = (
+    "This is an incremental tools update. Previously declared tools remain "
+    "available for direct calls unless explicitly marked unavailable. If a tool "
+    "is redefined here, its latest definition replaces the earlier one."
+)
+
+
 def _catalog_notice(kind, text):
     return {
         "type": "message",
@@ -108,6 +115,15 @@ def _catalog_notice(kind, text):
         "internal_chat_message_metadata_passthrough": {
             "content_item_kinds": [kind],
         },
+    }
+
+
+def _stripped_catalog_notice(text):
+    """Stock custom-provider routes drop content_item_kinds and leave the text."""
+    return {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": text}],
     }
 
 
@@ -135,12 +151,7 @@ def test_should_keep_execution_tools_after_single_collaboration_tool_update(decl
             },
         ]
     )
-    notice = _catalog_notice(
-        "tools.incremental_update",
-        "This is an incremental tools update. Previously declared tools remain "
-        "available for direct calls unless explicitly marked unavailable. If a tool "
-        "is redefined here, its latest definition replaces the earlier one.",
-    )
+    notice = _catalog_notice("tools.incremental_update", _INCREMENTAL_UPDATE_TEXT)
     superseded = deepcopy(declaration)
     superseded["tools"].append(
         {"type": "function", "name": "old_tool", "parameters": {}}
@@ -199,6 +210,124 @@ def test_should_apply_stock_catalog_withdrawals_before_later_declarations(declar
     assert restored_functions == {**functions, "tools": [exec_tool]}
 
 
+def test_should_keep_execution_tools_after_stripped_metadata_tool_update(declaration):
+    """A stock update notice still merges when kinds metadata was cleared."""
+    delta = deepcopy(declaration)
+    spawn = delta["tools"][0]["tools"][0]
+    spawn["parameters"]["properties"]["task_name"]["description"] = "Updated guidance."
+    declaration["tools"][0]["tools"].append(
+        {"type": "function", "name": "wait_agent", "parameters": {}}
+    )
+    declaration["tools"].extend(
+        [
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [
+                    {"type": "function", "name": name, "parameters": {}}
+                    for name in ("exec", "wait")
+                ],
+            },
+            {
+                "type": "namespace",
+                "name": "clock",
+                "tools": [{"type": "function", "name": "sleep", "parameters": {}}],
+            },
+        ]
+    )
+    notice = _stripped_catalog_notice(_INCREMENTAL_UPDATE_TEXT)
+    superseded = deepcopy(declaration)
+    superseded["tools"].append(
+        {"type": "function", "name": "old_tool", "parameters": {}}
+    )
+    builtin_tool = {"type": "tool_search", "execution": "client", "parameters": {}}
+    builtin_delta = {
+        "type": "additional_tools", "role": "developer", "tools": [builtin_tool]
+    }
+    body = {"input": [superseded, declaration, notice, delta, builtin_delta]}
+    original = deepcopy(body)
+
+    result = normalize_codex_collaboration_dispatch_body(body)
+
+    assert result["input"] == [notice]
+    collaboration, functions, clock, builtin = result["tools"]
+    assert [tool["name"] for tool in collaboration["tools"]] == [
+        "spawn_agent", "wait_agent"
+    ]
+    properties = collaboration["tools"][0]["parameters"]["properties"]
+    assert properties["task_name"]["description"] == "Updated guidance."
+    assert '{"cfg047":1,"encoding":"text"' in properties["message"]["description"]
+    assert functions == declaration["tools"][1]
+    assert clock == declaration["tools"][2]
+    assert builtin == builtin_tool
+    assert "internal_chat_message_metadata_passthrough" not in notice
+    assert normalize_codex_collaboration_dispatch_body(result) == result
+    assert body == original
+
+
+def test_should_apply_stripped_metadata_withdrawals_before_later_declarations(
+    declaration,
+):
+    """A stock withdrawal notice still removes only named tools without kinds."""
+    exec_tool = {"type": "custom", "name": "exec", "format": {"type": "text"}}
+    wait_tool = {"type": "function", "name": "wait", "parameters": {}}
+    functions = {"type": "namespace", "name": "functions", "tools": [exec_tool, wait_tool]}
+    declaration["tools"].append(functions)
+    declaration["tools"][0]["tools"].append(
+        {"type": "function", "name": "wait_agent", "parameters": {}}
+    )
+    notice = _stripped_catalog_notice(
+        "The following namespaces are no longer available. Do not call tools in "
+        "them unless those tools are declared in a later update:\n- functions\n\n"
+        "The following tools are no longer available. Do not call them:\n- collaboration.wait_agent",
+    )
+    reinstated = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [{**functions, "tools": [exec_tool]}],
+    }
+    result = normalize_codex_collaboration_dispatch_body(
+        {"input": [declaration, notice, reinstated]}
+    )
+
+    assert result["input"] == [notice]
+    assert "internal_chat_message_metadata_passthrough" not in notice
+    collaboration, restored_functions = result["tools"]
+    assert collaboration["name"] == "collaboration"
+    assert [tool["name"] for tool in collaboration["tools"]] == ["spawn_agent"]
+    assert restored_functions == {**functions, "tools": [exec_tool]}
+
+
+def test_should_replace_catalog_when_developer_text_is_not_a_catalog_notice(
+    declaration,
+):
+    """Unrelated developer prose is not an update, so the latest snapshot wins."""
+    stale = deepcopy(declaration)
+    stale["tools"].append(
+        {
+            "type": "namespace",
+            "name": "functions",
+            "tools": [{"type": "function", "name": "exec", "parameters": {}}],
+        }
+    )
+    prose = {
+        "type": "message",
+        "role": "developer",
+        "content": [
+            {
+                "type": "input_text",
+                "text": "Review the current published revision before continuing.",
+            }
+        ],
+    }
+    result = normalize_codex_collaboration_dispatch_body(
+        {"input": [stale, prose, declaration]}
+    )
+
+    assert result["input"] == [prose]
+    assert [tool["name"] for tool in result["tools"]] == ["collaboration"]
+
+
 def test_should_use_current_standard_tools_after_forking_responses_lite(declaration):
     message = {"type": "message", "role": "user", "content": []}
     collaboration = deepcopy(declaration["tools"][0])
@@ -232,6 +361,27 @@ def test_should_use_current_standard_tools_after_forking_responses_lite(declarat
     assert "encrypted" not in schema
     assert '{"cfg047":1,"encoding":"text"' in schema["description"]
     assert body == original
+
+    # An unrelated developer sentence is not an update or a withdrawal, so the
+    # explicit top-level catalog, including shell/exec, still wins.
+    prose = {
+        "type": "message",
+        "role": "developer",
+        "content": [
+            {
+                "type": "input_text",
+                "text": "Previously declared tools remain available for direct calls.",
+            }
+        ],
+    }
+    with_prose = {**body, "input": [declaration, prose, message]}
+    prose_result = normalize_codex_collaboration_dispatch_body(with_prose)
+    assert [tool["name"] for tool in prose_result["tools"]] == [
+        "exec_command",
+        "collaboration",
+    ]
+    assert prose_result["tools"][0] == current_tools[0]
+    assert prose_result["input"] == [prose, message]
 
 
 @pytest.mark.parametrize(
