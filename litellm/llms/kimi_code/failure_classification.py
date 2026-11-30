@@ -6,9 +6,10 @@ perform retries, candidate routing, cooldowns, logging, or credential refresh.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from enum import Enum
-from typing import Final, Mapping, Optional
+from typing import Any, Final, Mapping, Optional
 
 import httpx
 
@@ -163,6 +164,7 @@ _UNSUPPORTED_CAPABILITY_MARKERS: Final[tuple[str, ...]] = (
 _SAFE_TRACE_CHARACTERS: Final[frozenset[str]] = frozenset(
     "abcdefghijklmnopqrstuvwxyz" "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "0123456789" "._-"
 )
+_GENERIC_TRACE_HEADER_NAMES: Final[frozenset[str]] = frozenset({"request-id", "x-request-id"})
 
 
 def classify_kimi_code_failure(
@@ -210,6 +212,46 @@ def classify_kimi_code_http_failure(
         upstream_id=upstream_id,
         endpoint=endpoint,
         headers=response.headers,
+    )
+
+
+def classify_kimi_code_exception(
+    exc: BaseException,
+    *,
+    upstream_id: object = None,
+    endpoint: KimiCodeManagedEndpoint = KimiCodeManagedEndpoint.CHAT_COMPLETIONS,
+) -> KimiCodeFailureMetadata:
+    """Classify a structured exception without retaining its body or response.
+
+    An attached HTTP response is preferred. Otherwise status, nested error
+    code/message/type, and a safe trace header are normalized locally. Raw
+    bodies, response objects, and non-allowlisted headers are discarded.
+    """
+
+    response = _attached_response(exc)
+    if response is not None:
+        return classify_kimi_code_http_failure(
+            response,
+            upstream_id=upstream_id,
+            endpoint=endpoint,
+        )
+
+    status_code = _first_present(
+        getattr(exc, "status_code", None),
+        getattr(exc, "status", None),
+        getattr(exc, "code", None),
+    )
+    error_code, message, body_malformed = _structured_exception_error(exc)
+    if body_malformed:
+        error_code, message = "malformed_response", None
+    headers = _exception_headers(exc)
+    return classify_kimi_code_failure(
+        status_code=status_code,
+        error_code=error_code,
+        message=message,
+        upstream_id=upstream_id,
+        endpoint=endpoint,
+        headers=headers,
     )
 
 
@@ -324,14 +366,35 @@ def _safe_upstream_id(value: object) -> Optional[str]:
     return model_id if is_managed_kimi_code_model_id(model_id) else None
 
 
+def _accepted_trace_id(value: object) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    trace_id = value.strip()
+    if 1 <= len(trace_id) <= 128 and all(character in _SAFE_TRACE_CHARACTERS for character in trace_id):
+        return trace_id
+    return None
+
+
+def _header_value(headers: Mapping[str, object], name: str) -> object:
+    for header_name, value in headers.items():
+        if str(header_name).lower() == name:
+            return value
+    return None
+
+
 def _safe_trace_id(headers: Optional[Mapping[str, object]]) -> Optional[str]:
     if headers is None:
         return None
-    for name, value in headers.items():
-        if str(name).lower() != "x-trace-id" or not isinstance(value, str):
-            continue
-        trace_id = value.strip()
-        if 1 <= len(trace_id) <= 128 and all(character in _SAFE_TRACE_CHARACTERS for character in trace_id):
+    trace_id = _accepted_trace_id(_header_value(headers, "x-trace-id"))
+    if trace_id is not None:
+        return trace_id
+    # Generic request ids are traces only when X-Trace-Id is absent and the
+    # value already matches the safe trace charset and length.
+    if _header_value(headers, "x-trace-id") is not None:
+        return None
+    for name in _GENERIC_TRACE_HEADER_NAMES:
+        trace_id = _accepted_trace_id(_header_value(headers, name))
+        if trace_id is not None:
             return trace_id
     return None
 
@@ -344,15 +407,36 @@ def _contains_any(detail: str, markers: tuple[str, ...]) -> bool:
     return any(marker in detail for marker in markers)
 
 
-def _extract_openai_compatible_error(response: httpx.Response) -> tuple[object, object]:
-    try:
-        payload = response.json()
-    except (ValueError, TypeError):
+def _extract_openai_compatible_error(response: object) -> tuple[object, object]:
+    payload = _response_payload(response)
+    return _error_fields_from_payload(payload)
+
+
+def _response_payload(response: object) -> object:
+    json_method = getattr(response, "json", None)
+    if callable(json_method):
+        try:
+            return json_method()
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return "malformed_response"
+    text = getattr(response, "text", None)
+    if isinstance(text, str):
+        return _parse_json_body(text)
+    return "malformed_response"
+
+
+def _error_fields_from_payload(payload: object) -> tuple[object, object]:
+    if payload == "malformed_response" or not isinstance(payload, Mapping):
         return "malformed_response", None
-    if not isinstance(payload, Mapping):
+    if len(payload) == 0:
         return "malformed_response", None
 
-    error = payload.get("error", payload)
+    error: object = payload.get("error", payload)
+    if isinstance(error, str):
+        parsed_error = _parse_json_body(error)
+        error = parsed_error if isinstance(parsed_error, Mapping) else error
+    if isinstance(error, Mapping) and isinstance(error.get("error"), Mapping):
+        error = error.get("error")
     if not isinstance(error, Mapping):
         return "malformed_response", None
 
@@ -361,3 +445,81 @@ def _extract_openai_compatible_error(response: httpx.Response) -> tuple[object, 
     if error_code is None and message is None:
         return "malformed_response", None
     return error_code, message
+
+
+def _parse_json_body(value: str) -> object:
+    stripped = value.strip()
+    if not stripped:
+        return "malformed_response"
+    try:
+        return json.loads(stripped)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return "malformed_response"
+
+
+def _attached_response(exc: BaseException) -> Optional[Any]:
+    response = getattr(exc, "response", None)
+    if isinstance(response, httpx.Response):
+        return response
+    if response is None:
+        return None
+    status_code = getattr(response, "status_code", None)
+    if not isinstance(status_code, int) or isinstance(status_code, bool):
+        return None
+    if not hasattr(response, "headers"):
+        return None
+    if not callable(getattr(response, "json", None)) and not hasattr(response, "text"):
+        return None
+    return response
+
+
+def _first_present(*values: object) -> object:
+    for value in values:
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _structured_exception_error(exc: BaseException) -> tuple[object, object, bool]:
+    """Return code, message, and whether the structured body was unusable.
+
+    Message and error_code attributes are ignored when a body field is present
+    so an empty or malformed body cannot leak through those strings.
+    """
+
+    body = _first_present(
+        getattr(exc, "body", None),
+        getattr(exc, "error", None),
+    )
+    if body is None:
+        message = _first_present(getattr(exc, "message", None), _exception_text(exc))
+        return (
+            _first_present(getattr(exc, "error_code", None), getattr(exc, "type", None)),
+            message,
+            False,
+        )
+    if isinstance(body, str):
+        body = _parse_json_body(body)
+    error_code, message = _error_fields_from_payload(body)
+    return error_code, message, error_code == "malformed_response" and message is None
+
+
+def _exception_text(exc: BaseException) -> Optional[str]:
+    try:
+        text = str(exc)
+    except Exception:
+        return None
+    if not text or text == type(exc).__name__:
+        return None
+    return text
+
+
+def _exception_headers(exc: BaseException) -> Optional[Mapping[str, object]]:
+    headers = getattr(exc, "headers", None)
+    if isinstance(headers, Mapping):
+        return headers
+    response = getattr(exc, "response", None)
+    response_headers = getattr(response, "headers", None)
+    if isinstance(response_headers, Mapping):
+        return response_headers
+    return None

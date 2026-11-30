@@ -6,6 +6,7 @@ from .failure_classification import (
     KimiCodeFailureScope,
     KimiCodeManagedEndpoint,
     KimiCodeMetadataGate,
+    classify_kimi_code_exception,
     classify_kimi_code_failure,
     classify_kimi_code_http_failure,
 )
@@ -44,6 +45,7 @@ __all__ = [
     "KimiCodeModelMetadata",
     "KimiCodeMetadataGate",
     "KimiCodeThinkEfforts",
+    "classify_kimi_code_exception",
     "classify_kimi_code_failure",
     "classify_kimi_code_http_failure",
     "get_kimi_code_model_metadata",

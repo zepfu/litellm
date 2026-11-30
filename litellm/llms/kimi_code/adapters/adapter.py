@@ -17,7 +17,7 @@ from fastapi import HTTPException
 
 from litellm.llms.kimi_code import (
     KimiCodeManagedEndpoint,
-    classify_kimi_code_failure,
+    classify_kimi_code_exception,
     is_k3_model_id,
 )
 from litellm.secret_managers.kimi_native_contract import (
@@ -784,17 +784,10 @@ def _classify_kimi_adapter_failure(
 ) -> dict[str, object]:
     """Return only the safe managed-Kimi classifier fields."""
 
-    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    message = getattr(exc, "message", None) or str(exc)
-    error_code = getattr(exc, "error_code", None) or getattr(exc, "type", None)
-    headers = getattr(exc, "headers", None)
-    metadata = classify_kimi_code_failure(
-        status_code=status_code,
-        error_code=error_code,
-        message=message,
+    metadata = classify_kimi_code_exception(
+        exc,
         upstream_id=adapter_model,
         endpoint=KimiCodeManagedEndpoint.CHAT_COMPLETIONS,
-        headers=headers if isinstance(headers, dict) else None,
     )
     return metadata.to_safe_metadata()
 
