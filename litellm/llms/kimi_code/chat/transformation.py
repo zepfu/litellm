@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +10,11 @@ from typing import Any, AsyncIterator, Iterator, List, Optional, Tuple, Union, c
 
 import httpx
 
+from litellm.llms.kimi_code.credential_path import (
+    DEFAULT_KIMI_CREDENTIAL_PATH,
+    LITELLM_KIMI_OAUTH_AUTH_FILE_ENV,
+    resolve_kimi_credential_path,
+)
 from litellm.llms.kimi_code.model_metadata import (
     is_k3_model_id,
     normalize_managed_kimi_code_model_id,
@@ -35,8 +39,8 @@ from ...openai.common_utils import OpenAIError
 
 KIMI_CODE_API_BASE = KIMI_NATIVE_BASE_URL
 KIMI_CODE_CHAT_COMPLETIONS_URL = f"{KIMI_NATIVE_BASE_URL}/chat/completions"
-KIMI_CODE_CREDENTIAL_PATH_ENV = "LITELLM_KIMI_OAUTH_AUTH_FILE"
-KIMI_CODE_DEFAULT_CREDENTIAL_PATH = "~/.kimi-code/credentials/kimi-code.json"
+KIMI_CODE_CREDENTIAL_PATH_ENV = LITELLM_KIMI_OAUTH_AUTH_FILE_ENV
+KIMI_CODE_DEFAULT_CREDENTIAL_PATH = DEFAULT_KIMI_CREDENTIAL_PATH
 KIMI_CODE_REASONING_EFFORT_LEVELS = ("low", "high", "max")
 KIMI_CODE_NATIVE_FALLBACK_USER_AGENT = "kimi-code-cli/0.29.1"
 
@@ -110,12 +114,7 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
 
     @staticmethod
     def _credential_path() -> Path:
-        return Path(
-            os.getenv(
-                KIMI_CODE_CREDENTIAL_PATH_ENV,
-                KIMI_CODE_DEFAULT_CREDENTIAL_PATH,
-            )
-        ).expanduser()
+        return Path(resolve_kimi_credential_path().path)
 
     @classmethod
     def _get_access_token(cls) -> str:

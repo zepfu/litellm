@@ -20,6 +20,10 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
+from litellm.llms.kimi_code.credential_path import (
+    DEFAULT_KIMI_CREDENTIAL_PATH,
+    resolve_kimi_credential_path,
+)
 from litellm.secret_managers.credential_error_sanitizer import (
     DEFAULT_SECRET_FIELD_NAMES,
     sanitize_credential_error_message,
@@ -33,7 +37,7 @@ from litellm.secret_managers.credential_file_write import (
 )
 
 # Keep these portable. Kimi Code itself owns this credential and lock layout.
-DEFAULT_KIMI_OAUTH_AUTH_FILE = "~/.kimi-code/credentials/kimi-code.json"
+DEFAULT_KIMI_OAUTH_AUTH_FILE = DEFAULT_KIMI_CREDENTIAL_PATH
 DEFAULT_KIMI_OAUTH_LOCK_FILE = "~/.kimi-code/oauth/kimi-code"
 DEFAULT_KIMI_OAUTH_HOST = "https://auth.kimi.com"
 DEFAULT_KIMI_OAUTH_TOKEN_ENDPOINT = f"{DEFAULT_KIMI_OAUTH_HOST}/api/oauth/token"
@@ -134,6 +138,24 @@ class KimiOAuthSummary:
             "error_class": self.error_class,
             "error_message": self.error_message,
         }
+
+
+def resolve_kimi_oauth_auth_path(
+    explicit_auth_file: str | Path | None = None,
+) -> str:
+    """Return the shared expanded Kimi credential path before any file I/O.
+
+    The default portable string is treated as unset so environment and the
+    published default stay authoritative. A caller path that differs from
+    that resolution raises before refresh reads or writes the credential.
+    """
+
+    explicit = explicit_auth_file
+    if explicit is not None:
+        explicit_text = os.fspath(explicit).strip()
+        if not explicit_text or explicit_text == DEFAULT_KIMI_OAUTH_AUTH_FILE:
+            explicit = None
+    return resolve_kimi_credential_path(explicit).path
 
 
 def inspect_kimi_oauth_credential_health(auth_file: str | Path) -> Dict[str, Any]:
@@ -422,7 +444,7 @@ class _KimiCodeLock:
 
 
 def refresh_kimi_oauth_auth_file(
-    auth_file: str | Path = DEFAULT_KIMI_OAUTH_AUTH_FILE,
+    auth_file: str | Path | None = None,
     *,
     scope: str = DEFAULT_KIMI_OAUTH_SCOPE,
     force: bool = False,
@@ -440,7 +462,8 @@ def refresh_kimi_oauth_auth_file(
 ) -> Dict[str, Any]:
     """Refresh the shared Kimi Code OAuth credential when its lease is near expiry."""
 
-    auth_path = Path(auth_file).expanduser()
+    # Path conflicts must surface before any credential read or token HTTP call.
+    auth_path = Path(resolve_kimi_oauth_auth_path(auth_file))
     lock_sentinel = _resolve_lock_sentinel(lock_file)
     fallback_scope = _safe_scope(scope)
     try:
@@ -1288,7 +1311,7 @@ def _redacted_error_message(exc: BaseException) -> str:
 
 def _build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Refresh the shared Kimi Code OAuth credential in place.")
-    parser.add_argument("--auth-file", default=DEFAULT_KIMI_OAUTH_AUTH_FILE)
+    parser.add_argument("--auth-file", default=None)
     parser.add_argument(
         "--lock-file",
         default=DEFAULT_KIMI_OAUTH_LOCK_FILE,
