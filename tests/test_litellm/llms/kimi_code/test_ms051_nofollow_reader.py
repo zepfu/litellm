@@ -126,7 +126,8 @@ def test_fstat_inode_mismatch_is_race(tmp_path: Path, monkeypatch: pytest.Monkey
                 current.st_atime,
                 current.st_mtime,
                 current.st_ctime,
-            )
+            ),
+            {"st_mtime_ns": current.st_mtime_ns},
         )
 
     monkeypatch.setattr(os, "fstat", _different_inode)

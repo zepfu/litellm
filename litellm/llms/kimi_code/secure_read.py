@@ -50,6 +50,7 @@ class KimiArtifactSnapshot:
     gid: int
     inode: int
     device: int
+    mtime_ns: int
 
 
 def read_kimi_artifact_snapshot(
@@ -120,6 +121,7 @@ def read_kimi_artifact_snapshot(
         gid=int(after.st_gid),
         inode=int(after.st_ino),
         device=int(after.st_dev),
+        mtime_ns=int(after.st_mtime_ns),
     )
 
 
@@ -178,6 +180,7 @@ def _same_identity(left: os.stat_result, right: os.stat_result) -> bool:
         left.st_ino == right.st_ino
         and left.st_dev == right.st_dev
         and left.st_size == right.st_size
+        and left.st_mtime_ns == right.st_mtime_ns
     )
 
 

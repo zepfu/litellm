@@ -166,6 +166,7 @@ def _write_credentials(path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    os.chmod(path, 0o600)
 
 
 def _collaboration_namespace_tool() -> dict:
