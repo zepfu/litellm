@@ -29,7 +29,7 @@ TARGET_PROFILES: Dict[str, Dict[str, Any]] = {
         "container_name": "litellm-dev",
         "base_url": "http://127.0.0.1:4001",
         "db_name": "aawm_tristore",
-        "source_mode": "bind_mount",
+        "source_mode": "released_image",
         "allowed_actions": [
             "read_only_http",
             "read_only_sql",

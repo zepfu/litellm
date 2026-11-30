@@ -61,20 +61,94 @@ together.
 
 ## `litellm-dev` Direct-Rebuild Gate
 
-Before stopping or replacing live `litellm-dev`, build the exact latest
-`origin/develop` and start that exact image as an isolated disposable candidate,
-preserving the relevant runtime configuration and mount contract on an unused
-loopback port. Require image-identity readiness, an initialized alias-facade
-no-egress invocation, and one real non-Anthropic alias canary that records the
-resolved upstream and disables fallback. Scan candidate logs for tracebacks,
-`NameError`, and HTTP 500s. After candidate acceptance, fetch and recheck
-`origin/develop`; if its tip moved, rebuild and repeat validation. Cut over only
-with a rollback checkpoint, prove the live canary, then delete the checkpoint.
-This gate applies only to `litellm-dev`; never touch `aawm-litellm`.
+On Thoth, alpha loads the persistent repository root at `:4011`. Dev serves
+an image on `:4001`. For an alpha-to-dev release, record the selected clean
+root commit and build its tracked files. The dev proxy config, prompt data,
+shared OpenAI alias override and credential mounts come from persistent paths.
+Dev uses its own database connection settings, Redis namespace and trace label.
 
-`Dockerfile.dev` owns application source and model capability assets. The dev
-Compose file retains runtime configuration, prompt data, credentials, identity,
-and state mounts; rebuild after source or capability changes.
+Run the following in Bash from the root checkout. Use the same Compose inputs
+for the candidate and cutover. The root `.env` supplies provider and Langfuse
+keys, the infrastructure file supplies the Codex identity pins, and `.env.zai`
+supplies the current Z.AI key. Later files take precedence. Shell exports
+override file values. Use a shell clear of stale provider overrides.
+
+```bash
+set -euo pipefail
+cd /home/zepfu/projects/litellm
+test -z "$(git status --porcelain)"
+rev=$(git rev-parse HEAD)
+export LITELLM_DEV_IMAGE="litellm-litellm-dev:${rev:0:12}"
+dc=(docker compose -p litellm --env-file .env
+    --env-file /home/zepfu/projects/aawm-infrastructure/.env.thoth-litellm
+    --env-file .env.zai -f docker-compose.dev.yml)
+"${dc[@]}" config --quiet
+(
+  context=$(mktemp -d)
+  trap 'rm -rf -- "$context"' EXIT
+  git archive "$rev" | tar -x -C "$context"
+  docker build -f "$context/Dockerfile.dev" \
+    --label "org.opencontainers.image.revision=$rev" \
+    -t "$LITELLM_DEV_IMAGE" "$context"
+)
+```
+
+Record the old dev image ID, Compose revision and env-file paths for rollback.
+Confirm each bind source exists with its expected type. Compare the provider
+inputs with alpha and the previous dev container using presence or in-memory
+equality only. Keep raw Compose renders, environment dumps and tokens out of
+logs and release artifacts.
+
+- Check the OpenRouter, direct OpenAI, NVIDIA, Cohere and Z.AI key mappings.
+  Check both OpenRouter names. Keep Langfuse keys paired with the internal
+  Langfuse host and the dev trace environment.
+- Check the two pinned Codex account records and their enablement. Check
+  Alibaba Token Plan (Qwen settings), Kimi (OAuth file and native descriptor),
+  Nous (Hermes), Cursor, xAI OAuth, Grok CLI and Muse through their read-only
+  mounts. The OpenCode auth file has independent Zen and Go entries.
+- Record each missing input by provider and check whether the source runtime
+  can load it. Restore any missing enrolled credential from its owner before
+  cutover. Anthropic credentials come from the native caller. Direct Gemini
+  uses a Gemini or Google key when enrolled.
+
+Start a disposable copy on an unused loopback port. Isolate candidate routing
+state and spool replay. The existing dev networks provide its dependencies.
+
+```bash
+candidate="litellm-dev-candidate-${rev:0:12}"
+"${dc[@]}" run -d --no-deps --pull never --name "$candidate" \
+  -p 127.0.0.1:14001:4001 \
+  -e "AAWM_ALIAS_ROUTING_STATE_NAMESPACE=$candidate" \
+  -e AAWM_SESSION_HISTORY_SPOOL_DIR=/tmp/dev-release-spool litellm-dev
+test "$(docker inspect -f '{{.Image}}' "$candidate")" = \
+  "$(docker image inspect -f '{{.Id}}' "$LITELLM_DEV_IMAGE")"
+docker exec -e AAWM_SESSION_HISTORY_SPOOL_DIR=/tmp/credential-check \
+  "$candidate" python /app/scripts/check_dev_release_credentials.py
+```
+
+Wait for `/health/readiness`. Read `/openai_passthrough/v1/models` and confirm
+the initialized local alias catalog contains the selected alias. Send a short
+`POST /openai_passthrough/v1/responses` to a non-Anthropic single-candidate alias,
+such as `provider-kimi_code`. Verify a completed response with text and the
+resolved native model. Scan
+candidate logs for tracebacks, `NameError` and HTTP 500s. Check that the root
+still names the reviewed revision and compare packaged application files
+against it before cutover.
+
+Retain the previous image under a local rollback tag. If live acceptance
+fails, select that tag with the prior Compose configuration and env-file list,
+recreate only dev, and verify its listeners. For cutover, prepare the dev VIP
+as described below, then run the following command.
+
+```bash
+"${dc[@]}" up -d --no-deps --no-build --pull never litellm-dev
+```
+
+Verify image identity, credential inputs, the alias canary and startup logs on
+live dev. Check liveliness and readiness at both `127.0.0.1:4001` and
+`100.109.19.233:4001`. Activate the dev transport and verify its status.
+After acceptance, tag the verified image as `litellm-litellm-dev:latest` for
+ordinary Compose invocations, then remove the candidate and rollback tag.
 
 ## D1-622 `litellm-dev` Transport Binding
 
@@ -108,11 +182,6 @@ Use this sequence for the D1-622 service transport: install once, apply before e
 When a direct rebuild is needed, run `prepare` before the compose rebuild/recreate step
 (to re-establish the dummy VIP and nft table if needed), then run `activate` only after the
 VIP listener is actually accepting on `100.109.19.233:4001`.
-
-Compose render/build requires both approved external values:
-`AAWM_CODEX_OAUTH_ACCOUNT1_EXPECTED_HASH` and `AAWM_CODEX_OAUTH_ACCOUNT2_EXPECTED_HASH`.
-Do not add these secrets in-repo; provide them in the environment for production rendering/builds.
-Use non-secret placeholders only for local static syntax checks when current environment values are unavailable.
 
 ## Anthropic Model Routing TOS Boundary
 

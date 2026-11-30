@@ -85,7 +85,7 @@ def test_should_build_dev_target_manifest(tmp_path) -> None:
     assert manifest["container_name"] == "litellm-dev"
     assert manifest["base_url"] == "http://127.0.0.1:4001"
     assert manifest["db_name"] == "aawm_tristore"
-    assert manifest["source_mode"] == "bind_mount"
+    assert manifest["source_mode"] == "released_image"
     assert "session_history_probe" in manifest["allowed_actions"]
     assert manifest["skipped_lanes"] == ["session-history"]
     assert manifest["provenance"]["active_repository"] == "litellm"
