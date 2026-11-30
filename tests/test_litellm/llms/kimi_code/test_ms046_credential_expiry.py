@@ -238,7 +238,7 @@ def test_consumers_call_the_shared_expiry_action(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(kimi_oauth_refresh, "kimi_expiry_action", _spy)
     monkeypatch.setattr(
-        "litellm.llms.kimi_code.chat.transformation.kimi_expiry_action",
+        "litellm.llms.kimi_code.attempt_snapshot.kimi_expiry_action",
         _spy,
     )
     credential = _credential(expires_at=_NOW + 120)
