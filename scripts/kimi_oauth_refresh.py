@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import math
 import os
@@ -20,6 +19,17 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
+from litellm.llms.kimi_code.credential_expiry import (
+    SAFETY_WINDOW_SECONDS,
+    expiry_unix_from_credential,
+    jwt_scheduling_claims,
+    kimi_expiry_action,
+    normalize_kimi_expiry_unix,
+)
+from litellm.llms.kimi_code.credential_path import (
+    DEFAULT_KIMI_CREDENTIAL_PATH,
+    resolve_kimi_credential_path,
+)
 from litellm.secret_managers.credential_error_sanitizer import (
     DEFAULT_SECRET_FIELD_NAMES,
     sanitize_credential_error_message,
@@ -33,7 +43,7 @@ from litellm.secret_managers.credential_file_write import (
 )
 
 # Keep these portable. Kimi Code itself owns this credential and lock layout.
-DEFAULT_KIMI_OAUTH_AUTH_FILE = "~/.kimi-code/credentials/kimi-code.json"
+DEFAULT_KIMI_OAUTH_AUTH_FILE = DEFAULT_KIMI_CREDENTIAL_PATH
 DEFAULT_KIMI_OAUTH_LOCK_FILE = "~/.kimi-code/oauth/kimi-code"
 DEFAULT_KIMI_OAUTH_HOST = "https://auth.kimi.com"
 DEFAULT_KIMI_OAUTH_TOKEN_ENDPOINT = f"{DEFAULT_KIMI_OAUTH_HOST}/api/oauth/token"
@@ -136,7 +146,30 @@ class KimiOAuthSummary:
         }
 
 
-def inspect_kimi_oauth_credential_health(auth_file: str | Path) -> Dict[str, Any]:
+def resolve_kimi_oauth_auth_path(
+    explicit_auth_file: str | Path | None = None,
+) -> str:
+    """Return the shared expanded Kimi credential path before any file I/O.
+
+    The default portable string is treated as unset so environment and the
+    published default stay authoritative. A caller path that differs from
+    that resolution raises before refresh reads or writes the credential.
+    """
+
+    explicit = explicit_auth_file
+    if explicit is not None:
+        explicit_text = os.fspath(explicit).strip()
+        if not explicit_text or explicit_text == DEFAULT_KIMI_OAUTH_AUTH_FILE:
+            explicit = None
+    return resolve_kimi_credential_path(explicit).path
+
+
+def inspect_kimi_oauth_credential_health(
+    auth_file: str | Path,
+    *,
+    now: Optional[Callable[[], float]] = None,
+    window_seconds: float = SAFETY_WINDOW_SECONDS,
+) -> Dict[str, Any]:
     """Read and classify Kimi OAuth state without touching its native lock."""
     resolved_auth_file = Path(auth_file).expanduser()
     try:
@@ -146,7 +179,14 @@ def inspect_kimi_oauth_credential_health(auth_file: str | Path) -> Dict[str, Any
         if not isinstance(access_token, str) or not access_token.strip():
             raise KimiOAuthError("Kimi OAuth credential is missing access_token.")
         expires_at = _credential_expires_at(credential)
-        if expires_at is None:
+        observed_at = time.time() if now is None else now()
+        decision = kimi_expiry_action(
+            credential,
+            observed_at,
+            window_seconds,
+            expiry=expires_at,
+        )
+        if decision == "missing":
             return _kimi_health_summary(
                 resolved_auth_file,
                 scope,
@@ -154,7 +194,7 @@ def inspect_kimi_oauth_credential_health(auth_file: str | Path) -> Dict[str, Any
                 error_class="CredentialExpiryUnavailable",
                 error_message="Kimi OAuth credential expires_at is missing or invalid.",
             )
-        if expires_at <= time.time():
+        if decision == "refresh":
             return _kimi_health_summary(
                 resolved_auth_file,
                 scope,
@@ -422,7 +462,7 @@ class _KimiCodeLock:
 
 
 def refresh_kimi_oauth_auth_file(
-    auth_file: str | Path = DEFAULT_KIMI_OAUTH_AUTH_FILE,
+    auth_file: str | Path | None = None,
     *,
     scope: str = DEFAULT_KIMI_OAUTH_SCOPE,
     force: bool = False,
@@ -440,7 +480,8 @@ def refresh_kimi_oauth_auth_file(
 ) -> Dict[str, Any]:
     """Refresh the shared Kimi Code OAuth credential when its lease is near expiry."""
 
-    auth_path = Path(auth_file).expanduser()
+    # Path conflicts must surface before any credential read or token HTTP call.
+    auth_path = Path(resolve_kimi_oauth_auth_path(auth_file))
     lock_sentinel = _resolve_lock_sentinel(lock_file)
     fallback_scope = _safe_scope(scope)
     try:
@@ -549,6 +590,7 @@ def inspect_kimi_oauth_refresh_eligibility(
     *,
     now: Optional[Callable[[], float | datetime]] = None,
     poll_interval_seconds: float = 300.0,
+    window_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Inspect Kimi OAuth refresh eligibility without its native lock."""
     resolved_auth_file = Path(auth_file).expanduser()
@@ -584,7 +626,20 @@ def inspect_kimi_oauth_refresh_eligibility(
         threshold_seconds, threshold_source, threshold_degraded = (
             _credential_refresh_threshold_metadata(credential)
         )
-        refresh_due_at = expiry - timedelta(seconds=threshold_seconds)
+        # Safety window is the minimum; the lifetime threshold stays when larger.
+        # An explicit window_seconds lets every consumer share one boundary.
+        decision_window = (
+            float(window_seconds)
+            if window_seconds is not None
+            else max(float(SAFETY_WINDOW_SECONDS), float(threshold_seconds))
+        )
+        decision = kimi_expiry_action(
+            credential,
+            observed_at.timestamp(),
+            decision_window,
+            expiry=expires_at,
+        )
+        refresh_due_at = expiry - timedelta(seconds=decision_window)
         return _kimi_eligibility_summary(
             observed_at=observed_at,
             expires_at=expiry,
@@ -594,9 +649,11 @@ def inspect_kimi_oauth_refresh_eligibility(
                 if observed_at < refresh_due_at
                 else observed_at + timedelta(seconds=max(1.0, poll_interval_seconds))
             ),
-            eligible=observed_at >= refresh_due_at,
-            credential_health="expired" if expiry <= observed_at else "fresh",
-            usable=expiry > observed_at,
+            eligible=decision == "refresh",
+            credential_health=(
+                "expired" if expires_at <= observed_at.timestamp() else "fresh"
+            ),
+            usable=decision == "send",
             scope=scope,
             refresh_threshold_seconds=threshold_seconds,
             refresh_threshold_source=threshold_source,
@@ -686,27 +743,31 @@ def _resolve_lock_sentinel(lock_file: str | Path | None) -> Path:
 
 
 def _read_credential_payload(auth_path: Path) -> Dict[str, Any]:
+    # Lazy import keeps script startup independent of the Kimi provider package.
+    from litellm.llms.kimi_code.secure_read import (
+        KimiArtifactReadError,
+        read_kimi_artifact_snapshot,
+    )
+
     try:
-        file_stat = os.lstat(auth_path)
-        if stat.S_ISLNK(file_stat.st_mode):
-            raise KimiOAuthError(f"Refusing symlink Kimi OAuth credential: {auth_path}")
-        flags = os.O_RDONLY
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(str(auth_path), flags)
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except KimiOAuthError:
-        raise
-    except FileNotFoundError as exc:
-        raise KimiOAuthError(f"Kimi OAuth credential file does not exist: {auth_path}") from exc
-    except (OSError, json.JSONDecodeError) as exc:
-        raise KimiOAuthError(f"Unable to read Kimi OAuth credential file: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise KimiOAuthError("Kimi OAuth credential file must contain a JSON object.")
-    return payload
+        snapshot = read_kimi_artifact_snapshot(
+            auth_path,
+            required_mode=DEFAULT_KIMI_OAUTH_AUTH_FILE_MODE,
+        )
+    except KimiArtifactReadError as exc:
+        raise KimiOAuthError(_credential_read_error_message(auth_path, exc)) from None
+    return dict(snapshot.payload)
+
+
+def _credential_read_error_message(auth_path: Path, exc: Any) -> str:
+    reason = getattr(exc, "reason", None)
+    if reason == "symlink":
+        return f"Refusing symlink Kimi OAuth credential: {auth_path}"
+    if reason == "unreadable" and "does not exist" in str(exc):
+        return f"Kimi OAuth credential file does not exist: {auth_path}"
+    if reason == "malformed_json" and "JSON object" in str(exc):
+        return "Kimi OAuth credential file must contain a JSON object."
+    return "Unable to read Kimi OAuth credential file."
 
 
 def _write_credential_payload(auth_path: Path, credential: Mapping[str, Any]) -> None:
@@ -735,16 +796,36 @@ def _credential_needs_refresh(
     credential: Mapping[str, Any],
     *,
     now: Callable[[], float],
+    window_seconds: Optional[float] = None,
 ) -> bool:
+    """Refresh when remaining lifetime is inside the effective safety window.
+
+    The shared safety window (:data:`SAFETY_WINDOW_SECONDS`) is the minimum.
+    The existing lifetime fraction (at least
+    ``DEFAULT_KIMI_OAUTH_REFRESH_MIN_SECONDS``) is kept when it is larger, so
+    refresh eligibility stays ``remaining <= max(SAFETY_WINDOW_SECONDS,
+    existing_threshold)``. ``window_seconds`` overrides that effective window
+    so callers and tests can share one exact boundary. The expiry instant
+    always comes from the shared normalizer, including millisecond epochs.
+    """
+
+    observed_at = now()
     expires_at = _credential_expires_at(credential)
-    if expires_at is None:
-        return True
-    return expires_at - now() <= _refresh_threshold_seconds(
-        credential.get("expires_in"),
-        access_token=credential.get("access_token"),
-        expires_at=expires_at,
-        issued_at=credential.get("issued_at") or credential.get("obtained_at"),
+    if window_seconds is None:
+        threshold = _refresh_threshold_seconds(
+            credential.get("expires_in"),
+            access_token=credential.get("access_token"),
+            expires_at=expires_at,
+            issued_at=credential.get("issued_at") or credential.get("obtained_at"),
+        )
+        window_seconds = max(SAFETY_WINDOW_SECONDS, threshold)
+    decision = kimi_expiry_action(
+        credential,
+        observed_at,
+        window_seconds,
+        expiry=expires_at,
     )
+    return decision in {"refresh", "missing"}
 
 
 def _issued_lifetime_seconds(
@@ -777,7 +858,7 @@ def _issued_lifetime_metadata(
     if provider_lifetime is not None and provider_lifetime > 0:
         return provider_lifetime, "expires_in"
 
-    jwt_claims = _jwt_time_claims(access_token)
+    jwt_claims = jwt_scheduling_claims(access_token)
     if jwt_claims is not None:
         issued_timestamp, expiry_timestamp = jwt_claims
         return expiry_timestamp - issued_timestamp, "jwt"
@@ -855,64 +936,20 @@ def _credential_refresh_threshold_metadata(
 
 
 def _credential_expires_at(credential: Mapping[str, Any]) -> Optional[float]:
-    explicit_expiry = _timestamp_seconds(credential.get("expires_at"))
-    if explicit_expiry is not None:
-        return explicit_expiry
-
-    jwt_claims = _jwt_time_claims(credential.get("access_token"))
-    if jwt_claims is not None:
-        return jwt_claims[1]
-
-    issued_at = _timestamp_seconds(
-        credential.get("issued_at") or credential.get("obtained_at")
-    )
-    lifetime = _as_finite_number(credential.get("expires_in"))
-    if issued_at is not None and lifetime is not None and lifetime > 0:
-        return issued_at + lifetime
-    return None
+    return expiry_unix_from_credential(credential)
 
 
 def _jwt_time_claims(access_token: Any) -> Optional[Tuple[float, float]]:
-    if not isinstance(access_token, str) or not access_token.strip():
-        return None
-    try:
-        parts = access_token.split(".")
-        if len(parts) != 3:
-            return None
-        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
-        claims = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")))
-        if not isinstance(claims, dict):
-            return None
-        issued_at = _as_finite_number(claims.get("iat"))
-        expires_at = _as_finite_number(claims.get("exp"))
-        if (
-            issued_at is None
-            or expires_at is None
-            or expires_at <= issued_at
-        ):
-            return None
-        return issued_at, expires_at
-    except (UnicodeDecodeError, ValueError, TypeError, json.JSONDecodeError):
-        return None
+    """Scheduling-only ``(iat, exp)``. Identity claims are never returned."""
+
+    return jwt_scheduling_claims(access_token)
 
 
 def _timestamp_seconds(value: Any) -> Optional[float]:
-    numeric = _as_finite_number(value)
-    if numeric is not None:
-        return numeric
     if isinstance(value, datetime):
         timestamp = value.timestamp()
         return timestamp if math.isfinite(timestamp) else None
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    timestamp = parsed.timestamp()
-    return timestamp if math.isfinite(timestamp) else None
+    return normalize_kimi_expiry_unix(value)
 
 
 def _refresh_credential(
@@ -1120,7 +1157,7 @@ def _normalize_refreshed_credential(
     if not isinstance(refresh_token, str) or not refresh_token:
         raise KimiOAuthError("Kimi OAuth token response is missing refresh_token.")
 
-    jwt_claims = _jwt_time_claims(access_token)
+    jwt_claims = jwt_scheduling_claims(access_token)
     issued_at = _timestamp_seconds(
         response.get("issued_at") or response.get("obtained_at")
     )
@@ -1288,7 +1325,7 @@ def _redacted_error_message(exc: BaseException) -> str:
 
 def _build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Refresh the shared Kimi Code OAuth credential in place.")
-    parser.add_argument("--auth-file", default=DEFAULT_KIMI_OAUTH_AUTH_FILE)
+    parser.add_argument("--auth-file", default=None)
     parser.add_argument(
         "--lock-file",
         default=DEFAULT_KIMI_OAUTH_LOCK_FILE,

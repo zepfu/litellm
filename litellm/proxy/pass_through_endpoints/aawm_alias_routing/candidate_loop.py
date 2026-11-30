@@ -45,6 +45,7 @@ from fastapi import HTTPException
 from litellm.integrations.aawm_session_history.waits import (
     record_candidate_selection_failure,
 )
+from litellm.llms.kimi_code.failure_policy import kimi_code_terminal_http_detail
 from litellm.llms.cohere.cancellation import COHERE_CANCELLATION_FAILURE_CLASS
 from litellm.llms.cohere.common_utils import CohereError
 from litellm.llms.zai_coding_plan.chat.transformation import (
@@ -3051,6 +3052,16 @@ async def handle_alias_route(  # noqa: PLR0915
             exc,
             candidate=candidate if isinstance(candidate, dict) else None,
         )
+        if terminal_exc is None:
+            kimi_terminal = kimi_code_terminal_http_detail(
+                exc,
+                candidate if isinstance(candidate, dict) else None,
+            )
+            if kimi_terminal is not None:
+                terminal_exc = HTTPException(
+                    status_code=kimi_terminal[0],
+                    detail=kimi_terminal[1],
+                )
         if terminal_exc is None and _classify_kimi_invalid_request_failure(
             exc,
             candidate=candidate if isinstance(candidate, dict) else None,

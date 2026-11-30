@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -78,6 +79,7 @@ def _write_credentials(
         ),
         encoding="utf-8",
     )
+    os.chmod(credentials_path, 0o600)
 
 
 def _set_credentials_path(monkeypatch: pytest.MonkeyPatch, credentials_path: Path) -> None:
@@ -173,6 +175,7 @@ def test_should_reject_missing_malformed_or_expired_credentials_without_leaking_
     credentials_path = tmp_path / "kimi-code.json"
     _set_credentials_path(monkeypatch, credentials_path)
     credentials_path.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(credentials_path, 0o600)
 
     with pytest.raises(KimiCodeAuthenticationError) as exc_info:
         KimiCodeChatConfig()._get_openai_compatible_provider_info(None, None)

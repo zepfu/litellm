@@ -27,6 +27,7 @@ from typing import Any, Callable, Literal, Mapping, Optional
 import httpx
 
 import litellm
+from litellm.llms.kimi_code.failure_policy import policy_for_kimi_code_failure
 from litellm.llms.xai.route_descriptors import (
     XAI_NATIVE_GROK_CONTINUATION_RETRY_CAPABILITY,
     has_grok_native_route_capability,
@@ -1639,6 +1640,23 @@ def _classify_kimi_code_auto_agent_probe_failure(
     return "kimi_code_no_cooldown"
 
 
+def _kimi_code_failure_policy_for_candidate(
+    candidate: Optional[dict[str, Any]],
+    metadata: Optional[Mapping[str, Any]],
+):
+    """Return the kind-preserving Kimi policy, or None for any other route.
+
+    The collapsed ``kimi_code_*`` error class is not the policy key. A missing
+    or invalid metadata mapping leaves the existing generic cooldown path.
+    """
+
+    if not _is_kimi_code_auto_agent_candidate(candidate):
+        return None
+    if not isinstance(metadata, Mapping):
+        return None
+    return policy_for_kimi_code_failure(metadata)
+
+
 def _build_safe_kimi_code_selection_telemetry(
     *,
     alias_model: str,
@@ -1872,6 +1890,12 @@ def _get_codex_auto_agent_candidate_cooldown_scope(
             return "request_local"
         return "candidate" if error_class in {"candidate_unavailable", "usage_limit_reached", "rate_limited", "capacity_exhausted"} else "none"
     if _is_kimi_code_auto_agent_candidate(candidate):
+        kimi_policy = _kimi_code_failure_policy_for_candidate(
+            candidate,
+            kimi_failure_metadata,
+        )
+        if kimi_policy is not None:
+            return kimi_policy.cooldown_scope
         if (
             error_class == "kimi_code_managed_account"
             and kimi_failure_metadata is not None
@@ -3683,6 +3707,13 @@ def _get_codex_auto_agent_cooldown_seconds(
     candidate: Optional[dict[str, Any]] = None,
     attempted_provider_call: bool = True,
 ) -> float:
+    if _is_kimi_code_auto_agent_candidate(candidate):
+        kimi_policy = _kimi_code_failure_policy_for_candidate(
+            candidate,
+            _get_safe_kimi_code_probe_failure_metadata(exc, candidate=candidate),
+        )
+        if kimi_policy is not None:
+            return kimi_policy.cooldown_seconds
     zen_failure = _opencode_zen_alias_failure(
         exc,
         candidate=candidate,

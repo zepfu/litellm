@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-import json
-import os
 import time
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterator, List, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator, List, Optional, Tuple, Union, cast
 
 import httpx
 
+from litellm.llms.kimi_code.credential_expiry import (
+    SAFETY_WINDOW_SECONDS,
+    kimi_expiry_action,
+    normalize_kimi_expiry_unix,
+)
+from litellm.llms.kimi_code.credential_path import (
+    DEFAULT_KIMI_CREDENTIAL_PATH,
+    LITELLM_KIMI_OAUTH_AUTH_FILE_ENV,
+    resolve_kimi_credential_path,
+)
 from litellm.llms.kimi_code.model_metadata import (
     is_k3_model_id,
     normalize_managed_kimi_code_model_id,
@@ -26,6 +33,9 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, ModelResponseStream
 from litellm.utils import _get_model_info_helper, convert_to_model_response_object
 
+if TYPE_CHECKING:
+    from litellm.llms.kimi_code.attempt_snapshot import KimiAttemptSnapshot
+
 from ...openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
     OpenAIGPTConfig,
@@ -35,8 +45,8 @@ from ...openai.common_utils import OpenAIError
 
 KIMI_CODE_API_BASE = KIMI_NATIVE_BASE_URL
 KIMI_CODE_CHAT_COMPLETIONS_URL = f"{KIMI_NATIVE_BASE_URL}/chat/completions"
-KIMI_CODE_CREDENTIAL_PATH_ENV = "LITELLM_KIMI_OAUTH_AUTH_FILE"
-KIMI_CODE_DEFAULT_CREDENTIAL_PATH = "~/.kimi-code/credentials/kimi-code.json"
+KIMI_CODE_CREDENTIAL_PATH_ENV = LITELLM_KIMI_OAUTH_AUTH_FILE_ENV
+KIMI_CODE_DEFAULT_CREDENTIAL_PATH = DEFAULT_KIMI_CREDENTIAL_PATH
 KIMI_CODE_REASONING_EFFORT_LEVELS = ("low", "high", "max")
 KIMI_CODE_NATIVE_FALLBACK_USER_AGENT = "kimi-code-cli/0.29.1"
 
@@ -110,57 +120,86 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
 
     @staticmethod
     def _credential_path() -> Path:
-        return Path(
-            os.getenv(
-                KIMI_CODE_CREDENTIAL_PATH_ENV,
-                KIMI_CODE_DEFAULT_CREDENTIAL_PATH,
-            )
-        ).expanduser()
+        return Path(resolve_kimi_credential_path().path)
+
+    def bind_attempt(
+        self,
+        *,
+        now: Optional[float] = None,
+        api_base: Optional[str] = None,
+        window_seconds: float = SAFETY_WINDOW_SECONDS,
+    ) -> "KimiAttemptSnapshot":
+        """Bind one immutable credential and contract snapshot for this attempt."""
+
+        from litellm.llms.kimi_code.attempt_snapshot import bind_kimi_attempt_snapshot
+
+        self._validate_api_base(api_base)
+        return bind_kimi_attempt_snapshot(
+            now=time.time() if now is None else now,
+            api_base=api_base,
+            window_seconds=window_seconds,
+        )
 
     @classmethod
-    def _get_access_token(cls) -> str:
-        credential_path = cls._credential_path()
+    def _bound_or_fresh(
+        cls,
+        *,
+        now: Optional[float] = None,
+        api_base: Optional[str] = None,
+        window_seconds: float = SAFETY_WINDOW_SECONDS,
+        bind_if_missing: bool = True,
+    ) -> "KimiAttemptSnapshot":
+        from litellm.llms.kimi_code.attempt_snapshot import (
+            bind_kimi_attempt_snapshot,
+            current_kimi_attempt_snapshot,
+            mark_kimi_attempt_ephemeral,
+        )
+
+        bound = current_kimi_attempt_snapshot()
+        if bound is not None:
+            return bound
+        if not bind_if_missing:
+            raise KimiCodeAuthenticationError("credential file is missing")
+        snapshot = bind_kimi_attempt_snapshot(
+            now=time.time() if now is None else now,
+            api_base=api_base,
+            window_seconds=window_seconds,
+        )
+        mark_kimi_attempt_ephemeral(True)
+        return snapshot
+
+    @staticmethod
+    def _release_if_ephemeral() -> None:
+        """Drop a snapshot this call bound itself so the next attempt reads again.
+
+        A snapshot published by ``bind_attempt`` stays in the context until
+        ``transform_request`` finishes.
+        """
+
+        from litellm.llms.kimi_code.attempt_snapshot import (
+            clear_kimi_attempt_snapshot,
+            kimi_attempt_is_ephemeral,
+        )
+
+        if kimi_attempt_is_ephemeral():
+            clear_kimi_attempt_snapshot()
+
+    @classmethod
+    def _get_access_token(
+        cls,
+        *,
+        now: Optional[float] = None,
+        window_seconds: float = SAFETY_WINDOW_SECONDS,
+    ) -> str:
+        snapshot = cls._bound_or_fresh(now=now, window_seconds=window_seconds)
         try:
-            payload = json.loads(credential_path.read_text(encoding="utf-8"))
-        except FileNotFoundError as exc:
-            raise KimiCodeAuthenticationError("credential file is missing") from exc
-        except (OSError, json.JSONDecodeError) as exc:
-            raise KimiCodeAuthenticationError("credential file is unreadable or malformed") from exc
-
-        if not isinstance(payload, dict):
-            raise KimiCodeAuthenticationError("credential payload is malformed")
-
-        access_token = payload.get("access_token")
-        if not isinstance(access_token, str) or not access_token.strip():
-            raise KimiCodeAuthenticationError("access token is missing")
-
-        expires_at = cls._parse_expiry(payload.get("expires_at"))
-        if expires_at is None:
-            raise KimiCodeAuthenticationError("credential expiry is missing or malformed")
-        if expires_at <= time.time():
-            raise KimiCodeAuthenticationError("access token is expired")
-
-        return access_token
+            return snapshot.access_token
+        finally:
+            cls._release_if_ephemeral()
 
     @staticmethod
     def _parse_expiry(value: object) -> Optional[float]:
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, (int, float)):
-            return float(value) / 1000 if value > 10_000_000_000 else float(value)
-        if isinstance(value, str):
-            try:
-                return KimiCodeChatConfig._parse_expiry(float(value))
-            except ValueError:
-                try:
-                    normalized_value = f"{value[:-1]}+00:00" if value.endswith("Z") else value
-                    parsed_value = datetime.fromisoformat(normalized_value)
-                    if parsed_value.tzinfo is None:
-                        parsed_value = parsed_value.replace(tzinfo=timezone.utc)
-                    return parsed_value.timestamp()
-                except ValueError:
-                    return None
-        return None
+        return normalize_kimi_expiry_unix(value)
 
     @staticmethod
     def _user_agent() -> str:
@@ -184,24 +223,21 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
 
     @classmethod
     def _managed_headers(cls, include_authorization: bool) -> dict:
-        """Build outbound headers via the shared contract builder.
+        """Return the headers bound for this attempt.
 
         No caller headers enter this builder.  Only Authorization,
-        descriptor User-Agent, and Content-Type are emitted.
+        descriptor User-Agent, and Content-Type are emitted.  A snapshot
+        already bound in this context is reused; otherwise one is bound
+        now and shared with URL resolution.
         """
+        snapshot = cls._bound_or_fresh()
         try:
-            contract = resolve_contract()
-        except KimiNativeContractError as exc:
-            raise KimiCodeContractError(
-                "required descriptor is missing or invalid"
-            ) from exc
-        access_token = cls._get_access_token() if include_authorization else None
-        return build_outbound_headers(
-            contract,
-            access_token,
-            json_body=True,
-            fallback_user_agent=cls._user_agent(),
-        )
+            headers = dict(snapshot.headers)
+            if not include_authorization:
+                headers.pop("Authorization", None)
+            return headers
+        finally:
+            cls._release_if_ephemeral()
 
     @classmethod
     def _supported_reasoning_efforts(cls, model: str) -> Tuple[str, ...]:
@@ -227,14 +263,12 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
         # Reject noncanonical api_base; this managed provider is authenticated
         # only with the current Kimi Code OAuth credential.
         self._validate_api_base(api_base)
+        snapshot = self._bound_or_fresh(api_base=api_base)
         try:
-            contract = resolve_contract()
-        except KimiNativeContractError as exc:
-            raise KimiCodeContractError(
-                "required descriptor is missing or invalid"
-            ) from exc
-        base = contract.base_url if contract is not None else KIMI_CODE_API_BASE
-        return base, self._get_access_token()
+            base = snapshot.endpoint_url.rsplit("/", 1)[0]
+            return base, snapshot.access_token
+        finally:
+            self._release_if_ephemeral()
 
     def get_complete_url(
         self,
@@ -247,13 +281,11 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
     ) -> str:
         self._model_id(model)
         self._validate_api_base(api_base)
+        snapshot = self._bound_or_fresh(api_base=api_base)
         try:
-            contract = resolve_contract()
-        except KimiNativeContractError as exc:
-            raise KimiCodeContractError(
-                "required descriptor is missing or invalid"
-            ) from exc
-        return resolve_endpoint_url(contract, "chat_completions")
+            return snapshot.endpoint_url
+        finally:
+            self._release_if_ephemeral()
 
     def get_supported_openai_params(self, model: str) -> list:
         self._model_id(model)
@@ -335,27 +367,31 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
         litellm_params: dict,
         headers: dict,
     ) -> dict:
+        from litellm.llms.kimi_code.attempt_snapshot import clear_kimi_attempt_snapshot
+
         self._model_id(model)
-        optional_params = dict(optional_params)
-        optional_params["extra_headers"] = self._managed_headers(
-            include_authorization=True,
-        )
-        if optional_params.get("stream"):
-            caller_stream_options = optional_params.get("stream_options", {})
-            if not isinstance(caller_stream_options, dict):
-                raise ValueError("Kimi Code stream_options must be an object")
+        snapshot = self.bind_attempt()
+        try:
             optional_params = dict(optional_params)
-            optional_params["stream_options"] = {
-                **caller_stream_options,
-                "include_usage": True,
-            }
-        return super().transform_request(
-            model=model,
-            messages=messages,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            headers=headers,
-        )
+            optional_params["extra_headers"] = dict(snapshot.headers)
+            if optional_params.get("stream"):
+                caller_stream_options = optional_params.get("stream_options", {})
+                if not isinstance(caller_stream_options, dict):
+                    raise ValueError("Kimi Code stream_options must be an object")
+                optional_params = dict(optional_params)
+                optional_params["stream_options"] = {
+                    **caller_stream_options,
+                    "include_usage": True,
+                }
+            return super().transform_request(
+                model=model,
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                headers=headers,
+            )
+        finally:
+            clear_kimi_attempt_snapshot()
 
     def validate_environment(
         self,
