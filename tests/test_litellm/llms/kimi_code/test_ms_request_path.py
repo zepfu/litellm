@@ -1,0 +1,363 @@
+"""MS-042/054/055/056 request-path wires.
+
+These tests enter the production selection builder and the candidate-loop
+transport/retry helpers. They fail if those functions stop calling the
+metadata gate, the quota table, the parallel gate, or policy.retryable.
+"""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from litellm.llms.kimi_code.failure_policy import policy_for_kimi_code_failure
+from litellm.llms.kimi_code.metadata_gate import KimiMetadataGate
+from litellm.llms.kimi_code.parallel_admission import KimiParallelGate
+from litellm.llms.kimi_code.quota_identity import (
+    KimiQuotaTable,
+    account_hash_from_snapshot,
+    cooldown_key,
+    identity_key,
+    kimi_quota_identity,
+)
+from litellm.llms.kimi_code.request_path import (
+    kimi_parallel_transport,
+    kimi_retry_disposition,
+    publish_kimi_response_cooldown_key,
+)
+from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+    candidate_loop,
+    lane_keys,
+    selection,
+)
+from litellm.proxy.pass_through_endpoints.aawm_alias_routing.admission import (
+    reset_admission_state_for_tests,
+)
+
+_NOW = 1_700_000_000.0
+_ACCOUNT = "ab" * 8
+_OTHER_ACCOUNT = "cd" * 8
+
+
+def _k3_payload() -> dict:
+    return {
+        "data": [
+            {
+                "id": "k3",
+                "context_length": 1000,
+                "max_output_tokens": 100,
+                "supports_reasoning": True,
+            }
+        ]
+    }
+
+
+def _kimi_candidate(**extra: object) -> dict:
+    candidate = {"provider": "kimi_code", "model": "k3", "account_hash": _ACCOUNT}
+    candidate.update(extra)
+    return candidate
+
+
+async def _zero_cooldown(_key: str) -> tuple[float, str]:
+    return 0.0, "test"
+
+
+def _request() -> SimpleNamespace:
+    return SimpleNamespace(headers={}, state=SimpleNamespace())
+
+
+def _configure_selection() -> None:
+    selection.configure_selection_runtime(
+        get_codex_active_cooldown_state=_zero_cooldown,
+        get_anthropic_active_cooldown_state=_zero_cooldown,
+        get_anthropic_merged_codex_openai_cooldown_state=_zero_cooldown,
+        set_codex_cooldown=_zero_cooldown,
+        set_anthropic_cooldown=_zero_cooldown,
+        get_codex_session_affinity=_zero_cooldown,
+        get_anthropic_session_affinity=_zero_cooldown,
+        get_openrouter_adapter_active_cooldown_seconds=_zero_cooldown,
+        extract_client_product_label=lambda _request, _body: None,
+        resolve_codex_session_key=lambda *_args, **_kwargs: None,
+        resolve_anthropic_session_key=lambda *_args, **_kwargs: None,
+        has_continuation_state=lambda _value: False,
+        has_account_bound_state=lambda _value: False,
+        is_grok_account_quota_candidate=lambda _candidate: False,
+        get_grok_account_quota_lane_cooldown_key=lambda _candidate, _lane: None,
+        is_kimi_code_candidate=lambda candidate: (
+            isinstance(candidate, dict) and candidate.get("provider") == "kimi_code"
+        ),
+        get_kimi_managed_account_cooldown_key=lambda: "kimi-managed-account",
+    )
+
+
+def setup_module() -> None:
+    lane_keys.__dict__.setdefault(
+        "_safe_get_request_headers",
+        lambda request: dict(getattr(request, "headers", {}) or {}),
+    )
+    _configure_selection()
+
+
+def teardown_module() -> None:
+    selection.bind_kimi_request_gates(metadata_gate=None, quota_table=None)
+    reset_admission_state_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _clear_gates() -> None:
+    selection.bind_kimi_request_gates(metadata_gate=None, quota_table=None)
+    reset_admission_state_for_tests()
+    yield
+    selection.bind_kimi_request_gates(metadata_gate=None, quota_table=None)
+    reset_admission_state_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_selection_skips_kimi_when_metadata_gate_says_absent() -> None:
+    gate = KimiMetadataGate(allowlist=frozenset({"k3"}))
+    selection.bind_kimi_request_gates(metadata_gate=gate, quota_table=None)
+
+    state = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template=_kimi_candidate(),
+    )
+
+    assert state["skip_reason"] == "metadata_absent"
+    assert state["candidate"]["provider"] == "kimi_code"
+
+
+@pytest.mark.asyncio
+async def test_selection_keeps_kimi_when_metadata_is_present() -> None:
+    gate = KimiMetadataGate(allowlist=frozenset({"k3"}))
+    gate.observe(_k3_payload(), now=time.time())
+    selection.bind_kimi_request_gates(metadata_gate=gate, quota_table=None)
+
+    state = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template=_kimi_candidate(),
+    )
+
+    assert state.get("skip_reason") is None
+
+
+@pytest.mark.asyncio
+async def test_selection_does_not_enable_a_model_outside_the_allowlist() -> None:
+    gate = KimiMetadataGate(allowlist=frozenset({"k3"}))
+    gate.observe(
+        {"data": [{"id": "gpt-x", "context_length": 1000, "supports_reasoning": True}]},
+        now=time.time(),
+    )
+    selection.bind_kimi_request_gates(metadata_gate=gate, quota_table=None)
+
+    state = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template=_kimi_candidate(model="gpt-x"),
+    )
+
+    assert state["skip_reason"] == "metadata_unknown_model"
+    assert "gpt-x" not in gate.allowlist
+
+
+@pytest.mark.asyncio
+async def test_selection_suppresses_only_the_exhausted_account_and_model() -> None:
+    table = KimiQuotaTable()
+    identity = kimi_quota_identity(model="k3", account_hash=_ACCOUNT, dimension="model")
+    table.hydrate(identity, exhausted=True, observed_at=time.time(), polling_enabled=True)
+    selection.bind_kimi_request_gates(metadata_gate=None, quota_table=table)
+
+    exhausted = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template=_kimi_candidate(),
+    )
+    other_account = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template=_kimi_candidate(account_hash=_OTHER_ACCOUNT),
+    )
+    other_model = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template=_kimi_candidate(model="k3-256k"),
+    )
+
+    assert exhausted["skip_reason"] == "quota_suppressed"
+    assert exhausted["kimi_quota_cooldown_key"] == cooldown_key(identity)
+    assert exhausted["kimi_quota_cooldown_key"] == identity_key(identity)
+    assert other_account.get("skip_reason") is None
+    assert other_model.get("skip_reason") is None
+
+
+@pytest.mark.asyncio
+async def test_selection_records_plan_exhaustion_as_global_dimension() -> None:
+    table = KimiQuotaTable()
+    identity = kimi_quota_identity(model="k3", account_hash=_ACCOUNT, dimension="plan")
+    table.hydrate(identity, exhausted=True, observed_at=time.time(), polling_enabled=True)
+    selection.bind_kimi_request_gates(metadata_gate=None, quota_table=table)
+
+    state = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template=_kimi_candidate(model="k3-256k"),
+    )
+
+    assert state["skip_reason"] == "quota_global_dimension"
+    published = publish_kimi_response_cooldown_key(
+        {"model": "k3-256k", "account_hash": _ACCOUNT, "dimension": "plan"}
+    )
+    assert state["kimi_quota_cooldown_key"] == published
+
+
+@pytest.mark.asyncio
+async def test_selection_leaves_a_non_kimi_candidate_ungated() -> None:
+    gate = KimiMetadataGate(allowlist=frozenset({"k3"}))
+    table = KimiQuotaTable()
+    table.hydrate(
+        kimi_quota_identity(model="k3", account_hash=_ACCOUNT, dimension="model"),
+        exhausted=True,
+        observed_at=time.time(),
+        polling_enabled=True,
+    )
+    selection.bind_kimi_request_gates(metadata_gate=gate, quota_table=table)
+
+    state = await selection._build_codex_auto_agent_candidate_state(
+        _request(),
+        candidate_template={"provider": "openai", "model": "gpt-5.4"},
+    )
+
+    assert state.get("skip_reason") is None
+    assert "kimi_quota_cooldown_key" not in state
+
+
+def test_candidate_loop_keeps_non_retryable_kimi_kinds_off_the_retry_path() -> None:
+    metadata = {
+        "kind": "quota",
+        "scope": "managed_account",
+        "upstream_id": "k3",
+        "metadata_gate": "present",
+        "status_code": 429,
+        "trace_id": "trace-ms042",
+        "reset_reason": "quota",
+    }
+    policy = kimi_retry_disposition(_kimi_candidate(), metadata)
+
+    assert policy is not None
+    assert policy.retryable is False
+    assert policy.kind == "quota"
+    assert policy_for_kimi_code_failure(metadata).retryable is False
+    assert "kimi_retry_disposition" in _code_names(candidate_loop.handle_alias_route)
+
+
+def test_candidate_loop_still_retries_capacity_and_ignores_other_providers() -> None:
+    capacity = {
+        "kind": "provider_capacity",
+        "scope": "managed_account",
+        "upstream_id": "k3",
+        "metadata_gate": "present",
+        "status_code": 503,
+        "trace_id": "trace-ms042",
+        "reset_reason": "capacity",
+    }
+
+    assert kimi_retry_disposition(_kimi_candidate(), capacity) is None
+    assert kimi_retry_disposition({"provider": "openai", "model": "gpt-5.4"}, capacity) is None
+
+
+def test_candidate_loop_builds_a_parallel_gate_only_for_limited_kimi() -> None:
+    limited = candidate_loop._kimi_parallel_gate_for_candidate(
+        _kimi_candidate(parallel_limit=2)
+    )
+    unlimited = candidate_loop._kimi_parallel_gate_for_candidate(_kimi_candidate())
+    other = candidate_loop._kimi_parallel_gate_for_candidate(
+        {"provider": "openai", "model": "gpt-5.4", "parallel_limit": 2, "account_hash": _ACCOUNT}
+    )
+
+    assert isinstance(limited, KimiParallelGate)
+    assert limited.limit == 2
+    assert unlimited is None
+    assert other is None
+    transport = _nested_transport()
+    assert "_kimi_parallel_gate_for_candidate" in transport.co_names
+    assert "kimi_parallel_transport" in transport.co_names
+
+
+def _nested_transport():
+    """Return the attempt closure that calls the provider transport."""
+
+    found = _find_code(candidate_loop.handle_alias_route.__code__, "_perform_candidate_request")
+    if found is None:
+        raise AssertionError("candidate loop no longer defines _perform_candidate_request")
+    return found
+
+
+def _code_names(function: object) -> set[str]:
+    names: set[str] = set()
+
+    def walk(code: object) -> None:
+        names.update(getattr(code, "co_names", ()))
+        for constant in getattr(code, "co_consts", ()):
+            if getattr(constant, "co_code", None) is not None:
+                walk(constant)
+
+    walk(function.__code__)  # type: ignore[attr-defined]
+    return names
+
+
+def _find_code(code: object, name: str) -> object | None:
+    if getattr(code, "co_name", "") == name:
+        return code
+    for constant in getattr(code, "co_consts", ()):
+        if getattr(constant, "co_code", None) is None:
+            continue
+        found = _find_code(constant, name)
+        if found is not None:
+            return found
+    return None
+
+
+@pytest.mark.asyncio
+async def test_parallel_transport_blocks_the_extra_call_before_provider_contact() -> None:
+    gate = KimiParallelGate(limit=1, account_hash=_ACCOUNT)
+    contacts: list[str] = []
+
+    async def transport(**_kwargs: object) -> SimpleNamespace:
+        contacts.append("provider")
+        return SimpleNamespace(body="ok")
+
+    first = await kimi_parallel_transport(
+        _kimi_candidate(parallel_limit=1),
+        transport,
+        now=_NOW,
+        gate=gate,
+    )
+    with pytest.raises(Exception) as blocked:
+        await kimi_parallel_transport(
+            _kimi_candidate(parallel_limit=1),
+            transport,
+            now=_NOW,
+            gate=gate,
+        )
+
+    assert len(contacts) == 1
+    assert getattr(first, "_kimi_parallel_admission").allowed is True
+    assert blocked.value.provider_contact is False
+    assert blocked.value.admission.provider_contact is False
+
+
+def test_account_hash_from_a_snapshot_token_is_not_the_token() -> None:
+    digest = account_hash_from_snapshot("token-account-a-ms055")
+    assert digest != "token-account-a-ms055"
+    assert len(digest) == 16
+
+
+def test_terminal_http_exception_is_the_non_retryable_shape() -> None:
+    policy = kimi_retry_disposition(
+        _kimi_candidate(),
+        {"kind": "malformed", "scope": "none"},
+    )
+    assert policy is not None
+    terminal = HTTPException(
+        status_code=policy.http_status,
+        detail={"error": {"code": policy.error_code, "type": policy.kind}},
+    )
+    assert terminal.status_code == 400
+    assert terminal.detail["error"]["type"] == "malformed"

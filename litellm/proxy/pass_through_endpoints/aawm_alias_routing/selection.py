@@ -27,6 +27,12 @@ from collections.abc import Mapping  # host binding for installed selection help
 from fastapi import HTTPException, Request
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.kimi_code.metadata_gate import KimiMetadataGate
+from litellm.llms.kimi_code.quota_identity import KimiQuotaTable
+from litellm.llms.kimi_code.request_path import (
+    kimi_metadata_skip_reason,
+    kimi_quota_skip,
+)
 from litellm.llms.alibaba_token_plan.chat.transformation import (
     ALIBABA_TOKEN_PLAN_SUBSCRIPTION_IDENTITY_SOURCE
     as _ALIBABA_TOKEN_PLAN_SUBSCRIPTION_IDENTITY_SOURCE,
@@ -115,6 +121,8 @@ _is_grok_account_quota_candidate: Optional[Callable[[Optional[dict[str, Any]]], 
 _get_grok_account_quota_lane_cooldown_key: Optional[Callable[[Any, Optional[str]], Optional[str]]] = None
 _is_kimi_code_candidate: Optional[Callable[[Optional[dict[str, Any]]], bool]] = None
 _get_kimi_managed_account_cooldown_key: Optional[Callable[[], str]] = None
+_kimi_metadata_gate: Optional[KimiMetadataGate] = None
+_kimi_quota_table: Optional[KimiQuotaTable] = None
 _get_codex_quota_observation_pool: Optional[Callable[[], Awaitable[Any]]] = None
 _get_codex_quota_observation_environment: Optional[Callable[[], Optional[str]]] = None
 
@@ -1936,6 +1944,71 @@ async def _apply_kimi_code_managed_account_lane_cooldown(
     if skip_reason is None:
         skip_reason = "managed_account_cooldown"
     return cooldown_seconds, cooldown_state_source, skip_reason, "managed_account"
+
+
+def bind_kimi_request_gates(
+    *,
+    metadata_gate: Optional[KimiMetadataGate] = None,
+    quota_table: Optional[KimiQuotaTable] = None,
+) -> None:
+    """Install the process-local Kimi metadata and quota gates used by selection.
+
+    Callers hydrate the table and observe authenticated ``/models`` payloads
+    before selection. Selection then consults both gates for every
+    ``kimi_code`` candidate. Passing None clears that gate.
+    """
+
+    global _kimi_metadata_gate, _kimi_quota_table
+    _kimi_metadata_gate = metadata_gate
+    _kimi_quota_table = quota_table
+
+
+def _apply_kimi_code_request_gates(
+    *,
+    candidate: dict[str, Any],
+    cooldown_seconds: float,
+    cooldown_state_source: Optional[str],
+    skip_reason: Optional[str],
+    now: Optional[float] = None,
+) -> tuple[float, Optional[str], Optional[str], Optional[str]]:
+    """Gate one Kimi candidate on metadata eligibility and exact quota identity.
+
+    Other providers return unchanged. An ineligible or exhausted candidate
+    gets a skip reason and is not selected. Plan exhaustion is recorded as
+    ``quota_global_dimension``. The published cooldown key is the canonical
+    quota identity key.
+    """
+
+    if candidate.get("provider") != _CODEX_AUTO_AGENT_KIMI_CODE_PROVIDER:
+        return cooldown_seconds, cooldown_state_source, skip_reason, None
+    observed_at = time.time() if now is None else now
+    metadata_reason = kimi_metadata_skip_reason(
+        candidate,
+        _kimi_metadata_gate,
+        now=observed_at,
+    )
+    plan_reason, plan_key = kimi_quota_skip(
+        candidate,
+        _kimi_quota_table,
+        now=observed_at,
+        dimension="plan",
+    )
+    model_reason, model_key = kimi_quota_skip(
+        candidate,
+        _kimi_quota_table,
+        now=observed_at,
+        dimension="model",
+    )
+    quota_reason = plan_reason or model_reason
+    published_key = plan_key if plan_reason is not None else model_key
+    reason = metadata_reason or quota_reason
+    if reason is None:
+        return cooldown_seconds, cooldown_state_source, skip_reason, published_key
+    if skip_reason is None:
+        skip_reason = reason
+    if cooldown_state_source is None:
+        cooldown_state_source = f"kimi_request_gate:{reason}"
+    return cooldown_seconds, cooldown_state_source, skip_reason, published_key
 
 
 async def _apply_openrouter_credit_lane_cooldown(
@@ -4061,6 +4134,7 @@ async def _build_codex_auto_agent_candidate_state(  # noqa: PLR0915
     cooldown_state_source_override: Optional[str] = None
     failure_phase: Optional[str] = None
     attempted_provider_call: Optional[bool] = None
+    kimi_request_gate_key: Optional[str] = None
     if candidate["provider"] == _CODEX_AUTO_AGENT_OPENROUTER_PROVIDER:
         lane_key = resolve_openrouter_credential_lane_key()
     elif candidate["provider"] == _CODEX_AUTO_AGENT_XAI_PROVIDER:
@@ -4201,6 +4275,17 @@ async def _build_codex_auto_agent_candidate_state(  # noqa: PLR0915
         cooldown_seconds,
         cooldown_state_source,
         skip_reason,
+        kimi_request_gate_key,
+    ) = _apply_kimi_code_request_gates(
+        candidate=candidate,
+        cooldown_seconds=cooldown_seconds,
+        cooldown_state_source=cooldown_state_source,
+        skip_reason=skip_reason,
+    )
+    (
+        cooldown_seconds,
+        cooldown_state_source,
+        skip_reason,
     ) = _apply_codex_auto_agent_request_local_candidate_state(
         request,
         candidate=candidate,
@@ -4285,6 +4370,8 @@ async def _build_codex_auto_agent_candidate_state(  # noqa: PLR0915
         state["cooldown_scope"] = cohere_credential_cooldown_scope
     if zen_account_cooldown_scope is not None:
         state["cooldown_scope"] = zen_account_cooldown_scope
+    if kimi_request_gate_key is not None:
+        state["kimi_quota_cooldown_key"] = kimi_request_gate_key
     if quota_state.get("cohere_quota_observations"):
         state["cohere_quota_observations"] = quota_state["cohere_quota_observations"]
     return state
@@ -4803,6 +4890,7 @@ async def _build_anthropic_auto_agent_candidate_state(  # noqa: PLR0915
     cooldown_state_source_override: Optional[str] = None
     failure_phase: Optional[str] = None
     attempted_provider_call: Optional[bool] = None
+    kimi_request_gate_key: Optional[str] = None
     if candidate["provider"] == _CODEX_AUTO_AGENT_OPENROUTER_PROVIDER:
         lane_key = resolve_openrouter_credential_lane_key()
     elif candidate["provider"] == _CODEX_AUTO_AGENT_XAI_PROVIDER:
@@ -4911,6 +4999,17 @@ async def _build_anthropic_auto_agent_candidate_state(  # noqa: PLR0915
         cooldown_seconds,
         cooldown_state_source,
         skip_reason,
+        kimi_request_gate_key,
+    ) = _apply_kimi_code_request_gates(
+        candidate=candidate,
+        cooldown_seconds=cooldown_seconds,
+        cooldown_state_source=cooldown_state_source,
+        skip_reason=skip_reason,
+    )
+    (
+        cooldown_seconds,
+        cooldown_state_source,
+        skip_reason,
     ) = _apply_codex_auto_agent_request_local_candidate_state(
         request,
         candidate=candidate,
@@ -4983,6 +5082,8 @@ async def _build_anthropic_auto_agent_candidate_state(  # noqa: PLR0915
         state["cooldown_scope"] = openrouter_account_cooldown_scope
     if zen_account_cooldown_scope is not None:
         state["cooldown_scope"] = zen_account_cooldown_scope
+    if kimi_request_gate_key is not None:
+        state["kimi_quota_cooldown_key"] = kimi_request_gate_key
     return state
 
 

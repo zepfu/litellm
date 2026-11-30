@@ -46,6 +46,13 @@ from litellm.integrations.aawm_session_history.waits import (
     record_candidate_selection_failure,
 )
 from litellm.llms.kimi_code.failure_policy import kimi_code_terminal_http_detail
+from litellm.llms.kimi_code.parallel_admission import KimiParallelGate
+from litellm.llms.kimi_code.request_path import (
+    KimiParallelLimitError,
+    kimi_parallel_transport,
+    kimi_retry_disposition,
+    release_kimi_parallel_lease,
+)
 from litellm.llms.cohere.cancellation import COHERE_CANCELLATION_FAILURE_CLASS
 from litellm.llms.cohere.common_utils import CohereError
 from litellm.llms.zai_coding_plan.chat.transformation import (
@@ -1659,6 +1666,25 @@ def _proxy_exception_for_unclassified_probe_failure(exc: Exception) -> Exception
         param="model",
         code=status_code,
     )
+
+
+def _kimi_parallel_gate_for_candidate(candidate: object) -> Optional[KimiParallelGate]:
+    """Build the shared concurrency gate when this Kimi candidate declares a limit.
+
+    Other providers, a missing limit, and a missing account hash return None
+    so the transport runs without a Kimi lease. The gate uses the shared
+    admission table; it does not keep a private semaphore.
+    """
+
+    if not isinstance(candidate, Mapping) or candidate.get("provider") != "kimi_code":
+        return None
+    raw_limit = candidate.get("parallel_limit")
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+        return None
+    account_hash = candidate.get("account_hash") or candidate.get("kimi_account_hash")
+    if not isinstance(account_hash, str) or not account_hash.strip():
+        return None
+    return KimiParallelGate(limit=raw_limit, account_hash=account_hash.strip())
 
 
 async def handle_alias_route(  # noqa: PLR0915
@@ -4568,6 +4594,10 @@ async def handle_alias_route(  # noqa: PLR0915
                                     )
                                 )
                             perform_exc: Optional[BaseException] = None
+                            kimi_parallel_gate = _kimi_parallel_gate_for_candidate(
+                                candidate
+                            )
+                            kimi_parallel_admission = None
                             try:
                                 if (
                                     pending_capacity_route_transition is not None
@@ -4580,9 +4610,20 @@ async def handle_alias_route(  # noqa: PLR0915
                                     )
                                     pending_capacity_route_transition = None
                                     pending_capacity_route_transition_from_key = None
-                                response = await perform_candidate_request_fn(
+
+                                async def _kimi_bounded_transport(**kwargs: Any) -> Response:
+                                    return await perform_candidate_request_fn(**kwargs)
+
+                                response = await kimi_parallel_transport(
+                                    candidate,
+                                    _kimi_bounded_transport,
+                                    now=time.time(),
+                                    gate=kimi_parallel_gate,
                                     candidate=candidate,
                                     candidate_body=candidate_body,
+                                )
+                                kimi_parallel_admission = getattr(
+                                    response, "_kimi_parallel_admission", None
                                 )
                             except BaseException as caught_exc:
                                 perform_exc = caught_exc
@@ -4604,6 +4645,15 @@ async def handle_alias_route(  # noqa: PLR0915
                                     )
                                 raise
                             finally:
+                                if (
+                                    kimi_parallel_gate is not None
+                                    and perform_exc is not None
+                                ):
+                                    release_kimi_parallel_lease(
+                                        kimi_parallel_gate,
+                                        kimi_parallel_admission,
+                                        "failure",
+                                    )
                                 if openrouter_sink_token is not None:
                                     _attempt_records.reset_openrouter_inner_send_sink(
                                         openrouter_sink_token,
@@ -6062,6 +6112,33 @@ async def handle_alias_route(  # noqa: PLR0915
                     failure_exc,
                     candidate=candidate,
                 )
+                kimi_terminal_policy = kimi_retry_disposition(
+                    candidate,
+                    kimi_failure_metadata,
+                )
+                if kimi_terminal_policy is not None:
+                    terminal_detail = kimi_code_terminal_http_detail(
+                        failure_exc,
+                        candidate,
+                    )
+                    if terminal_detail is None:
+                        terminal_detail = (
+                            kimi_terminal_policy.http_status,
+                            {
+                                "error": {
+                                    "message": kimi_terminal_policy.error_code,
+                                    "type": kimi_terminal_policy.kind,
+                                    "code": kimi_terminal_policy.error_code,
+                                }
+                            },
+                        )
+                    terminal_http = HTTPException(
+                        status_code=terminal_detail[0],
+                        detail=terminal_detail[1],
+                    )
+                    setattr(terminal_http, "kimi_code_retryable", False)
+                    setattr(terminal_http, "kimi_code_failure_kind", kimi_terminal_policy.kind)
+                    _raise_terminal_alias_failure(terminal_http)
                 error_class = _classify_kimi_code_auto_agent_probe_failure(kimi_failure_metadata)
                 if error_class is None:
                     error_class = _classify_kimi_invalid_request_failure(
