@@ -530,6 +530,7 @@ def test_rr089_kimi_oauth_refresh_is_disabled_by_default(loop, monkeypatch) -> N
 def test_rr089_kimi_oauth_auth_file_resolves_env_then_cli(loop, monkeypatch) -> None:
     env_auth_file = "~/k-credentials/from-env.json"
     cli_auth_file = "~/k-credentials/from-cli.json"
+    monkeypatch.delenv("LITELLM_KIMI_OAUTH_AUTH_FILE", raising=False)
     monkeypatch.setenv("AAWM_KIMI_OAUTH_AUTH_FILE", env_auth_file)
 
     env_config = loop.parse_config([])

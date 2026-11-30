@@ -94,6 +94,9 @@ except ModuleNotFoundError:
 
 # The canonical module is a required image dependency. Missing it must fail at
 # import time instead of silently creating a divergent local contract.
+from litellm.llms.kimi_code.credential_path import (
+    resolve_kimi_credential_path,
+)
 from litellm.secret_managers.kimi_native_contract import (
     KimiNativeContractError as _KimiNativeContractError,
     build_outbound_headers as _kimi_build_outbound_headers,
@@ -2049,16 +2052,13 @@ def _resolve_kimi_oauth_sidecar_auth_file(
     explicit_value = (
         explicit_auth_file.strip() if isinstance(explicit_auth_file, str) and explicit_auth_file.strip() else None
     )
-
-    aawm_auth_file = os.getenv("AAWM_KIMI_OAUTH_AUTH_FILE", "").strip()
-    if aawm_auth_file:
-        return str(Path(aawm_auth_file).expanduser()), "AAWM_KIMI_OAUTH_AUTH_FILE"
-
-    if explicit_value and explicit_value != DEFAULT_KIMI_OAUTH_AUTH_FILE:
-        return str(Path(explicit_value).expanduser()), "explicit"
-
-    _maybe_reject_default_auth_source("default")
-    return DEFAULT_KIMI_OAUTH_AUTH_FILE, "default"
+    if explicit_value == DEFAULT_KIMI_OAUTH_AUTH_FILE:
+        explicit_value = None
+    resolution = resolve_kimi_credential_path(explicit_value)
+    _maybe_reject_default_auth_source(resolution.source)
+    if resolution.source == "default":
+        return DEFAULT_KIMI_OAUTH_AUTH_FILE, resolution.source
+    return resolution.path, resolution.source
 
 
 def _resolve_nous_oauth_sidecar_auth_file(
@@ -4963,7 +4963,7 @@ def _build_parser(  # noqa: PLR0915
     )
     parser.add_argument(
         "--kimi-oauth-auth-file",
-        default=os.getenv("AAWM_KIMI_OAUTH_AUTH_FILE", DEFAULT_KIMI_OAUTH_AUTH_FILE),
+        default=None,
         help=(
             "Kimi OAuth auth JSON file maintained by this sidecar. Defaults to "
             "AAWM_KIMI_OAUTH_AUTH_FILE or "
