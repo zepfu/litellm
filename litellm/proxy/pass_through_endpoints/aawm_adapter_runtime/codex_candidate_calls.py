@@ -13115,7 +13115,10 @@ async def _handle_codex_nous_chat_completions_adapter_route(  # noqa: PLR0915
     from litellm.secret_managers.credential_error_sanitizer import (
         sanitize_credential_error_message,
     )
-    from litellm.secret_managers.hermes_nous_auth import load_nous_invoke_jwt
+    from litellm.secret_managers.hermes_nous_auth import (
+        NousCredentialPreflightError,
+        load_nous_invoke_jwt,
+    )
 
     _ = endpoint, fastapi_response, user_api_key_dict
     request_body = dict(prepared_request_body)
@@ -13280,6 +13283,35 @@ async def _handle_codex_nous_chat_completions_adapter_route(  # noqa: PLR0915
     target_url = "https://inference-api.nousresearch.com/v1/chat/completions"
     try:
         api_key = load_nous_invoke_jwt()
+    except NousCredentialPreflightError as exc:
+        from litellm.proxy._types import ProxyException
+
+        message = "Nous credential preflight failed."
+        proxy_exc = ProxyException(
+            message=message,
+            type="invalid_request_error",
+            param="model",
+            code=400,
+        )
+        setattr(proxy_exc, "status_code", 400)
+        setattr(proxy_exc, "failure_phase", exc.phase)
+        setattr(proxy_exc, "attempted_provider_call", False)
+        setattr(proxy_exc, "provider_cooldown", False)
+        setattr(proxy_exc, "provider_attempt_charge", False)
+        setattr(
+            proxy_exc,
+            "detail",
+            {
+                "error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "code": "nous_credential_preflight",
+                    "phase": exc.phase,
+                    "attempted_provider_call": False,
+                }
+            },
+        )
+        raise proxy_exc from None
     except Exception:
         from litellm.proxy._types import ProxyException
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -281,3 +282,109 @@ def test_errors_are_sanitized(tmp_path, monkeypatch):
     message = str(exc_info.value)
     for secret in _SECRET_FIXTURES:
         assert secret not in message
+
+
+def test_known_expired_access_token_is_rejected_locally(tmp_path, monkeypatch):
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    payload = _full_document()
+    payload["providers"]["nous"]["expires_at"] = (
+        now - timedelta(hours=1)
+    ).isoformat()
+    payload["providers"]["nous"]["agent_key_expires_at"] = payload["providers"]["nous"][
+        "expires_at"
+    ]
+    auth_path = _write_auth(tmp_path / "auth.json", payload)
+    _clear_auth_path_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_HERMES_AUTH_FILE", str(auth_path))
+
+    with pytest.raises(hermes_nous_auth.NousAccessTokenRejected) as exc_info:
+        hermes_nous_auth.load_nous_invoke_selection(now=now)
+    assert exc_info.value.attempted_provider_call is False
+    assert exc_info.value.phase == "credential_expiry"
+    assert exc_info.value.expiry_confidence == "known"
+    assert _PROVIDERS_TOKEN not in str(exc_info.value)
+
+
+def test_near_expiry_inside_skew_is_rejected_locally(tmp_path, monkeypatch):
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    payload = _full_document()
+    payload["providers"]["nous"]["expires_at"] = (
+        now + timedelta(seconds=30)
+    ).replace(tzinfo=timezone.utc).isoformat()
+    auth_path = _write_auth(tmp_path / "auth.json", payload)
+    _clear_auth_path_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_HERMES_AUTH_FILE", str(auth_path))
+
+    with pytest.raises(hermes_nous_auth.NousAccessTokenRejected) as exc_info:
+        hermes_nous_auth.load_nous_invoke_selection(now=now)
+    assert exc_info.value.attempted_provider_call is False
+    assert exc_info.value.phase == "credential_expiry"
+
+
+def test_future_expiry_is_returned_for_transport(tmp_path, monkeypatch):
+    payload = _full_document()
+    payload["providers"]["nous"]["expires_at"] = "2099-01-01T00:00:00Z"
+    auth_path = _write_auth(tmp_path / "auth.json", payload)
+    _clear_auth_path_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_HERMES_AUTH_FILE", str(auth_path))
+
+    selection = hermes_nous_auth.load_nous_invoke_selection()
+    assert selection.token == _PROVIDERS_TOKEN
+    assert selection.expiry_confidence == "known"
+    assert selection.attempted_provider_call is False
+    assert selection.collection == "providers.nous"
+
+
+def test_missing_expiry_is_unknown_and_still_returned(tmp_path, monkeypatch):
+    payload = _full_document()
+    payload["providers"]["nous"].pop("expires_at", None)
+    auth_path = _write_auth(tmp_path / "auth.json", payload)
+    _clear_auth_path_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_HERMES_AUTH_FILE", str(auth_path))
+
+    selection = hermes_nous_auth.load_nous_invoke_selection()
+    assert selection.token == _PROVIDERS_TOKEN
+    assert selection.expiry_confidence == "unknown"
+    assert selection.attempted_provider_call is False
+
+
+def test_multiple_accounts_do_not_silently_switch(tmp_path, monkeypatch):
+    payload = {
+        "providers": {
+            "nous": {
+                "access_token": "   ",
+                "account_id": "account-a",
+            }
+        },
+        "credential_pool": {
+            "nous": [
+                {
+                    "access_token": "first-access",
+                    "id": "cred-first",
+                    "account_id": "account-a",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                },
+                {
+                    "access_token": "second-access",
+                    "refresh_token": "second-refresh",
+                    "id": "cred-second",
+                    "account_id": "account-b",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                },
+            ]
+        },
+    }
+    auth_path = _write_auth(tmp_path / "auth.json", payload)
+    _clear_auth_path_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_HERMES_AUTH_FILE", str(auth_path))
+
+    with pytest.raises(hermes_nous_auth.NousAccessTokenRejected) as exc_info:
+        hermes_nous_auth.load_nous_invoke_jwt()
+    assert exc_info.value.phase == "credential_selection"
+    assert exc_info.value.attempted_provider_call is False
+    assert "second-refresh" not in str(exc_info.value)
+    selected = hermes_nous_auth.load_nous_invoke_selection(credential_id="cred-second")
+    assert selected.token == "second-access"
+    assert selected.account_id == "account-b"
+    assert selected.index == 1
+    assert selected.collection == "credential_pool.nous"

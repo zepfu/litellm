@@ -16,7 +16,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, MutableMapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional
 from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
@@ -51,7 +51,21 @@ DEFAULT_NOUS_OAUTH_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_NOUS_OAUTH_AUTH_FILE_MODE = 0o600
 DEFAULT_NOUS_OAUTH_FORCE_REFRESH = False
 DEFAULT_NOUS_OAUTH_ERROR_MESSAGE_LIMIT = 500
+# Reject a known expiry this many seconds before the wall clock. The bound
+# covers ordinary client/server skew without treating a missing expiry as expired.
+DEFAULT_NOUS_OAUTH_EXPIRY_SKEW_SECONDS = 60
 NOUS_REFRESH_TOKEN_HEADER = "x-nous-refresh-token"
+_ACCESS_TOKEN_HEALTHY = "healthy"
+_ACCESS_TOKEN_EXPIRED = "expired"
+_ACCESS_TOKEN_MISSING = "missing"
+_ACCESS_TOKEN_MALFORMED = "malformed"
+_AGENT_KEY_HEALTHY = "healthy"
+_AGENT_KEY_EXPIRED = "expired"
+_AGENT_KEY_MISSING = "missing"
+_AGENT_KEY_MALFORMED = "malformed"
+_EXPIRY_CONFIDENCE_KNOWN = "known"
+_EXPIRY_CONFIDENCE_UNKNOWN = "unknown"
+_EXPIRY_CONFIDENCE_DEGRADED = "degraded"
 
 
 def resolve_nous_oauth_auth_path(
@@ -240,30 +254,34 @@ class NousOAuthRefreshSummary:
 
 
 def inspect_nous_oauth_credential_health(
-    auth_file: str | Path, *, scope: Optional[str] = None
+    auth_file: str | Path,
+    *,
+    scope: Optional[str] = None,
+    credential_id: Optional[str] = None,
+    account_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Read and classify Nous OAuth state without locks, writes, or HTTP."""
     resolved_auth_file = Path(auth_file).expanduser()
     resolved_scope = _resolve_scope(scope)
     try:
         payload = _read_credential_payload(resolved_auth_file)
-        record = _select_nous_record(payload)
+        selection = _select_nous_record(
+            payload,
+            credential_id=credential_id,
+            account_id=account_id,
+        )
+        record = selection.record
+        flags = _credential_health_flags(record)
         expires_at = _earliest_expiry(record)
         _lifetime, lifetime_source, lifetime_degraded = _record_lifetime_metadata(
             record
         )
-        usable = _record_usable(record)
-        if expires_at is None:
-            return _health_summary(
-                resolved_auth_file,
-                resolved_scope,
-                "degraded",
-                error_class="CredentialExpiryUnavailable",
-                error_message="Nous OAuth credential expires_at is missing or invalid.",
-                auth_degraded=True,
-                lifetime_source=lifetime_source or _LIFETIME_SOURCE_DEGRADED,
-            )
-        if expires_at <= datetime.now(timezone.utc):
+        access_expired = flags["access_token_health"] == _ACCESS_TOKEN_EXPIRED
+        agent_only_expired = (
+            flags["access_token_health"] == _ACCESS_TOKEN_MISSING
+            and flags["agent_key_health"] == _AGENT_KEY_EXPIRED
+        )
+        if access_expired or agent_only_expired:
             return _health_summary(
                 resolved_auth_file,
                 resolved_scope,
@@ -273,8 +291,26 @@ def inspect_nous_oauth_credential_health(
                 error_message="Nous OAuth credential is expired.",
                 auth_degraded=lifetime_degraded,
                 lifetime_source=lifetime_source,
+                health_flags=flags,
+                selection=selection,
             )
-        if lifetime_degraded:
+        if flags["expiry_confidence"] == _EXPIRY_CONFIDENCE_UNKNOWN:
+            return _health_summary(
+                resolved_auth_file,
+                resolved_scope,
+                "degraded",
+                error_class="CredentialExpiryUnavailable",
+                error_message="Nous OAuth credential expires_at is missing or invalid.",
+                auth_degraded=True,
+                lifetime_source=lifetime_source or _LIFETIME_SOURCE_DEGRADED,
+                health_flags=flags,
+                selection=selection,
+            )
+        if (
+            lifetime_degraded
+            or flags["expiry_confidence"] == _EXPIRY_CONFIDENCE_DEGRADED
+            or not flags["inference_usable"]
+        ):
             return _health_summary(
                 resolved_auth_file,
                 resolved_scope,
@@ -284,17 +320,19 @@ def inspect_nous_oauth_credential_health(
                 error_message=(
                     "Nous OAuth credential expiry uses a degraded lifetime fallback."
                 ),
-                usable=usable,
                 auth_degraded=True,
                 lifetime_source=lifetime_source,
+                health_flags=flags,
+                selection=selection,
             )
         return _health_summary(
             resolved_auth_file,
             resolved_scope,
             "fresh",
             expires_at,
-            usable=usable,
             lifetime_source=lifetime_source,
+            health_flags=flags,
+            selection=selection,
         )
     except Exception as exc:
         return _health_summary(
@@ -303,7 +341,6 @@ def inspect_nous_oauth_credential_health(
             "malformed",
             error_class=exc.__class__.__name__,
             error_message=_sanitize_error_message(str(exc)),
-            usable=False,
             auth_degraded=True,
         )
 
@@ -314,14 +351,21 @@ def inspect_nous_oauth_refresh_eligibility(
     buffer_seconds: int = DEFAULT_NOUS_OAUTH_REFRESH_MIN_SECONDS,
     now: Optional[Callable[[], datetime]] = None,
     poll_interval_seconds: float = 300.0,
+    credential_id: Optional[str] = None,
+    account_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Inspect Hermes Nous refresh eligibility without lock, write, or HTTP."""
     resolved_auth_file = Path(auth_file).expanduser()
     observed_at = _resolve_wall_now(now)
     try:
         payload = _read_credential_payload(resolved_auth_file)
-        record = _select_nous_record(payload)
-        usable = _record_usable(record)
+        selection = _select_nous_record(
+            payload,
+            credential_id=credential_id,
+            account_id=account_id,
+        )
+        record = selection.record
+        flags = _credential_health_flags(record, now=observed_at)
         (
             threshold_seconds,
             threshold_source,
@@ -334,29 +378,48 @@ def inspect_nous_oauth_refresh_eligibility(
             record
         )
         expires_at, expiry_unavailable = _earliest_expiry_with_status(record)
-        identity = _credential_identity(resolved_auth_file, record)
+        identity = _credential_identity(resolved_auth_file, record, selection)
         auth_degraded = expiry_unavailable or lifetime_degraded
-        if expiry_unavailable:
+        refresh_possible = bool(flags["refresh_possible"])
+        if expiry_unavailable or not refresh_possible:
+            # Unknown expiry stays refreshable. It is not a proven refresh_due
+            # timestamp, and it does not by itself reject inference.
             return _eligibility_summary(
                 observed_at=observed_at,
-                expires_at=None,
+                expires_at=None if expiry_unavailable else expires_at,
                 refresh_due_at=None,
                 next_refresh_check_at=observed_at
                 + timedelta(seconds=max(1.0, poll_interval_seconds)),
-                eligible=True,
-                credential_health="degraded",
-                usable=usable,
-                error_class="CredentialExpiryUnavailable",
-                error_message="Nous OAuth credential expires_at is missing or invalid.",
+                eligible=refresh_possible and expiry_unavailable,
+                refresh_due=False,
+                refresh_possible=refresh_possible,
+                credential_health=(
+                    "degraded"
+                    if expiry_unavailable or not flags["inference_usable"]
+                    else "expired"
+                    if flags["access_token_health"] == _ACCESS_TOKEN_EXPIRED
+                    else "fresh"
+                ),
+                health_flags=flags,
+                selection=selection,
+                error_class=(
+                    "CredentialExpiryUnavailable" if expiry_unavailable else None
+                ),
+                error_message=(
+                    "Nous OAuth credential expires_at is missing or invalid."
+                    if expiry_unavailable
+                    else None
+                ),
                 credential_identity=identity,
                 refresh_threshold_seconds=threshold_seconds,
-                auth_degraded=True,
+                auth_degraded=auth_degraded or expiry_unavailable,
                 lifetime_source=lifetime_source or _LIFETIME_SOURCE_DEGRADED,
                 refresh_threshold_source=threshold_source,
                 refresh_threshold_degraded=threshold_degraded,
             )
         assert expires_at is not None
         refresh_due_at = expires_at - timedelta(seconds=threshold_seconds)
+        refresh_due = observed_at >= refresh_due_at
         return _eligibility_summary(
             observed_at=observed_at,
             expires_at=expires_at,
@@ -366,7 +429,9 @@ def inspect_nous_oauth_refresh_eligibility(
                 if observed_at < refresh_due_at
                 else observed_at + timedelta(seconds=max(1.0, poll_interval_seconds))
             ),
-            eligible=observed_at >= refresh_due_at,
+            eligible=refresh_due,
+            refresh_due=refresh_due,
+            refresh_possible=True,
             credential_health=(
                 "expired"
                 if expires_at <= observed_at
@@ -374,7 +439,8 @@ def inspect_nous_oauth_refresh_eligibility(
                 if auth_degraded
                 else "fresh"
             ),
-            usable=usable and expires_at > observed_at,
+            health_flags=flags,
+            selection=selection,
             credential_identity=identity,
             refresh_threshold_seconds=threshold_seconds,
             auth_degraded=auth_degraded,
@@ -389,9 +455,10 @@ def inspect_nous_oauth_refresh_eligibility(
             refresh_due_at=None,
             next_refresh_check_at=observed_at
             + timedelta(seconds=max(1.0, poll_interval_seconds)),
-            eligible=True,
+            eligible=False,
+            refresh_due=False,
+            refresh_possible=False,
             credential_health="malformed",
-            usable=False,
             error_class=exc.__class__.__name__,
             error_message=_sanitize_error_message(str(exc)),
             credential_identity=_credential_identity(resolved_auth_file),
@@ -410,6 +477,8 @@ def refresh_nous_oauth_auth_file(
     lock_file: str | Path | None = None,
     http_timeout_seconds: float = DEFAULT_NOUS_OAUTH_HTTP_TIMEOUT_SECONDS,
     on_token_endpoint_attempt: Optional[Callable[[], None]] = None,
+    credential_id: Optional[str] = None,
+    account_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Refresh Hermes ``providers.nous`` / ``credential_pool.nous`` when due."""
     resolved_auth_file = Path(auth_file).expanduser()
@@ -430,6 +499,8 @@ def refresh_nous_oauth_auth_file(
         eligibility = inspect_nous_oauth_refresh_eligibility(
             resolved_auth_file,
             buffer_seconds=resolved_buffer_seconds,
+            credential_id=credential_id,
+            account_id=account_id,
         )
         if not eligibility.get("eligible"):
             return NousOAuthRefreshSummary(
@@ -452,7 +523,12 @@ def refresh_nous_oauth_auth_file(
     try:
         with credential_file_lock(resolved_lock_file):
             payload = _read_credential_payload(resolved_auth_file)
-            record = _select_nous_record(payload)
+            selection = _select_nous_record(
+                payload,
+                credential_id=credential_id,
+                account_id=account_id,
+            )
+            record = selection.record
             current_scope = (
                 _clean_oauth_string(record.get("scope")) or DEFAULT_NOUS_OAUTH_SCOPE
             )
@@ -488,9 +564,9 @@ def refresh_nous_oauth_auth_file(
                 http_timeout_seconds=http_timeout_seconds,
                 on_token_endpoint_attempt=on_token_endpoint_attempt,
             )
-            _apply_refreshed_tokens(payload, record, refreshed)
+            _apply_refreshed_tokens(payload, selection, refreshed)
             _write_credential_payload(resolved_auth_file, payload)
-            updated = _select_nous_record(payload)
+            updated = selection.record
             (
                 _,
                 updated_lifetime_source,
@@ -541,8 +617,16 @@ def _health_summary(
     usable: bool = True,
     auth_degraded: bool = False,
     lifetime_source: Optional[str] = None,
+    health_flags: Optional[Mapping[str, Any]] = None,
+    selection: Optional["NousCredentialSelection"] = None,
 ) -> Dict[str, Any]:
-    return {
+    flags = dict(health_flags or {})
+    inference_usable = (
+        bool(flags["inference_usable"])
+        if health_flags is not None
+        else usable and health_status == "fresh"
+    )
+    summary: Dict[str, Any] = {
         "attempted": True,
         "refreshed": False,
         "skipped": False,
@@ -552,10 +636,21 @@ def _health_summary(
         "expires_at": _format_expires_at(expires_at),
         "error_class": error_class,
         "error_message": error_message,
-        "usable": usable and health_status == "fresh",
+        "usable": inference_usable,
+        "inference_usable": inference_usable,
+        "refresh_possible": bool(flags.get("refresh_possible", False)),
+        "access_token_health": flags.get("access_token_health", _ACCESS_TOKEN_MISSING),
+        "agent_key_health": flags.get("agent_key_health", _AGENT_KEY_MISSING),
+        "expiry_confidence": flags.get("expiry_confidence", _EXPIRY_CONFIDENCE_UNKNOWN),
         "auth_degraded": auth_degraded,
         "lifetime_source": lifetime_source,
     }
+    if selection is not None:
+        summary["credential_id"] = selection.credential_id
+        summary["account_id"] = selection.account_id
+        summary["collection"] = selection.collection
+        summary["index"] = selection.index
+    return summary
 
 
 def _eligibility_summary(
@@ -566,7 +661,7 @@ def _eligibility_summary(
     next_refresh_check_at: datetime,
     eligible: bool,
     credential_health: str,
-    usable: bool,
+    usable: Optional[bool] = None,
     error_class: Optional[str] = None,
     error_message: Optional[str] = None,
     credential_identity: Optional[str] = None,
@@ -575,15 +670,33 @@ def _eligibility_summary(
     lifetime_source: Optional[str] = None,
     refresh_threshold_source: Optional[str] = None,
     refresh_threshold_degraded: bool = False,
+    refresh_due: Optional[bool] = None,
+    refresh_possible: Optional[bool] = None,
+    health_flags: Optional[Mapping[str, Any]] = None,
+    selection: Optional["NousCredentialSelection"] = None,
 ) -> Dict[str, Any]:
-    return {
+    flags = dict(health_flags or {})
+    inference_usable = bool(flags["inference_usable"]) if health_flags else bool(usable)
+    resolved_refresh_possible = (
+        bool(refresh_possible)
+        if refresh_possible is not None
+        else bool(flags.get("refresh_possible", False))
+    )
+    resolved_refresh_due = bool(eligible if refresh_due is None else refresh_due)
+    summary: Dict[str, Any] = {
         "eligibility_checked_at": _format_expires_at(observed_at),
         "expires_at": _format_expires_at(expires_at),
         "refresh_due_at": _format_expires_at(refresh_due_at),
         "next_refresh_check_at": _format_expires_at(next_refresh_check_at),
         "eligible": eligible,
+        "refresh_due": resolved_refresh_due,
+        "refresh_possible": resolved_refresh_possible,
         "credential_health": credential_health,
-        "usable": usable,
+        "usable": inference_usable,
+        "inference_usable": inference_usable,
+        "access_token_health": flags.get("access_token_health"),
+        "agent_key_health": flags.get("agent_key_health"),
+        "expiry_confidence": flags.get("expiry_confidence"),
         "error_class": error_class,
         "error_message": error_message,
         "credential_identity": credential_identity,
@@ -593,11 +706,18 @@ def _eligibility_summary(
         "refresh_threshold_source": refresh_threshold_source,
         "refresh_threshold_degraded": refresh_threshold_degraded,
     }
+    if selection is not None:
+        summary["credential_id"] = selection.credential_id
+        summary["account_id"] = selection.account_id
+        summary["collection"] = selection.collection
+        summary["index"] = selection.index
+    return summary
 
 
 def _credential_identity(
     auth_path: Path,
     record: Optional[Mapping[str, Any]] = None,
+    selection: Optional["NousCredentialSelection"] = None,
 ) -> Optional[str]:
     """Stable non-secret identity for a Hermes Nous slot.
 
@@ -618,7 +738,15 @@ def _credential_identity(
         expires_at = str(record.get("expires_at") or "")
         agent_key_id = str(record.get("agent_key_id") or "")
         agent_key_expires_at = str(record.get("agent_key_expires_at") or "")
+    location = ""
+    if selection is not None:
+        location = (
+            f"collection={selection.collection};index={selection.index};"
+            f"credential_id={selection.credential_id or ''};"
+            f"account_id={selection.account_id or ''};"
+        )
     return (
+        f"{location}"
         f"mtime_ns={stat_result.st_mtime_ns};size={stat_result.st_size};"
         f"obtained_at={obtained_at};expires_at={expires_at};"
         f"agent_key_id={agent_key_id};agent_key_expires_at={agent_key_expires_at}"
@@ -700,36 +828,332 @@ def _read_credential_payload(auth_path: Path) -> Dict[str, Any]:
     return payload
 
 
-def _select_nous_record(payload: Mapping[str, Any]) -> MutableMapping[str, Any]:
+@dataclass(frozen=True)
+class NousCredentialSelection:
+    """One Nous credential and the exact document location that owns it.
+
+    ``record`` is the live mapping inside the loaded document. Token writes
+    must go through this descriptor so a sibling pool entry is not updated
+    just because it also looks like a Nous credential.
+    """
+
+    collection: str
+    index: Optional[int]
+    credential_id: Optional[str]
+    account_id: Optional[str]
+    record: MutableMapping[str, Any]
+
+
+class NousCredentialSelectionError(ValueError):
+    """The document has no single credential for the requested identity."""
+
+
+def _stable_credential_id(record: Mapping[str, Any]) -> Optional[str]:
+    for key in ("id", "credential_id", "label"):
+        value = _clean_oauth_string(record.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _stable_account_id(record: Mapping[str, Any]) -> Optional[str]:
+    for key in ("account_id", "account", "portal_account_id"):
+        value = _clean_oauth_string(record.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _iter_nous_records(
+    payload: Mapping[str, Any],
+) -> List[NousCredentialSelection]:
+    """Yield every structured Nous slot without ranking them by refreshability."""
+
+    found: List[NousCredentialSelection] = []
     providers = payload.get("providers")
     if isinstance(providers, Mapping):
         singleton = providers.get("nous")
-        if isinstance(singleton, dict) and _looks_like_nous_record(singleton):
-            return singleton
+        if isinstance(singleton, dict):
+            found.append(
+                NousCredentialSelection(
+                    collection="providers.nous",
+                    index=None,
+                    credential_id=_stable_credential_id(singleton),
+                    account_id=_stable_account_id(singleton),
+                    record=singleton,
+                )
+            )
     pool = payload.get("credential_pool")
     if isinstance(pool, Mapping):
         entries = pool.get("nous")
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict) and _looks_like_nous_record(entry):
-                    return entry
-    raise ValueError("Hermes auth file does not contain a usable providers.nous record.")
+        if isinstance(entries, dict):
+            found.append(
+                NousCredentialSelection(
+                    collection="credential_pool.nous",
+                    index=None,
+                    credential_id=_stable_credential_id(entries),
+                    account_id=_stable_account_id(entries),
+                    record=entries,
+                )
+            )
+        elif isinstance(entries, list):
+            for index, entry in enumerate(entries):
+                if isinstance(entry, dict):
+                    found.append(
+                        NousCredentialSelection(
+                            collection="credential_pool.nous",
+                            index=index,
+                            credential_id=_stable_credential_id(entry),
+                            account_id=_stable_account_id(entry),
+                            record=entry,
+                        )
+                    )
+    return found
+
+
+def _selection_matches(
+    selection: NousCredentialSelection,
+    *,
+    credential_id: Optional[str],
+    account_id: Optional[str],
+) -> bool:
+    if credential_id is not None and selection.credential_id != credential_id:
+        return False
+    if account_id is not None and selection.account_id != account_id:
+        return False
+    return True
+
+
+def _select_nous_record(
+    payload: Mapping[str, Any],
+    *,
+    credential_id: Optional[str] = None,
+    account_id: Optional[str] = None,
+) -> NousCredentialSelection:
+    """Bind refresh and health to one explicit Nous credential.
+
+    An explicit id or account must match exactly. Without one, a document that
+    names more than one account is ambiguous and is rejected. A single account
+    uses ``providers.nous`` when that slot carries a non-whitespace token, and
+    otherwise the sole pool record. A later refreshable pool entry never
+    replaces an earlier non-refreshable one.
+    """
+
+    requested_credential = _clean_oauth_string(credential_id)
+    requested_account = _clean_oauth_string(account_id)
+    candidates = _iter_nous_records(payload)
+    if requested_credential is not None or requested_account is not None:
+        matches = [
+            item
+            for item in candidates
+            if _selection_matches(
+                item,
+                credential_id=requested_credential,
+                account_id=requested_account,
+            )
+        ]
+        if not matches:
+            raise NousCredentialSelectionError(
+                "Hermes auth file does not contain the requested Nous credential."
+            )
+        credential_ids = {item.credential_id for item in matches}
+        accounts = {item.account_id for item in matches if item.account_id}
+        if len(credential_ids) > 1 or len(accounts) > 1:
+            raise NousCredentialSelectionError(
+                "Hermes auth file matches more than one Nous credential "
+                "for the requested identity."
+            )
+        provider_matches = [
+            item for item in matches if item.collection == "providers.nous"
+        ]
+        return provider_matches[0] if provider_matches else matches[0]
+
+    accounts = {item.account_id for item in candidates if item.account_id}
+    if len(accounts) > 1:
+        raise NousCredentialSelectionError(
+            "Hermes auth file contains multiple Nous accounts and no explicit selector."
+        )
+
+    def _inference_bearing(item: NousCredentialSelection) -> bool:
+        record = item.record
+        return (
+            _clean_oauth_string(record.get("access_token")) is not None
+            or _clean_oauth_string(record.get("agent_key")) is not None
+        )
+
+    substantive = [item for item in candidates if _record_has_substantive_field(item.record)]
+    if not substantive:
+        raise NousCredentialSelectionError(
+            "Hermes auth file does not contain a usable providers.nous record."
+        )
+    provider_slots = [
+        item
+        for item in substantive
+        if item.collection == "providers.nous" and _inference_bearing(item)
+    ]
+    if provider_slots:
+        return provider_slots[0]
+    pool_slots = [
+        item for item in substantive if item.collection == "credential_pool.nous"
+    ]
+    if len(pool_slots) == 1:
+        return pool_slots[0]
+    if len(substantive) == 1:
+        return substantive[0]
+    raise NousCredentialSelectionError(
+        "Hermes auth file contains multiple Nous pool credentials and no explicit selector."
+    )
 
 
 def _looks_like_nous_record(value: Mapping[str, Any]) -> bool:
+    return _record_has_substantive_field(value)
+
+
+def _record_has_substantive_field(record: Mapping[str, Any]) -> bool:
     return bool(
-        value.get("refresh_token")
-        or value.get("access_token")
-        or value.get("agent_key")
+        _clean_oauth_string(record.get("refresh_token"))
+        or _clean_oauth_string(record.get("access_token"))
+        or _clean_oauth_string(record.get("agent_key"))
     )
 
 
 def _record_usable(record: Mapping[str, Any]) -> bool:
-    return bool(
-        _clean_oauth_string(record.get("access_token"))
-        or _clean_oauth_string(record.get("agent_key"))
-        or _clean_oauth_string(record.get("refresh_token"))
+    """Inference usability. A refresh token alone is not enough."""
+
+    return bool(_credential_health_flags(record)["inference_usable"])
+
+
+def _field_health(
+    record: Mapping[str, Any],
+    token_key: str,
+    expiry_key: str,
+    *,
+    now: datetime,
+    healthy: str,
+    expired: str,
+    missing: str,
+) -> str:
+    token = record.get(token_key)
+    if isinstance(token, str) and not token.strip():
+        return _ACCESS_TOKEN_MALFORMED if token_key == "access_token" else _AGENT_KEY_MALFORMED
+    cleaned = _clean_oauth_string(token)
+    if cleaned is None:
+        if token not in (None, ""):
+            return _ACCESS_TOKEN_MALFORMED if token_key == "access_token" else _AGENT_KEY_MALFORMED
+        return missing
+    expiry = _parse_expires_at(record.get(expiry_key)) if expiry_key else None
+    raw_expiry = record.get(expiry_key)
+    if raw_expiry not in (None, "") and expiry is None:
+        return _ACCESS_TOKEN_MALFORMED if token_key == "access_token" else _AGENT_KEY_MALFORMED
+    if expiry is not None and expiry <= now + timedelta(
+        seconds=DEFAULT_NOUS_OAUTH_EXPIRY_SKEW_SECONDS
+    ):
+        return expired
+    return healthy
+
+
+def _credential_health_flags(
+    record: Mapping[str, Any],
+    *,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Independent inference, refresh, token, and expiry observations.
+
+    Refreshability is true whenever a non-whitespace refresh token is present,
+    including when the access token is missing or expired. Inference usability
+    requires a non-expired access token or agent key and does not follow from
+    refreshability.
+    """
+
+    observed_at = now or datetime.now(timezone.utc)
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=timezone.utc)
+    access_health = _field_health(
+        record,
+        "access_token",
+        "expires_at",
+        now=observed_at,
+        healthy=_ACCESS_TOKEN_HEALTHY,
+        expired=_ACCESS_TOKEN_EXPIRED,
+        missing=_ACCESS_TOKEN_MISSING,
     )
+    agent_health = _field_health(
+        record,
+        "agent_key",
+        "agent_key_expires_at",
+        now=observed_at,
+        healthy=_AGENT_KEY_HEALTHY,
+        expired=_AGENT_KEY_EXPIRED,
+        missing=_AGENT_KEY_MISSING,
+    )
+    refresh_token = record.get("refresh_token")
+    if isinstance(refresh_token, str) and not refresh_token.strip():
+        refresh_possible = False
+        refresh_malformed = True
+    else:
+        refresh_possible = _clean_oauth_string(refresh_token) is not None
+        refresh_malformed = refresh_token not in (None, "") and not refresh_possible
+    expires_at, expiry_unavailable = _earliest_expiry_with_status(record)
+    _lifetime, _source, lifetime_degraded = _record_lifetime_metadata(record)
+    if expiry_unavailable:
+        expiry_confidence = _EXPIRY_CONFIDENCE_UNKNOWN
+    elif lifetime_degraded:
+        expiry_confidence = _EXPIRY_CONFIDENCE_DEGRADED
+    else:
+        expiry_confidence = _EXPIRY_CONFIDENCE_KNOWN
+    if refresh_malformed or access_health.endswith("malformed") or agent_health.endswith("malformed"):
+        if expiry_confidence == _EXPIRY_CONFIDENCE_KNOWN and (
+            access_health == _ACCESS_TOKEN_MALFORMED or agent_health == _AGENT_KEY_MALFORMED
+        ):
+            expiry_confidence = _EXPIRY_CONFIDENCE_DEGRADED
+    inference_usable = (
+        access_health == _ACCESS_TOKEN_HEALTHY or agent_health == _AGENT_KEY_HEALTHY
+    )
+    return {
+        "inference_usable": inference_usable,
+        "refresh_possible": refresh_possible,
+        "refresh_due": _refresh_due(record, now=observed_at) if refresh_possible else False,
+        "access_token_health": access_health,
+        "agent_key_health": agent_health,
+        "expiry_confidence": expiry_confidence,
+        "expires_at": expires_at,
+    }
+
+
+def _refresh_due(
+    record: Mapping[str, Any],
+    *,
+    now: datetime,
+    buffer_seconds: int = DEFAULT_NOUS_OAUTH_REFRESH_MIN_SECONDS,
+) -> bool:
+    expires_at, unavailable = _earliest_expiry_with_status(record)
+    if unavailable or expires_at is None:
+        return False
+    threshold, _source, _degraded = _refresh_threshold_metadata(
+        record,
+        min_seconds=buffer_seconds,
+    )
+    return now >= expires_at - timedelta(seconds=threshold)
+
+
+def _access_token_known_expired(
+    record: Mapping[str, Any],
+    now: datetime,
+) -> bool:
+    """True only when structured expiry proves the access token is spent.
+
+    A missing or unparseable expiry is unknown, not expired. Near-expiry uses
+    the bounded skew so a token that the provider will already reject is not
+    sent.
+    """
+
+    raw_expiry = record.get("expires_at")
+    if raw_expiry in (None, ""):
+        return False
+    expires_at = _parse_expires_at(raw_expiry)
+    if expires_at is None:
+        return False
+    return expires_at <= now + timedelta(seconds=DEFAULT_NOUS_OAUTH_EXPIRY_SKEW_SECONDS)
 
 
 def _earliest_expiry(record: Mapping[str, Any]) -> Optional[datetime]:
@@ -939,11 +1363,43 @@ def _refresh_credential_record(
     return payload
 
 
+def _same_credential_identity(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+) -> bool:
+    """True when two slots are the same credential, not merely both Nous-shaped.
+
+    An explicit id or account must agree. Token-shaped fields are never an
+    identity. Slots that name no account may still be the historical provider
+    singleton and its single pool copy when every present id agrees.
+    """
+
+    left_id = _stable_credential_id(left)
+    right_id = _stable_credential_id(right)
+    left_account = _stable_account_id(left)
+    right_account = _stable_account_id(right)
+    if left_account is not None and right_account is not None and left_account != right_account:
+        return False
+    if left_id is not None and right_id is not None:
+        return left_id == right_id
+    if left_account is not None and right_account is not None:
+        return left_id is None or right_id is None or left_id == right_id
+    if left_account is None and right_account is None:
+        return left_id is None or right_id is None or left_id == right_id
+    return False
+
+
 def _apply_refreshed_tokens(
     payload: MutableMapping[str, Any],
-    selected: MutableMapping[str, Any],
+    selected: NousCredentialSelection | MutableMapping[str, Any],
     refreshed: Mapping[str, Any],
 ) -> None:
+    if isinstance(selected, NousCredentialSelection):
+        selection = selected
+        record = selection.record
+    else:
+        selection = None
+        record = selected
     access_token = _clean_oauth_string(refreshed.get("access_token"))
     if access_token is None:
         raise ValueError("Nous OAuth refresh response did not contain an access_token.")
@@ -951,10 +1407,10 @@ def _apply_refreshed_tokens(
     lifetime, lifetime_source, _lifetime_degraded = _issued_lifetime_metadata(
         expires_in=refreshed.get("expires_in"),
         access_token=access_token,
-        obtained_at=selected.get("obtained_at"),
-        refreshed_at=selected.get("refreshed_at"),
-        expires_at=selected.get("expires_at"),
-        persisted_source=_clean_oauth_string(selected.get(_LIFETIME_SOURCE_FIELD)),
+        obtained_at=record.get("obtained_at"),
+        refreshed_at=record.get("refreshed_at"),
+        expires_at=record.get("expires_at"),
+        persisted_source=_clean_oauth_string(record.get(_LIFETIME_SOURCE_FIELD)),
         fallback_seconds=DEFAULT_NOUS_OAUTH_DEGRADED_LIFETIME_SECONDS,
     )
     if lifetime is None or lifetime_source is None:
@@ -975,7 +1431,7 @@ def _apply_refreshed_tokens(
         "obtained_at": _format_expires_at(now),
         "agent_key_obtained_at": _format_expires_at(now),
     }
-    if "refreshed_at" in selected:
+    if "refreshed_at" in record:
         updates["refreshed_at"] = _format_expires_at(now)
     if rotated_refresh is not None:
         updates["refresh_token"] = rotated_refresh
@@ -986,21 +1442,21 @@ def _apply_refreshed_tokens(
     if scope is not None:
         updates["scope"] = scope
 
-    selected.update(updates)
-    providers = payload.get("providers")
-    if isinstance(providers, dict):
-        existing = providers.get("nous")
-        if isinstance(existing, dict):
-            existing.update(updates)
-        else:
-            providers["nous"] = dict(selected)
-    pool = payload.get("credential_pool")
-    if isinstance(pool, dict):
-        entries = pool.get("nous")
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict) and _looks_like_nous_record(entry):
-                    entry.update(updates)
+    record.update(updates)
+    if selection is None:
+        return
+    # A provider singleton and a pool entry that name the same credential stay
+    # in sync. Every other Nous slot, including an earlier non-refreshable
+    # pool record, stays byte-for-byte unchanged.
+    for candidate in _iter_nous_records(payload):
+        if candidate.record is record:
+            continue
+        same_location = (
+            candidate.collection == selection.collection
+            and candidate.index == selection.index
+        )
+        if same_location or _same_credential_identity(candidate.record, record):
+            candidate.record.update(updates)
 
 
 def _write_credential_payload(auth_path: Path, payload: Mapping[str, Any]) -> None:

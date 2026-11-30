@@ -18,8 +18,9 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, MutableMapping, Optional, Sequence
 
 from litellm.secret_managers.credential_error_sanitizer import (
     sanitize_credential_error_message,
@@ -263,36 +264,344 @@ def resolve_hermes_nous_auth_path(
     ).path
 
 
-def _usable_access_token(slot: Any) -> Optional[str]:
-    if not isinstance(slot, dict):
-        return None
-    token = slot.get("access_token")
-    if isinstance(token, str) and token.strip():
-        return token
+# Same bound as the refresh script. A token inside this window is already
+# rejected by a clock-skewed provider, so inference does not send it.
+NOUS_ACCESS_EXPIRY_SKEW_SECONDS = 60
+
+
+class NousCredentialPreflightError(Exception):
+    """A local credential-file failure that never reached the Nous provider."""
+
+    status_code = 400
+    attempted_provider_call = False
+    provider_cooldown = False
+    provider_attempt_charge = False
+
+    def __init__(self, message: str, *, phase: str) -> None:
+        super().__init__(message)
+        self.phase = phase
+        self.failure_phase = phase
+
+
+_PREFLIGHT_MESSAGES = {
+    "credential_file_missing": "Nous credential file is missing.",
+    "credential_file_unreadable": "Nous credential file is unreadable.",
+    "credential_file_malformed": "Nous credential file is malformed.",
+    "credential_file_tokenless": "Nous credential file has no invoke token.",
+}
+
+
+def _preflight(phase: str) -> NousCredentialPreflightError:
+    return NousCredentialPreflightError(_PREFLIGHT_MESSAGES[phase], phase=phase)
+
+
+class NousAccessTokenRejected(RuntimeError):
+    """Local rejection of a selected access token that must not reach transport."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        phase: str = "credential_expiry",
+        expiry_confidence: str = "known",
+        attempted_provider_call: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.phase = phase
+        self.expiry_confidence = expiry_confidence
+        self.attempted_provider_call = attempted_provider_call
+        self.status_code = 401
+
+
+@dataclass(frozen=True)
+class NousInvokeSelection:
+    """The credential chosen for one inference call and its document location."""
+
+    token: str
+    collection: str
+    index: Optional[int]
+    credential_id: Optional[str]
+    account_id: Optional[str]
+    expiry_confidence: str
+    attempted_provider_call: bool = False
+
+
+def _clean_token(value: Any) -> Optional[str]:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
     return None
 
 
-def _slot_from_document(payload: Any, collection: str) -> Any:
-    if not isinstance(payload, dict):
-        return None
-    group = payload.get(collection)
-    if not isinstance(group, dict):
-        return None
-    return group.get("nous")
+def _stable_id(record: Mapping[str, Any], keys: Sequence[str]) -> Optional[str]:
+    for key in keys:
+        cleaned = _clean_token(record.get(key))
+        if cleaned is not None:
+            return cleaned
+    return None
 
 
-def load_nous_invoke_jwt() -> str:
+def _parse_expiry(value: Any) -> Optional[datetime]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        raw = float(value)
+        if raw >= 1_000_000_000_000:
+            raw = raw / 1000.0
+        return datetime.fromtimestamp(raw, tz=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        normalized = value.strip()
+        try:
+            raw = float(normalized)
+        except ValueError:
+            raw = None
+        if raw is not None:
+            if raw >= 1_000_000_000_000:
+                raw = raw / 1000.0
+            return datetime.fromtimestamp(raw, tz=timezone.utc)
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
+
+
+def _iter_request_slots(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    slots: list[dict[str, Any]] = []
+    providers = payload.get("providers")
+    if isinstance(providers, Mapping):
+        singleton = providers.get("nous")
+        if isinstance(singleton, dict):
+            slots.append(
+                {
+                    "record": singleton,
+                    "collection": "providers.nous",
+                    "index": None,
+                }
+            )
+    pool = payload.get("credential_pool")
+    if isinstance(pool, Mapping):
+        entries = pool.get("nous")
+        if isinstance(entries, dict):
+            slots.append(
+                {
+                    "record": entries,
+                    "collection": "credential_pool.nous",
+                    "index": None,
+                }
+            )
+        elif isinstance(entries, list):
+            for index, entry in enumerate(entries):
+                if isinstance(entry, dict):
+                    slots.append(
+                        {
+                            "record": entry,
+                            "collection": "credential_pool.nous",
+                            "index": index,
+                        }
+                    )
+    return slots
+
+
+def _slot_substantive(record: Mapping[str, Any]) -> bool:
+    return any(
+        _clean_token(record.get(key)) is not None
+        for key in ("access_token", "agent_key", "refresh_token")
+    )
+
+
+def select_nous_invoke_credential(
+    payload: Mapping[str, Any],
+    *,
+    credential_id: Optional[str] = None,
+    account_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> NousInvokeSelection:
+    """Choose the inference credential without switching billing identity.
+
+    Explicit id or account wins. Otherwise a complete ``providers.nous`` slot
+    is the request credential. An empty provider slot may use the only pool
+    record. A later refreshable pool record is never a substitute for an
+    earlier one, and two accounts without a selector are an error.
+    """
+
+    observed_at = now or datetime.now(timezone.utc)
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=timezone.utc)
+    requested_credential = _clean_token(credential_id)
+    requested_account = _clean_token(account_id)
+    slots = _iter_request_slots(payload)
+
+    def _matches(slot: Mapping[str, Any]) -> bool:
+        record = slot["record"]
+        found_credential = _stable_id(record, ("id", "credential_id", "label"))
+        found_account = _stable_id(record, ("account_id", "account", "portal_account_id"))
+        if requested_credential is not None and found_credential != requested_credential:
+            return False
+        if requested_account is not None and found_account != requested_account:
+            return False
+        return True
+
+    if requested_credential is not None or requested_account is not None:
+        matches = [slot for slot in slots if _matches(slot)]
+        if not matches:
+            raise NousAccessTokenRejected(
+                "Nous invoke credential selector did not match one credential.",
+                phase="credential_selection",
+                expiry_confidence="unknown",
+            )
+        credential_ids = {
+            _stable_id(slot["record"], ("id", "credential_id", "label"))
+            for slot in matches
+        }
+        accounts = {
+            _stable_id(slot["record"], ("account_id", "account", "portal_account_id"))
+            for slot in matches
+            if _stable_id(slot["record"], ("account_id", "account", "portal_account_id"))
+        }
+        if len(credential_ids) > 1 or len(accounts) > 1:
+            raise NousAccessTokenRejected(
+                "Nous invoke credential selector did not match one credential.",
+                phase="credential_selection",
+                expiry_confidence="unknown",
+            )
+        provider_matches = [
+            slot for slot in matches if slot["collection"] == "providers.nous"
+        ]
+        return _selection_from_slot(
+            provider_matches[0] if provider_matches else matches[0],
+            observed_at,
+        )
+
+    accounts = {
+        _stable_id(slot["record"], ("account_id", "account", "portal_account_id"))
+        for slot in slots
+        if _stable_id(slot["record"], ("account_id", "account", "portal_account_id"))
+    }
+    if len(accounts) > 1:
+        raise NousAccessTokenRejected(
+            "Nous invoke credential document names multiple accounts.",
+            phase="credential_selection",
+            expiry_confidence="unknown",
+        )
+    substantive = [slot for slot in slots if _slot_substantive(slot["record"])]
+    provider_slots = [
+        slot
+        for slot in substantive
+        if slot["collection"] == "providers.nous"
+        and (
+            _clean_token(slot["record"].get("access_token")) is not None
+            or _clean_token(slot["record"].get("agent_key")) is not None
+        )
+    ]
+    if provider_slots:
+        chosen = provider_slots[0]
+    elif len(substantive) == 1:
+        chosen = substantive[0]
+    elif not substantive:
+        raise _preflight("credential_file_tokenless")
+    else:
+        raise NousAccessTokenRejected(
+            "Nous invoke credential document has multiple pool records.",
+            phase="credential_selection",
+            expiry_confidence="unknown",
+        )
+    return _selection_from_slot(chosen, observed_at)
+
+
+def _selection_from_slot(
+    slot: Mapping[str, Any],
+    now: datetime,
+) -> NousInvokeSelection:
+    record = slot["record"]
+    if not isinstance(record, MutableMapping):
+        raise RuntimeError("Nous Portal invoke JWT is missing from Hermes auth")
+    token = _clean_token(record.get("access_token")) or _clean_token(record.get("agent_key"))
+    if token is None:
+        raise _preflight("credential_file_tokenless")
+    raw_expiry = record.get("expires_at")
+    if record.get("access_token") in (None, "") and record.get("agent_key"):
+        raw_expiry = record.get("agent_key_expires_at")
+    parsed = _parse_expiry(raw_expiry) if raw_expiry not in (None, "") else None
+    if raw_expiry not in (None, "") and parsed is None:
+        confidence = "degraded"
+    elif parsed is None:
+        confidence = "unknown"
+    else:
+        confidence = "known"
+        if parsed <= now + timedelta(seconds=NOUS_ACCESS_EXPIRY_SKEW_SECONDS):
+            raise NousAccessTokenRejected(
+                "Nous access token is expired before egress.",
+                phase="credential_expiry",
+                expiry_confidence=confidence,
+            )
+    return NousInvokeSelection(
+        token=token,
+        collection=str(slot["collection"]),
+        index=slot["index"] if isinstance(slot["index"], int) else None,
+        credential_id=_stable_id(record, ("id", "credential_id", "label")),
+        account_id=_stable_id(record, ("account_id", "account", "portal_account_id")),
+        expiry_confidence=confidence,
+    )
+
+
+def load_nous_invoke_selection(
+    *,
+    credential_id: Optional[str] = None,
+    account_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> NousInvokeSelection:
+    """Load the request-selected Nous credential without a provider call."""
+
     path = resolve_hermes_nous_auth_path()
     try:
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-        token = _usable_access_token(_slot_from_document(payload, "providers"))
-        if token is not None:
-            return token
-        token = _usable_access_token(_slot_from_document(payload, "credential_pool"))
-        if token is not None:
-            return token
-        raise RuntimeError("Nous Portal invoke JWT is missing from Hermes auth")
+    except FileNotFoundError:
+        raise _preflight("credential_file_missing") from None
+    except PermissionError:
+        raise _preflight("credential_file_unreadable") from None
+    except OSError:
+        raise _preflight("credential_file_unreadable") from None
+    except json.JSONDecodeError:
+        raise _preflight("credential_file_malformed") from None
     except Exception as exc:
         message = sanitize_credential_error_message(str(exc))
         raise type(exc)(message) from None
+    if not isinstance(payload, Mapping):
+        raise _preflight("credential_file_malformed")
+    try:
+        return select_nous_invoke_credential(
+            payload,
+            credential_id=credential_id,
+            account_id=account_id,
+            now=now,
+        )
+    except NousCredentialPreflightError:
+        raise
+    except NousAccessTokenRejected as exc:
+        message = sanitize_credential_error_message(str(exc))
+        raise NousAccessTokenRejected(
+            message,
+            phase=exc.phase,
+            expiry_confidence=exc.expiry_confidence,
+            attempted_provider_call=exc.attempted_provider_call,
+        ) from None
+    except Exception as exc:
+        message = sanitize_credential_error_message(str(exc))
+        raise type(exc)(message) from None
+
+
+def load_nous_invoke_jwt(
+    *,
+    credential_id: Optional[str] = None,
+    account_id: Optional[str] = None,
+) -> str:
+    return load_nous_invoke_selection(
+        credential_id=credential_id,
+        account_id=account_id,
+    ).token

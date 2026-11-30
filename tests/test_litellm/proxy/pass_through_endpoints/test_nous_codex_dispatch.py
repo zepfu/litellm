@@ -730,7 +730,7 @@ async def test_capacity_and_upstream_errors_keep_status_and_redact_secrets(
             await GLOBAL_LOGGING_WORKER.stop()
             await litellm.close_litellm_async_clients()
 
-    for expected_status in (401, 429, 500):
+    for expected_status in (401, 403, 429, 500):
         status, text = await _run_status(expected_status)
         assert status == expected_status
         assert _FIXTURE_JWT not in text
@@ -911,3 +911,92 @@ async def test_nous_missing_jwt_runtimeerror_is_candidate_unavailable(
             "Nous Portal invoke JWT is missing from Hermes auth"
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_nous_credential_preflight_is_not_a_provider_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.secret_managers.hermes_nous_auth import NousCredentialPreflightError
+
+    import litellm
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.secret_managers import hermes_nous_auth
+
+    handler = codex_candidate_calls._handle_codex_nous_chat_completions_adapter_route
+
+    def _close_logging_coroutine(async_coroutine, metadata=None):
+        _ = metadata
+        close = getattr(async_coroutine, "close", None)
+        if callable(close):
+            close()
+
+    acompletion_calls: list[dict[str, Any]] = []
+
+    async def _fake_acompletion(**kwargs: Any) -> dict[str, Any]:
+        acompletion_calls.append(kwargs)
+        raise AssertionError("provider completion must not run for local preflight")
+
+    def _raise_preflight(**kwargs: Any) -> str:
+        _ = kwargs
+        raise NousCredentialPreflightError(
+            "Nous credential file is missing.",
+            phase="credential_file_missing",
+        )
+
+    monkeypatch.setattr(
+        GLOBAL_LOGGING_WORKER,
+        "ensure_initialized_and_enqueue",
+        _close_logging_coroutine,
+    )
+    monkeypatch.setattr(hermes_nous_auth, "load_nous_invoke_jwt", _raise_preflight)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+    host: dict[str, Any] = {
+        "__builtins__": __builtins__,
+        "litellm": litellm,
+        "httpx": httpx,
+        "Response": Response,
+        "HttpPassThroughEndpointHelpers": MagicMock(),
+        "_annotate_request_scope_for_adapted_access_log": MagicMock(),
+        "_build_adapted_route_rollup_kwargs": MagicMock(return_value={}),
+        "_emit_adapted_route_access_log": MagicMock(),
+        "_add_route_family_logging_metadata": lambda body, family: body,
+        "_get_proxy_shared_aiohttp_session": lambda: None,
+        "BaseOpenAIPassThroughHandler": MagicMock(
+            _assemble_headers=MagicMock(return_value={})
+        ),
+    }
+    codex_candidate_calls.install(host)
+    bound_handler = host.get(
+        "_handle_codex_nous_chat_completions_adapter_route",
+        handler,
+    )
+    with pytest.raises(ProxyException) as exc_info:
+        await bound_handler(
+            endpoint="/v1/responses",
+            request=_request(),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=MagicMock(),
+            prepared_request_body={
+                "model": "nous/stealth/ox-alpha",
+                "input": "Reply with exactly the word PONG.",
+                "stream": False,
+            },
+            adapter_model=_ADAPTER_MODEL,
+            use_alias_candidate_probe=True,
+        )
+    raised = exc_info.value
+    assert str(raised.code) == "400"
+    assert raised.type == "invalid_request_error"
+    assert raised.failure_phase == "credential_file_missing"
+    assert raised.attempted_provider_call is False
+    assert raised.provider_cooldown is False
+    assert raised.provider_attempt_charge is False
+    assert acompletion_calls == []
+    rendered = json.dumps(raised.detail)
+    assert "429" not in str(raised.code)
+    assert "auth.json" not in rendered
+    await GLOBAL_LOGGING_WORKER.stop()
+    await litellm.close_litellm_async_clients()

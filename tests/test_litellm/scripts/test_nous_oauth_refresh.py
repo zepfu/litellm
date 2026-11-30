@@ -948,6 +948,207 @@ def test_loop_nous_oauth_help_defaults_are_portable() -> None:
         )
 
 
+def test_refresh_credential_a_leaves_credential_b_byte_for_byte(nous, tmp_path: Path) -> None:
+    auth_path = tmp_path / "auth.json"
+    record_a = _nous_record(
+        access_token="access-a",
+        refresh_token="refresh-a",
+        agent_key="agent-a",
+        expires_at="2020-01-01T00:00:00Z",
+        agent_key_expires_at="2020-01-01T00:00:00Z",
+        id="cred-a",
+        account_id="account-a",
+    )
+    record_b = _nous_record(
+        access_token="access-b",
+        refresh_token="refresh-b",
+        agent_key="agent-b",
+        expires_at="2099-01-01T00:00:00Z",
+        agent_key_expires_at="2099-01-01T00:00:00Z",
+        id="cred-b",
+        account_id="account-b",
+    )
+    original = _hermes_document(
+        nous_record=dict(record_a),
+        nous_pool=[
+            _nous_pool_entry(dict(record_a), id="cred-a"),
+            _nous_pool_entry(dict(record_b), id="cred-b", label="other-device"),
+        ],
+    )
+    before_b = json.dumps(original["credential_pool"]["nous"][1], sort_keys=True)
+    _write_hermes(auth_path, original)
+
+    with patch.object(nous.urllib_request, "urlopen", return_value=_token_response()):
+        result = _refresh(nous, auth_path, force=True, credential_id="cred-a")
+
+    persisted = json.loads(auth_path.read_text(encoding="utf-8"))
+    assert result["refreshed"] is True, result
+    assert persisted["providers"]["nous"]["refresh_token"] == "new-refresh"
+    assert persisted["credential_pool"]["nous"][0]["refresh_token"] == "new-refresh"
+    assert json.dumps(persisted["credential_pool"]["nous"][1], sort_keys=True) == before_b
+    rendered = json.dumps(result)
+    assert "refresh-a" not in rendered
+    assert "refresh-b" not in rendered
+    assert "new-refresh" not in rendered
+
+
+def test_refresh_does_not_infer_a_mirror_from_token_fields(nous, tmp_path: Path) -> None:
+    auth_path = tmp_path / "auth.json"
+    shared_refresh = "same-looking-refresh"
+    record_a = _nous_record(
+        refresh_token=shared_refresh,
+        id="cred-a",
+        account_id="account-a",
+        expires_at="2020-01-01T00:00:00Z",
+    )
+    record_b = _nous_record(
+        refresh_token=shared_refresh,
+        access_token="access-b",
+        id="cred-b",
+        account_id="account-b",
+    )
+    original = _hermes_document(
+        nous_record=record_a,
+        nous_pool=[_nous_pool_entry(record_b, id="cred-b")],
+    )
+    before_b = json.dumps(original["credential_pool"]["nous"][0], sort_keys=True)
+    _write_hermes(auth_path, original)
+
+    with patch.object(nous.urllib_request, "urlopen", return_value=_token_response()):
+        _refresh(nous, auth_path, force=True, credential_id="cred-a")
+
+    persisted = json.loads(auth_path.read_text(encoding="utf-8"))
+    assert persisted["providers"]["nous"]["refresh_token"] == "new-refresh"
+    assert json.dumps(persisted["credential_pool"]["nous"][0], sort_keys=True) == before_b
+
+
+def test_explicit_selector_skips_nonrefreshable_first_pool_record(nous, tmp_path: Path) -> None:
+    auth_path = tmp_path / "auth.json"
+    first = _nous_record(refresh_token="", access_token="spent-access", id="cred-first")
+    second = _nous_record(
+        refresh_token="refresh-second",
+        access_token="access-second",
+        expires_at="2020-01-01T00:00:00Z",
+        id="cred-second",
+        account_id="account-shared",
+    )
+    original = _hermes_document(
+        nous_record={"access_token": "   ", "refresh_token": "   "},
+        nous_pool=[
+            _nous_pool_entry(first, id="cred-first"),
+            _nous_pool_entry(second, id="cred-second"),
+        ],
+    )
+    before_first = json.dumps(original["credential_pool"]["nous"][0], sort_keys=True)
+    _write_hermes(auth_path, original)
+
+    with patch.object(nous.urllib_request, "urlopen", return_value=_token_response()) as urlopen:
+        result = _refresh(nous, auth_path, force=True, credential_id="cred-second")
+
+    persisted = json.loads(auth_path.read_text(encoding="utf-8"))
+    assert result["refreshed"] is True
+    assert urlopen.call_count == 1
+    request = urlopen.call_args[0][0]
+    assert _header_map(request)[_REFRESH_HEADER] == "refresh-second"
+    assert json.dumps(persisted["credential_pool"]["nous"][0], sort_keys=True) == before_first
+    assert persisted["credential_pool"]["nous"][1]["refresh_token"] == "new-refresh"
+
+
+def test_whitespace_only_provider_does_not_select_another_account(nous, tmp_path: Path) -> None:
+    payload = _hermes_document(
+        nous_record={"access_token": "   ", "refresh_token": "\t", "account_id": "account-a"},
+        nous_pool=[
+            _nous_pool_entry(
+                _nous_record(refresh_token="refresh-b", id="cred-b", account_id="account-b"),
+                id="cred-b",
+            )
+        ],
+    )
+    with pytest.raises(nous.NousCredentialSelectionError):
+        nous._select_nous_record(payload)
+
+
+def test_ambiguous_accounts_require_an_explicit_selector(nous) -> None:
+    payload = _hermes_document(
+        nous_record=_nous_record(id="cred-a", account_id="account-a"),
+        nous_pool=[
+            _nous_pool_entry(
+                _nous_record(id="cred-b", account_id="account-b", refresh_token="other-refresh"),
+                id="cred-b",
+            )
+        ],
+    )
+    with pytest.raises(nous.NousCredentialSelectionError):
+        nous._select_nous_record(payload)
+    selected = nous._select_nous_record(payload, account_id="account-b")
+    assert selected.credential_id == "cred-b"
+    assert selected.record["account_id"] == "account-b"
+
+
+def test_health_flags_keep_refresh_independent_of_inference(nous) -> None:
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    cases = {
+        "access-only": _nous_record(refresh_token=None, agent_key=None, expires_at="2099-01-01T00:00:00Z"),
+        "refresh-only": _nous_record(access_token=None, agent_key=None, refresh_token="refresh-only"),
+        "agent-key-only": _nous_record(
+            access_token=None,
+            refresh_token=None,
+            agent_key="agent-only",
+            agent_key_expires_at="2099-01-01T00:00:00Z",
+        ),
+        "expired": _nous_record(
+            expires_at="2020-01-01T00:00:00Z",
+            agent_key_expires_at="2020-01-01T00:00:00Z",
+            refresh_token="still-refreshable",
+        ),
+        "degraded": _nous_record(expires_at=None, agent_key_expires_at=None, expires_in=None),
+        "malformed": {
+            "access_token": "   ",
+            "agent_key": "   ",
+            "refresh_token": "   ",
+            "expires_at": "not-a-time",
+        },
+    }
+    expected = {
+        "access-only": (True, False, "healthy", "missing"),
+        "refresh-only": (False, True, "missing", "missing"),
+        "agent-key-only": (True, False, "missing", "healthy"),
+        "expired": (False, True, "expired", "expired"),
+        "degraded": (True, True, "healthy", "healthy"),
+        "malformed": (False, False, "malformed", "malformed"),
+    }
+    for name, record in cases.items():
+        flags = nous._credential_health_flags(record, now=now)
+        inference, refresh, access_health, agent_health = expected[name]
+        assert flags["inference_usable"] is inference, name
+        assert flags["refresh_possible"] is refresh, name
+        assert flags["access_token_health"] == access_health, name
+        assert flags["agent_key_health"] == agent_health, name
+        if name == "degraded":
+            assert flags["expiry_confidence"] == "unknown"
+        if name == "refresh-only":
+            assert flags["refresh_due"] is False
+
+
+def test_known_expired_token_is_rejected_inside_skew(nous) -> None:
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    inside_skew = _nous_record(
+        expires_at=_iso_z(now + timedelta(seconds=30)),
+        agent_key_expires_at=_iso_z(now + timedelta(seconds=30)),
+    )
+    future = _nous_record(
+        expires_at=_iso_z(now + timedelta(hours=2)),
+        agent_key_expires_at=_iso_z(now + timedelta(hours=2)),
+    )
+    missing = _nous_record(expires_at=None, agent_key_expires_at=None, expires_in=None)
+    assert nous._access_token_known_expired(inside_skew, now) is True
+    assert nous._access_token_known_expired(future, now) is False
+    assert nous._access_token_known_expired(missing, now) is False
+    missing_flags = nous._credential_health_flags(missing, now=now)
+    assert missing_flags["expiry_confidence"] == "unknown"
+    assert missing_flags["inference_usable"] is True
+
+
 def test_sidecar_buffer_and_attempt_interval_defaults(nous) -> None:
     assert nous.DEFAULT_NOUS_OAUTH_REFRESH_BUFFER_SECONDS == 300
     interval = getattr(nous, "DEFAULT_NOUS_OAUTH_REFRESH_INTERVAL_SECONDS", 300)
