@@ -26,7 +26,7 @@ from litellm.llms.kimi_code.quota_identity import (
     kimi_quota_identity,
 )
 from litellm.llms.kimi_code.request_path import (
-    kimi_parallel_transport,
+    KimiParallelLimitError,
     kimi_retry_disposition,
     publish_kimi_response_cooldown_key,
     run_kimi_parallel_attempt,
@@ -320,41 +320,122 @@ def _find_code(code: object, name: str) -> object | None:
     return None
 
 
-@pytest.mark.asyncio
-async def test_parallel_transport_blocks_the_extra_call_before_provider_contact() -> None:
-    gate = KimiParallelGate(limit=1, account_hash=_ACCOUNT)
-    contacts: list[str] = []
+def _alias_services(
+    candidate: dict[str, Any],
+    contacts: list[str],
+    publications: list[object],
+    *,
+    response_factory,
+):
+    async def _select(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "candidate": dict(candidate),
+            "lane_key": "kimi-code:k3",
+            "cooldown_key": "kimi-code:k3",
+            "selection_reason": "first_available",
+            "skipped": [],
+        }
 
-    async def transport(**_kwargs: object) -> SimpleNamespace:
-        contacts.append("provider")
-        return SimpleNamespace(body="ok")
+    async def _perform(*, candidate: dict[str, Any], candidate_body: dict[str, Any]) -> object:
+        contacts.append(str(candidate.get("model")))
+        return response_factory(candidate_body)
 
-    first = await kimi_parallel_transport(
-        _kimi_candidate(parallel_limit=1),
-        transport,
-        now=_NOW,
-        gate=gate,
-    )
-    with pytest.raises(Exception) as blocked:
-        await kimi_parallel_transport(
-            _kimi_candidate(parallel_limit=1),
-            transport,
-            now=_NOW,
-            gate=gate,
+    async def _no_cooldown(_key: str) -> tuple[float, str]:
+        return 0.0, "memory"
+
+    async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def _resolve(**kwargs: Any) -> object:
+        publications.append(kwargs.get("cooldown_seconds"))
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing.interfaces import (
+            CooldownPublicationPlan,
         )
 
-    assert len(contacts) == 1
-    assert getattr(first, "_kimi_parallel_admission").allowed is True
+        return CooldownPublicationPlan()
+
+    def _publish(*_args: Any, **_kwargs: Any) -> None:
+        publications.append("memory")
+
+    return SimpleNamespace(
+        select_candidate_fn=_select,
+        perform_candidate_request_fn=_perform,
+        resolve_cooldown_publication_fn=_resolve,
+        publish_cooldown_memory_fn=_publish,
+        persist_cooldown_fn=None,
+        set_session_affinity_fn=_noop_async,
+        add_alias_metadata_fn=lambda body, **_kwargs: body,
+        raise_redispatch_fn=None,
+    )
+
+
+async def _one_alias_route(services: SimpleNamespace, request: Request) -> object:
+    return await candidate_loop.handle_alias_route(
+        services,
+        alias_family="codex_auto_agent",
+        alias_model="basic",
+        request=request,
+        prepared_request_body={"model": "basic", "input": "hello", "stream": False},
+        max_candidate_attempts=1,
+        get_active_cooldown_state_fn=_zero_cooldown,
+        attempts_metadata_key="attempts",
+        skipped_candidates_metadata_key="skipped",
+        no_candidate_detail="no candidates",
+        log_label="Codex",
+    )
+
+
+def _route_request() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai_passthrough/v1/responses",
+            "headers": [(b"user-agent", b"codex-cli/1.0")],
+            "query_string": b"",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+            "scheme": "http",
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_candidate_loop_denies_the_extra_call_without_capacity_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Limit 1 holds one stream. Call 2 raises before provider contact and publishes nothing."""
+
+    reset_admission_state_for_tests()
+    monkeypatch.setattr(candidate_loop, "alias_routing_state", AliasRoutingStateManager())
+    contacts: list[str] = []
+    publications: list[object] = []
+
+    async def chunks():
+        yield b"data: hi\n\n"
+
+    services = _alias_services(
+        _kimi_candidate(parallel_limit=1, route_family="kimi_code_chat"),
+        contacts,
+        publications,
+        response_factory=lambda _body: SimpleNamespace(body_iterator=chunks()),
+    )
+    request = _route_request()
+    try:
+        held = await _one_alias_route(services, request)
+        with pytest.raises(KimiParallelLimitError) as blocked:
+            await _one_alias_route(services, request)
+    finally:
+        monkeypatch.undo()
+        _configure_selection()
+
+    assert contacts == ["k3"]
+    assert publications == []
     assert blocked.value.provider_contact is False
-    assert blocked.value.admission.provider_contact is False
-
-
-def _loop_parallel_runner():
-    """Return the parallel runner the candidate loop actually calls."""
-
-    if "run_kimi_parallel_attempt" not in getattr(_nested_transport(), "co_names", ()):
-        raise AssertionError("candidate loop no longer calls run_kimi_parallel_attempt")
-    return run_kimi_parallel_attempt
+    assert blocked.value.attempted_provider_call is False
+    assert getattr(blocked.value, "kimi_code_probe_failure_metadata", None) is None
+    received = [chunk async for chunk in held.body_iterator]
+    assert received == [b"data: hi\n\n"]
 
 
 @pytest.mark.asyncio
@@ -442,7 +523,7 @@ async def test_candidate_loop_releases_on_completion_and_admits_the_next_call(
 @pytest.mark.asyncio
 async def test_candidate_loop_holds_a_stream_until_the_iterator_ends() -> None:
     reset_admission_state_for_tests()
-    runner = _loop_parallel_runner()
+    runner = run_kimi_parallel_attempt
     gate = KimiParallelGate(limit=1, account_hash=_ACCOUNT)
 
     async def chunks():

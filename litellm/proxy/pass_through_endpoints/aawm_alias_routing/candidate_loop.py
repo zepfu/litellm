@@ -48,6 +48,7 @@ from litellm.integrations.aawm_session_history.waits import (
 from litellm.llms.kimi_code.failure_policy import kimi_code_terminal_http_detail
 from litellm.llms.kimi_code.parallel_admission import KimiParallelGate
 from litellm.llms.kimi_code.request_path import (
+    KimiParallelLimitError,
     kimi_retry_disposition,
     run_kimi_parallel_attempt,
 )
@@ -3924,6 +3925,7 @@ async def handle_alias_route(  # noqa: PLR0915
                 #    probe lock, then enter cooldown mutation with NO pre-held
                 #    lock so followers cannot race the publish.
                 probe_failure_exc: Optional[Exception] = None
+                kimi_parallel_refusal: Optional[KimiParallelLimitError] = None
                 probe_failure_plan: Optional[CooldownPublicationPlan] = None
                 xai_no_io_selection_skip_reason: Optional[str] = None
                 xai_no_io_selection_reselect_eligible = False
@@ -5051,6 +5053,11 @@ async def handle_alias_route(  # noqa: PLR0915
                     except _AlphaProbeCandidateSkip:
                         skip_after_probe_wait = True
                         probe_failure_exc = None
+                    except KimiParallelLimitError as refusal:
+                        # A full local lease never contacted the provider.
+                        # Leave probe_failure_exc unset so cooldown resolution
+                        # cannot publish the default capacity duration.
+                        kimi_parallel_refusal = refusal
                     except Exception as probe_exc:  # noqa: PERF203
                         probe_failure_exc = probe_exc
                         if session_owner_lease is not None:
@@ -5067,6 +5074,9 @@ async def handle_alias_route(  # noqa: PLR0915
                         # holds this lock during provider I/O.
                         if probe_lock is not None and probe_lock.locked():
                             probe_lock.release()
+
+                    if kimi_parallel_refusal is not None:
+                        raise kimi_parallel_refusal
 
                     wire_commitment = (
                         get_request_openai_wire_commitment(request)

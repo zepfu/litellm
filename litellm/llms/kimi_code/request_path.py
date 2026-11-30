@@ -184,47 +184,12 @@ async def run_kimi_parallel_attempt(
     return settle_kimi_parallel_response(gate, admission, response)
 
 
-async def kimi_parallel_transport(  # noqa: PLR0913
-    candidate: object,
-    transport: Callable[..., Awaitable[Any]],
-    *,
-    now: float,
-    gate: Optional[object] = None,
-    model: Optional[str] = None,
-    **transport_kwargs: Any,
-) -> Any:
-    """Acquire a shared concurrency lease, then call the provider transport.
-
-    ``transport`` is the candidate loop's ``perform_candidate_request_fn``.
-    A denied lease never calls it. The lease stays held when this function
-    returns a response; the caller releases on a real terminal event.
-    Constructing a streaming response is not a release.
-    """
-
-    from litellm.llms.kimi_code.parallel_admission import lease_release_point
-
-    if not _is_kimi_candidate(candidate) or gate is None:
-        return await transport(**transport_kwargs)
-    requested_model = model if isinstance(model, str) and model else _candidate_model(candidate)
-    admission = gate.try_acquire(now=now, model=requested_model or "k3")
-    if not admission.allowed:
-        raise KimiParallelLimitError(admission)
-    try:
-        gate.mark_transport(admission)
-        response = await transport(**transport_kwargs)
-    except BaseException:
-        if lease_release_point("failure") == "release":
-            gate.release(admission)
-        raise
-    try:
-        setattr(response, "_kimi_parallel_admission", admission)
-    except Exception:
-        pass
-    return response
-
-
 class KimiParallelLimitError(Exception):
-    """Raised before provider contact when the account concurrency lease is full."""
+    """Local refusal raised before provider contact when the concurrency lease is full.
+
+    This is not a probe failure. It carries no ``kimi_code_probe_failure_metadata``,
+    so the candidate loop must not classify it or publish a capacity cooldown.
+    """
 
     def __init__(self, admission: object) -> None:
         super().__init__("kimi parallel_limit blocked provider contact")
