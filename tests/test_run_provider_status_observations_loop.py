@@ -12,6 +12,10 @@ def test_alibaba_subscription_usable_only_inside_active_interval() -> None:
     shipped.test_alibaba_subscription_usable_only_inside_active_interval()
 
 
+def test_alibaba_subscription_clock_skew_fails_closed_outside_120_seconds() -> None:
+    shipped.test_alibaba_subscription_clock_skew_fails_closed_outside_120_seconds()
+
+
 def test_alibaba_subscription_parser_rejects_missing_period_bound() -> None:
     for field_name in ("startTime", "endTime"):
         shipped.test_alibaba_subscription_parser_rejects_missing_period_bound(field_name)

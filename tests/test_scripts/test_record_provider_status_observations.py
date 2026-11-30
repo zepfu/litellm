@@ -4117,6 +4117,50 @@ def test_alibaba_subscription_usable_only_inside_active_interval() -> None:
             )
 
 
+def test_alibaba_subscription_clock_skew_fails_closed_outside_120_seconds() -> None:
+    """120 seconds opens the start only. One second outside that bound builds no quota."""
+    assert loop.ALIBABA_SUBSCRIPTION_CLOCK_SKEW_SECONDS == 120
+    start_at = datetime(2026, 7, 21, 0, 0, tzinfo=timezone.utc)
+    end_at = datetime(2026, 8, 20, 0, 0, tzinfo=timezone.utc)
+    subscription = _alibaba_subscription_at(start_at=start_at, end_at=end_at)
+    config = _alibaba_quota_poll_config()
+    usage = _alibaba_usage_payload()
+    skew = timedelta(seconds=120)
+
+    assert loop._alibaba_subscription_is_usable(subscription, start_at - skew) is True
+    opened = loop._build_alibaba_quota_rate_limit_payloads(
+        config,
+        observed_at=start_at - skew,
+        usage_payload=usage,
+        subscription=subscription,
+    )
+    assert opened
+
+    too_early = start_at - skew - timedelta(seconds=1)
+    assert loop._alibaba_subscription_is_usable(subscription, too_early) is False
+    with pytest.raises(ValueError, match="outside its active interval"):
+        loop._build_alibaba_quota_rate_limit_payloads(
+            config,
+            observed_at=too_early,
+            usage_payload=usage,
+            subscription=subscription,
+        )
+
+    past_end = end_at + skew
+    assert loop._alibaba_subscription_is_usable(subscription, past_end) is False
+    with pytest.raises(ValueError, match="outside its active interval"):
+        loop._build_alibaba_quota_rate_limit_payloads(
+            config,
+            observed_at=past_end,
+            usage_payload=usage,
+            subscription=subscription,
+        )
+    assert loop._alibaba_subscription_is_usable(
+        subscription,
+        datetime(2026, 7, 21, 0, 0),
+    ) is False
+
+
 @pytest.mark.parametrize("field_name", ["startTime", "endTime"])
 def test_alibaba_subscription_parser_rejects_missing_period_bound(field_name) -> None:
     payload = _alibaba_subscription_payload()
