@@ -196,7 +196,7 @@ class KimiParallelGate:
         lease = admission_result.lease
         if lease is None:
             return
-        asyncio.run(admission.release_provider_lane_admission(lease))
+        _run_sync(admission.release_provider_lane_admission(lease))
 
     def expire_due(self, *, now: float) -> None:
         """Reclaim leases whose TTL has passed. A dead process does not release."""

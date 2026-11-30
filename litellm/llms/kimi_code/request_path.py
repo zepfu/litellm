@@ -8,6 +8,8 @@ fails the tests that drive the function.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Optional
 
@@ -145,6 +147,43 @@ def publish_kimi_response_cooldown_key(
     return published
 
 
+async def run_kimi_parallel_attempt(
+    candidate: Mapping[str, Any],
+    transport: Callable[..., Awaitable[Any]],
+    *,
+    gate: Optional[object],
+    candidate_body: Any = None,
+    now: Optional[float] = None,
+) -> Any:
+    """Acquire, call the provider, then release on the real terminal event.
+
+    The candidate loop calls this around ``perform_candidate_request_fn``.
+    Denial raises before transport. A normal response releases on completion.
+    A streaming body holds the lease until the iterator ends. A raised
+    transport releases before the error leaves this function.
+    """
+
+    async def _call() -> Any:
+        return await transport(candidate=candidate, candidate_body=candidate_body)
+
+    if gate is None:
+        return await _call()
+    observed_at = time.time() if now is None else now
+    admission = gate.try_acquire(
+        now=observed_at,
+        model=str(candidate.get("model") or "k3"),
+    )
+    if not admission.allowed:
+        raise KimiParallelLimitError(admission)
+    gate.mark_transport(admission)
+    try:
+        response = await _call()
+    except BaseException:
+        release_kimi_parallel_lease(gate, admission, "failure")
+        raise
+    return settle_kimi_parallel_response(gate, admission, response)
+
+
 async def kimi_parallel_transport(  # noqa: PLR0913
     candidate: object,
     transport: Callable[..., Awaitable[Any]],
@@ -207,6 +246,47 @@ def release_kimi_parallel_lease(
     if action == "release" and gate is not None:
         gate.release(admission)
     return action
+
+
+def settle_kimi_parallel_response(gate: Optional[object], admission: Optional[object], response: Any) -> Any:
+    """Release a finished non-stream response and hold a stream until it ends.
+
+    A successful non-stream body has already completed, so the concurrency
+    lease drops before the caller returns it. A streaming response keeps the
+    lease until the body iterator finishes, fails, or is closed. Building the
+    streaming response itself is not a release.
+    """
+
+    if gate is None or admission is None:
+        return response
+    iterator = getattr(response, "body_iterator", None)
+    if iterator is None or not hasattr(iterator, "__aiter__"):
+        release_kimi_parallel_lease(gate, admission, "completion")
+        return response
+    response.body_iterator = _kimi_parallel_stream(gate, admission, iterator)
+    return response
+
+
+async def _kimi_parallel_stream(gate: object, admission: object, iterator: Any) -> Any:
+    """Yield one stream and release the lease at its terminal event."""
+
+    event = "stream_terminal"
+    try:
+        async for chunk in iterator:
+            yield chunk
+    except (asyncio.CancelledError, GeneratorExit):
+        event = "cancellation"
+        raise
+    except Exception as exc:
+        event = "disconnect" if _is_client_disconnect(exc) else "failure"
+        raise
+    finally:
+        release_kimi_parallel_lease(gate, admission, event)
+
+
+def _is_client_disconnect(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    return "disconnect" in name or "cancelled" in name
 
 
 def _is_kimi_candidate(candidate: object) -> bool:

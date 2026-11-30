@@ -27,6 +27,7 @@ from litellm.llms.kimi_code.request_path import (
     kimi_parallel_transport,
     kimi_retry_disposition,
     publish_kimi_response_cooldown_key,
+    run_kimi_parallel_attempt,
 )
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
     candidate_loop,
@@ -277,7 +278,7 @@ def test_candidate_loop_builds_a_parallel_gate_only_for_limited_kimi() -> None:
     assert other is None
     transport = _nested_transport()
     assert "_kimi_parallel_gate_for_candidate" in transport.co_names
-    assert "try_acquire" in transport.co_names
+    assert "run_kimi_parallel_attempt" in transport.co_names
 
 
 def _nested_transport():
@@ -341,6 +342,60 @@ async def test_parallel_transport_blocks_the_extra_call_before_provider_contact(
     assert getattr(first, "_kimi_parallel_admission").allowed is True
     assert blocked.value.provider_contact is False
     assert blocked.value.admission.provider_contact is False
+
+
+def _loop_parallel_runner():
+    """Return the parallel runner the candidate loop actually calls."""
+
+    if "run_kimi_parallel_attempt" not in getattr(_nested_transport(), "co_names", ()):
+        raise AssertionError("candidate loop no longer calls run_kimi_parallel_attempt")
+    return run_kimi_parallel_attempt
+
+
+@pytest.mark.asyncio
+async def test_candidate_loop_releases_on_completion_and_admits_the_next_call() -> None:
+    """N finished transports free the lease, so call N+1 reaches the provider."""
+
+    reset_admission_state_for_tests()
+    runner = _loop_parallel_runner()
+    gate = KimiParallelGate(limit=1, account_hash=_ACCOUNT)
+    contacts: list[str] = []
+    candidate = _kimi_candidate(parallel_limit=1)
+
+    async def transport(**_kwargs: object) -> SimpleNamespace:
+        contacts.append("provider")
+        return SimpleNamespace(body="ok")
+
+    await runner(candidate, transport, gate=gate, candidate_body={})
+    await runner(candidate, transport, gate=gate, candidate_body={})
+
+    assert contacts == ["provider", "provider"]
+    assert gate.try_acquire(now=time.time()).allowed is True
+
+
+@pytest.mark.asyncio
+async def test_candidate_loop_holds_a_stream_until_the_iterator_ends() -> None:
+    reset_admission_state_for_tests()
+    runner = _loop_parallel_runner()
+    gate = KimiParallelGate(limit=1, account_hash=_ACCOUNT)
+
+    async def chunks():
+        yield b"data: hi\n\n"
+
+    async def transport(**_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(body_iterator=chunks())
+
+    response = await runner(
+        _kimi_candidate(parallel_limit=1),
+        transport,
+        gate=gate,
+        candidate_body={},
+    )
+    blocked = gate.try_acquire(now=time.time())
+    assert blocked.allowed is False
+    received = [chunk async for chunk in response.body_iterator]
+    assert received == [b"data: hi\n\n"]
+    assert gate.try_acquire(now=time.time()).allowed is True
 
 
 def test_account_hash_from_a_snapshot_token_is_not_the_token() -> None:

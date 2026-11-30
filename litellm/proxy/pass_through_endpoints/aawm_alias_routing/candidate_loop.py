@@ -48,9 +48,8 @@ from litellm.integrations.aawm_session_history.waits import (
 from litellm.llms.kimi_code.failure_policy import kimi_code_terminal_http_detail
 from litellm.llms.kimi_code.parallel_admission import KimiParallelGate
 from litellm.llms.kimi_code.request_path import (
-    KimiParallelLimitError,
     kimi_retry_disposition,
-    release_kimi_parallel_lease,
+    run_kimi_parallel_attempt,
 )
 from litellm.llms.cohere.cancellation import COHERE_CANCELLATION_FAILURE_CLASS
 from litellm.llms.cohere.common_utils import CohereError
@@ -4596,7 +4595,6 @@ async def handle_alias_route(  # noqa: PLR0915
                             kimi_parallel_gate = _kimi_parallel_gate_for_candidate(
                                 candidate
                             )
-                            kimi_parallel_admission = None
                             try:
                                 if (
                                     pending_capacity_route_transition is not None
@@ -4610,16 +4608,10 @@ async def handle_alias_route(  # noqa: PLR0915
                                     pending_capacity_route_transition = None
                                     pending_capacity_route_transition_from_key = None
 
-                                if kimi_parallel_gate is not None:
-                                    kimi_parallel_admission = kimi_parallel_gate.try_acquire(
-                                        now=time.time(),
-                                        model=str(candidate.get("model") or "k3"),
-                                    )
-                                    if not kimi_parallel_admission.allowed:
-                                        raise KimiParallelLimitError(kimi_parallel_admission)
-                                    kimi_parallel_gate.mark_transport(kimi_parallel_admission)
-                                response = await perform_candidate_request_fn(
-                                    candidate=candidate,
+                                response = await run_kimi_parallel_attempt(
+                                    candidate,
+                                    perform_candidate_request_fn,
+                                    gate=kimi_parallel_gate,
                                     candidate_body=candidate_body,
                                 )
                             except BaseException as caught_exc:
@@ -4642,15 +4634,6 @@ async def handle_alias_route(  # noqa: PLR0915
                                     )
                                 raise
                             finally:
-                                if (
-                                    kimi_parallel_gate is not None
-                                    and perform_exc is not None
-                                ):
-                                    release_kimi_parallel_lease(
-                                        kimi_parallel_gate,
-                                        kimi_parallel_admission,
-                                        "failure",
-                                    )
                                 if openrouter_sink_token is not None:
                                     _attempt_records.reset_openrouter_inner_send_sink(
                                         openrouter_sink_token,
