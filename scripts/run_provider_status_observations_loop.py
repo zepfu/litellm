@@ -12075,17 +12075,19 @@ def _require_alibaba_subscription_usable(
 
 
 def _alibaba_subscription_refresh_lead_seconds(
-    config: ProviderStatusLoopConfig,
     subscription: Mapping[str, Any],
 ) -> float:
+    """Lead is the interval-derived window, at least 60 seconds.
+
+    The regular poll interval does not shorten it. A long plan must refresh
+    while it is still usable, before ``end_at`` can invalidate the cache.
+    """
     start_at, end_at = _alibaba_subscription_interval(subscription)
     duration_seconds = (end_at - start_at).total_seconds()
-    poll_interval = float(config.alibaba_subscription_poll_interval_seconds)
-    proportional = max(
+    return max(
         ALIBABA_SUBSCRIPTION_REFRESH_LEAD_FLOOR_SECONDS,
         0.05 * duration_seconds,
     )
-    return min(poll_interval, proportional)
 
 
 def _parse_alibaba_reset_card_text(
@@ -17231,10 +17233,7 @@ def _alibaba_subscription_refresh_due(
         except ValueError:
             interval_due = True
         else:
-            lead_seconds = _alibaba_subscription_refresh_lead_seconds(
-                config,
-                subscription,
-            )
+            lead_seconds = _alibaba_subscription_refresh_lead_seconds(subscription)
             # Due before either boundary can invalidate the cache: not yet
             # inside the interval, or inside the lead window before end_at.
             interval_due = bool(

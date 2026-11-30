@@ -4175,16 +4175,10 @@ def test_alibaba_subscription_refresh_due_follows_active_interval() -> None:
     end_at = datetime(2026, 8, 20, 0, 0, tzinfo=timezone.utc)
     duration_seconds = (end_at - start_at).total_seconds()
     config = _alibaba_quota_poll_config()
-    lead = min(
-        config.alibaba_subscription_poll_interval_seconds,
-        max(60.0, 0.05 * duration_seconds),
-    )
-    assert lead == config.alibaba_subscription_poll_interval_seconds
-    assert lead == min(
-        config.alibaba_subscription_poll_interval_seconds,
-        max(60.0, 0.05 * duration_seconds),
-    )
     subscription = _alibaba_subscription_at(start_at=start_at, end_at=end_at)
+    lead = loop._alibaba_subscription_refresh_lead_seconds(subscription)
+    assert lead == max(60.0, 0.05 * duration_seconds)
+    assert lead > config.alibaba_subscription_poll_interval_seconds
     state = loop.SidecarTaskState(
         alibaba_auth_fingerprint="same-fingerprint",
         alibaba_subscription_last_attempt_monotonic=0.0,
@@ -4235,6 +4229,42 @@ def test_alibaba_subscription_refresh_due_follows_active_interval() -> None:
         credential_fingerprint="same-fingerprint",
         observed_at=start_at + timedelta(days=1),
     ) is True
+
+    # A short remaining lifetime is still usable, and the lead is not capped
+    # at the poll interval. Refresh is due before end while the last attempt
+    # is recent.
+    short_start = datetime(2026, 7, 21, 12, 0, tzinfo=timezone.utc)
+    short_end = short_start + timedelta(hours=2)
+    short_subscription = _alibaba_subscription_at(start_at=short_start, end_at=short_end)
+    short_lead = loop._alibaba_subscription_refresh_lead_seconds(short_subscription)
+    assert short_lead == max(60.0, 0.05 * (short_end - short_start).total_seconds())
+    assert short_lead < config.alibaba_subscription_poll_interval_seconds
+    inside_lead = short_end - timedelta(seconds=short_lead)
+    assert loop._alibaba_subscription_is_usable(short_subscription, inside_lead) is True
+    short_state = loop.SidecarTaskState(
+        alibaba_auth_fingerprint="same-fingerprint",
+        alibaba_subscription_last_attempt_monotonic=10.0,
+        alibaba_subscription_payload=short_subscription,
+    )
+    assert loop._alibaba_subscription_refresh_due(
+        config,
+        short_state,
+        now_monotonic=10.0,
+        credential_fingerprint="same-fingerprint",
+        observed_at=inside_lead,
+    ) is True
+    before_lead = loop.SidecarTaskState(
+        alibaba_auth_fingerprint="same-fingerprint",
+        alibaba_subscription_last_attempt_monotonic=10.0,
+        alibaba_subscription_payload=short_subscription,
+    )
+    assert loop._alibaba_subscription_refresh_due(
+        config,
+        before_lead,
+        now_monotonic=10.0,
+        credential_fingerprint="same-fingerprint",
+        observed_at=inside_lead - timedelta(seconds=1),
+    ) is False
 
 
 def test_alibaba_quota_payloads_emit_weekly_only_for_live_weekly_payload() -> None:

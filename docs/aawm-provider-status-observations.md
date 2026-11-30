@@ -1192,8 +1192,11 @@ MFA. Credential rotation is a process environment change; a new RAM
 fingerprint discards the cached Bearer and remints on the next due poll.
 
 The usage and manual reset-card list requests run at startup and then on the
-configured usage cadence. Subscription metadata is refreshed at startup and
-independently on the configured subscription cadence. The subscription
+configured usage cadence. Subscription metadata is refreshed at startup, on
+the configured subscription cadence, and inside an interval-derived lead of
+`max(60 seconds, 5% of the active interval)` before `end_at`. That lead is
+not shortened to the poll interval, so a refresh is due while the cached
+subscription is still usable. The subscription
 response supplies the active-plan status, plan specification, period
 boundaries, and a plan-instance identifier used only to derive `account_hash`;
 the raw identifier is not persisted.
