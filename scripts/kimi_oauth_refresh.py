@@ -709,27 +709,31 @@ def _resolve_lock_sentinel(lock_file: str | Path | None) -> Path:
 
 
 def _read_credential_payload(auth_path: Path) -> Dict[str, Any]:
+    # Lazy import keeps script startup independent of the Kimi provider package.
+    from litellm.llms.kimi_code.secure_read import (
+        KimiArtifactReadError,
+        read_kimi_artifact_snapshot,
+    )
+
     try:
-        file_stat = os.lstat(auth_path)
-        if stat.S_ISLNK(file_stat.st_mode):
-            raise KimiOAuthError(f"Refusing symlink Kimi OAuth credential: {auth_path}")
-        flags = os.O_RDONLY
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(str(auth_path), flags)
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except KimiOAuthError:
-        raise
-    except FileNotFoundError as exc:
-        raise KimiOAuthError(f"Kimi OAuth credential file does not exist: {auth_path}") from exc
-    except (OSError, json.JSONDecodeError) as exc:
-        raise KimiOAuthError(f"Unable to read Kimi OAuth credential file: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise KimiOAuthError("Kimi OAuth credential file must contain a JSON object.")
-    return payload
+        snapshot = read_kimi_artifact_snapshot(
+            auth_path,
+            required_mode=DEFAULT_KIMI_OAUTH_AUTH_FILE_MODE,
+        )
+    except KimiArtifactReadError as exc:
+        raise KimiOAuthError(_credential_read_error_message(auth_path, exc)) from None
+    return dict(snapshot.payload)
+
+
+def _credential_read_error_message(auth_path: Path, exc: Any) -> str:
+    reason = getattr(exc, "reason", None)
+    if reason == "symlink":
+        return f"Refusing symlink Kimi OAuth credential: {auth_path}"
+    if reason == "unreadable" and "does not exist" in str(exc):
+        return f"Kimi OAuth credential file does not exist: {auth_path}"
+    if reason == "malformed_json" and "JSON object" in str(exc):
+        return "Kimi OAuth credential file must contain a JSON object."
+    return "Unable to read Kimi OAuth credential file."
 
 
 def _write_credential_payload(auth_path: Path, credential: Mapping[str, Any]) -> None:
