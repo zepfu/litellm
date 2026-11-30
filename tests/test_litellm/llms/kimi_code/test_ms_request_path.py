@@ -277,7 +277,7 @@ def test_candidate_loop_builds_a_parallel_gate_only_for_limited_kimi() -> None:
     assert other is None
     transport = _nested_transport()
     assert "_kimi_parallel_gate_for_candidate" in transport.co_names
-    assert "kimi_parallel_transport" in transport.co_names
+    assert "try_acquire" in transport.co_names
 
 
 def _nested_transport():

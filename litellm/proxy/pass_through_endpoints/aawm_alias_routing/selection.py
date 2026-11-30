@@ -28,10 +28,11 @@ from fastapi import HTTPException, Request
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.kimi_code.metadata_gate import KimiMetadataGate
-from litellm.llms.kimi_code.quota_identity import KimiQuotaTable
-from litellm.llms.kimi_code.request_path import (
-    kimi_metadata_skip_reason,
-    kimi_quota_skip,
+from litellm.llms.kimi_code.quota_identity import (
+    KimiQuotaTable,
+    cooldown_identity,
+    cooldown_key,
+    identity_key,
 )
 from litellm.llms.alibaba_token_plan.chat.transformation import (
     ALIBABA_TOKEN_PLAN_SUBSCRIPTION_IDENTITY_SOURCE
@@ -1963,6 +1964,32 @@ def bind_kimi_request_gates(
     _kimi_quota_table = quota_table
 
 
+def _kimi_quota_decision(
+    candidate: dict[str, Any],
+    *,
+    dimension: str,
+    now: float,
+) -> tuple[Optional[str], Optional[str]]:
+    """Ask the quota table whether this exact account and model is exhausted."""
+
+    if _kimi_quota_table is None:
+        return None, None
+    account_hash = candidate.get("account_hash") or candidate.get("kimi_account_hash")
+    model = candidate.get("model")
+    if not isinstance(account_hash, str) or not isinstance(model, str):
+        return None, None
+    status = _kimi_quota_table.suppress(model, account_hash, dimension, now=now)
+    identity = cooldown_identity(
+        {"model": model, "account_hash": account_hash, "dimension": dimension}
+    )
+    published = cooldown_key(identity)
+    if published != identity_key(identity):
+        raise RuntimeError("kimi quota cooldown key diverged from identity key")
+    if status not in {"suppressed", "global_dimension"}:
+        return None, published
+    return f"quota_{status}", published
+
+
 def _apply_kimi_code_request_gates(
     *,
     candidate: dict[str, Any],
@@ -1982,22 +2009,16 @@ def _apply_kimi_code_request_gates(
     if candidate.get("provider") != _CODEX_AUTO_AGENT_KIMI_CODE_PROVIDER:
         return cooldown_seconds, cooldown_state_source, skip_reason, None
     observed_at = time.time() if now is None else now
-    metadata_reason = kimi_metadata_skip_reason(
-        candidate,
-        _kimi_metadata_gate,
-        now=observed_at,
+    metadata_reason = None
+    if _kimi_metadata_gate is not None:
+        decision = _kimi_metadata_gate.decide(candidate.get("model"), now=observed_at)
+        if not decision.eligible:
+            metadata_reason = f"metadata_{decision.reason}"
+    plan_reason, plan_key = _kimi_quota_decision(
+        candidate, dimension="plan", now=observed_at
     )
-    plan_reason, plan_key = kimi_quota_skip(
-        candidate,
-        _kimi_quota_table,
-        now=observed_at,
-        dimension="plan",
-    )
-    model_reason, model_key = kimi_quota_skip(
-        candidate,
-        _kimi_quota_table,
-        now=observed_at,
-        dimension="model",
+    model_reason, model_key = _kimi_quota_decision(
+        candidate, dimension="model", now=observed_at
     )
     quota_reason = plan_reason or model_reason
     published_key = plan_key if plan_reason is not None else model_key

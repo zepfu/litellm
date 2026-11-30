@@ -9,6 +9,7 @@ reserve, release, and TTL reclaim that these calls reach.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import uuid
 from dataclasses import dataclass
 from typing import Optional
@@ -94,6 +95,9 @@ class KimiParallelGate:
         if identity.provider != KIMI_CODE_QUOTA_PROVIDER:
             raise ValueError("kimi parallel admission provider must be kimi_code")
         lane_fingerprint = identity_key(identity)
+        shared = self._reserve_durable(lane_fingerprint, now)
+        if shared is not None:
+            return shared
         decision = admission._local_reserve(
             lane_fingerprint=lane_fingerprint,
             units=1,
@@ -130,6 +134,53 @@ class KimiParallelGate:
             provider_contact=False,
         )
 
+    def _reserve_durable(self, lane_fingerprint: str, now: float) -> Optional[ParallelAdmission]:
+        """Reserve on the shared durable admission lease when Redis is configured.
+
+        Two OS processes share that lease. A missing cache returns None so the
+        caller uses the process-local reserve production uses without Redis.
+        """
+
+        try:
+            decision = _run_sync(
+                admission.reserve_provider_lane_admission(
+                    candidate={
+                        "provider": KIMI_CODE_QUOTA_PROVIDER,
+                        "model": "k3",
+                        "account_hash": self.account_hash,
+                        "lane_key": lane_fingerprint,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "unified_tokens": 0,
+                    },
+                    selection={"lane_key": lane_fingerprint},
+                    units=1,
+                    max_in_flight=self.limit,
+                    lease_ttl_seconds=self.lease_ttl_seconds,
+                    now_epoch=now,
+                    allow_local_fallback=False,
+                )
+            )
+        except Exception:
+            return None
+        if decision.reason == "redis_unavailable_degraded":
+            return None
+        if not decision.allowed:
+            return ParallelAdmission(
+                allowed=False,
+                reason="at_limit",
+                lease=None,
+                provider_contact=False,
+            )
+        if decision.lease is None:
+            return None
+        return ParallelAdmission(
+            allowed=True,
+            reason="reserved",
+            lease=decision.lease,
+            provider_contact=False,
+        )
+
     def mark_transport(self, admission_result: ParallelAdmission) -> None:
         """Set provider_contact only when this reservation was allowed."""
 
@@ -158,6 +209,22 @@ class KimiParallelGate:
         if not isinstance(new_limit, int) or isinstance(new_limit, bool) or new_limit < 1:
             raise ValueError("kimi parallel_limit must be a positive int")
         self.limit = new_limit
+
+
+def _run_sync(reservation):
+    """Run one admission coroutine from a sync acquire.
+
+    The candidate loop is already inside an event loop, so ``asyncio.run``
+    cannot own that call. A worker thread runs it there. A sync caller uses
+    ``asyncio.run`` directly.
+    """
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(reservation)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, reservation).result()
 
 
 def run_transport_if_admitted(gate: KimiParallelGate, *, now: float, transport) -> str:

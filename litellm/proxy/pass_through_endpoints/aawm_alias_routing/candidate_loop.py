@@ -49,7 +49,6 @@ from litellm.llms.kimi_code.failure_policy import kimi_code_terminal_http_detail
 from litellm.llms.kimi_code.parallel_admission import KimiParallelGate
 from litellm.llms.kimi_code.request_path import (
     KimiParallelLimitError,
-    kimi_parallel_transport,
     kimi_retry_disposition,
     release_kimi_parallel_lease,
 )
@@ -4611,19 +4610,17 @@ async def handle_alias_route(  # noqa: PLR0915
                                     pending_capacity_route_transition = None
                                     pending_capacity_route_transition_from_key = None
 
-                                async def _kimi_bounded_transport(**kwargs: Any) -> Response:
-                                    return await perform_candidate_request_fn(**kwargs)
-
-                                response = await kimi_parallel_transport(
-                                    candidate,
-                                    _kimi_bounded_transport,
-                                    now=time.time(),
-                                    gate=kimi_parallel_gate,
+                                if kimi_parallel_gate is not None:
+                                    kimi_parallel_admission = kimi_parallel_gate.try_acquire(
+                                        now=time.time(),
+                                        model=str(candidate.get("model") or "k3"),
+                                    )
+                                    if not kimi_parallel_admission.allowed:
+                                        raise KimiParallelLimitError(kimi_parallel_admission)
+                                    kimi_parallel_gate.mark_transport(kimi_parallel_admission)
+                                response = await perform_candidate_request_fn(
                                     candidate=candidate,
                                     candidate_body=candidate_body,
-                                )
-                                kimi_parallel_admission = getattr(
-                                    response, "_kimi_parallel_admission", None
                                 )
                             except BaseException as caught_exc:
                                 perform_exc = caught_exc
@@ -6116,7 +6113,10 @@ async def handle_alias_route(  # noqa: PLR0915
                     candidate,
                     kimi_failure_metadata,
                 )
-                if kimi_terminal_policy is not None:
+                if (
+                    kimi_terminal_policy is not None
+                    and kimi_terminal_policy.retryable is False
+                ):
                     terminal_detail = kimi_code_terminal_http_detail(
                         failure_exc,
                         candidate,
