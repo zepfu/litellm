@@ -560,12 +560,16 @@ def _is_muse_client_identity(request: Request) -> bool:
     return user_agent.lower().startswith(MUSE_CODE_USER_AGENT_PREFIX)
 
 
-def _muse_code_session_id(request: Request) -> str:
+def _muse_code_session_id(
+    request: Request,
+    provider_bound_body: dict[str, Any] | None = None,
+) -> str:
     """Session id for the outbound Muse contract.
 
     Native Muse clients keep ``x-tbh-session-id`` /
     ``x-meta-ai-gateway-session-id``. Adapted Codex requests prefer the
-    inbound ``session_id`` and copy it onto those native names.
+    inbound ``session_id`` header, then the thread id Codex stores in the
+    body, and copy that value onto the native session headers.
     """
 
     if not _is_muse_client_identity(request):
@@ -573,6 +577,9 @@ def _muse_code_session_id(request: Request) -> str:
             value = _header_value(request, name)
             if value:
                 return value
+        body_session_id = _codex_body_session_id(provider_bound_body)
+        if body_session_id:
+            return body_session_id
     for name in _MUSE_CODE_SESSION_HEADER_NAMES:
         value = _header_value(request, name)
         if value:
@@ -1145,6 +1152,7 @@ def _apply_muse_outbound_identity(
     headers: dict[str, str],
     *,
     request: Request,
+    provider_bound_body: dict[str, Any] | None = None,
 ) -> None:
     """Replace Codex client identity with the captured native Muse contract."""
 
@@ -1152,7 +1160,10 @@ def _apply_muse_outbound_identity(
     headers["user-agent"] = MUSE_CODE_OUTBOUND_USER_AGENT
     headers["x-client-id"] = MUSE_CODE_OUTBOUND_CLIENT_ID
     headers.pop(_MUSE_CODE_OUTBOUND_API_VERSION_HEADER, None)
-    session_id = _muse_code_session_id(request)
+    session_id = _muse_code_session_id(
+        request,
+        provider_bound_body=provider_bound_body,
+    )
     if session_id:
         for name in _MUSE_CODE_SESSION_HEADER_NAMES:
             headers[name] = session_id
@@ -1167,7 +1178,10 @@ def _apply_muse_outbound_identity(
     )
 
 
-def _get_upstream_headers(request: Request) -> dict[str, str]:
+def _get_upstream_headers(
+    request: Request,
+    provider_bound_body: dict[str, Any] | None = None,
+) -> dict[str, str]:
     headers: dict[str, str] = {}
     muse_client = _is_muse_client_identity(request)
     for name, value in request.headers.items():
@@ -1184,7 +1198,11 @@ def _get_upstream_headers(request: Request) -> dict[str, str]:
                 continue
             headers[lowered] = value
     if not muse_client:
-        _apply_muse_outbound_identity(headers, request=request)
+        _apply_muse_outbound_identity(
+            headers,
+            request=request,
+            provider_bound_body=provider_bound_body,
+        )
     if "authorization" not in headers:
         bearer = load_muse_code_server_bearer()
         if bearer is not None:
@@ -1581,6 +1599,7 @@ async def _send_upstream(
     request: Request,
     upstream_url: str,
     request_body: bytes,
+    provider_bound_body: dict[str, Any] | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
     client = httpx.AsyncClient(
         timeout=MUSE_CODE_GATEWAY_TIMEOUT_SECONDS,
@@ -1590,7 +1609,10 @@ async def _send_upstream(
         upstream_request = client.build_request(
             method=request.method,
             url=upstream_url,
-            headers=_get_upstream_headers(request),
+            headers=_get_upstream_headers(
+                request,
+                provider_bound_body=provider_bound_body,
+            ),
             content=request_body,
         )
         return client, await client.send(upstream_request, stream=True)
@@ -1606,6 +1628,7 @@ async def _send_upstream_with_transient_retry(
     request_body: bytes,
     request_payload: _GatewayRequestPayload,
     session_id: str,
+    provider_bound_body: dict[str, Any] | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
     retry_budget_seconds = _hidden_retry_budget_seconds()
     loop = asyncio.get_running_loop()
@@ -1621,6 +1644,7 @@ async def _send_upstream_with_transient_retry(
                 request=request,
                 upstream_url=upstream_url,
                 request_body=request_body,
+                provider_bound_body=provider_bound_body,
             )
         except httpx.HTTPError:
             remaining = deadline - loop.time()
@@ -1702,7 +1726,10 @@ async def _proxy_muse_code_request(
     register_aawm_route_rollup_access_log_replacement(request)
     if request_body is None:
         request_body = await request.body()
-    session_id = _muse_code_session_id(request)
+    session_id = _muse_code_session_id(
+        request,
+        provider_bound_body=None,
+    )
     if not _is_muse_client_identity(request):
         _remember_adapted_client_attribution(request)
     request_payload, route_kwargs, provider_bound_body = _build_gateway_route_state(
@@ -1724,6 +1751,8 @@ async def _proxy_muse_code_request(
             session_id=session_id,
             request=request,
         )
+    if not session_id and not _is_muse_client_identity(request):
+        session_id = _codex_body_session_id(provider_bound_body)
 
     try:
         _require_inbound_bearer(
@@ -1773,6 +1802,7 @@ async def _proxy_muse_code_request(
             request_body=outbound_request_body,
             request_payload=request_payload,
             session_id=session_id,
+            provider_bound_body=provider_bound_body,
         )
     except httpx.HTTPError as copilot_exc:
         detail = "Muse Code gateway upstream request failed."

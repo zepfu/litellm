@@ -1573,6 +1573,52 @@ async def test_codex_muse_outbound_headers_use_native_contract_and_keep_attribut
 
 
 @pytest.mark.asyncio
+async def test_codex_muse_body_session_id_fills_native_session_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stock Codex stores the thread id in the body, not a session header."""
+
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            json={"id": "resp_body_session", "model": "muse-spark-1.3-contributor"},
+            headers={"content-type": "application/json"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    session_id = "33333333-3333-3333-3333-333333333333"
+    body = {
+        "model": "muse-spark-1.3-contributor",
+        "input": "Reply exactly pong.",
+        "stream": False,
+        "prompt_cache_key": session_id,
+    }
+    request = _codex_responses_request(body)
+
+    response = await muse_code_gateway.proxy_muse_code_responses_candidate(
+        request,
+        body,
+    )
+
+    assert response.status_code == 200
+    assert len(requests) == 1
+    outbound = requests[0].headers
+    assert "session_id" not in {name.lower() for name in request.headers}
+    assert outbound["x-tbh-session-id"] == session_id
+    assert outbound["x-meta-ai-gateway-session-id"] == session_id
+    assert outbound["x-tbh-thread-id"] == session_id
+    assert outbound["user-agent"] == muse_code_gateway.MUSE_CODE_OUTBOUND_USER_AGENT
+    assert outbound["x-client-id"] == muse_code_gateway.MUSE_CODE_OUTBOUND_CLIENT_ID
+    assert "x-api-version" not in outbound
+
+
+@pytest.mark.asyncio
 async def test_codex_muse_omits_tools_meta_subscription_rejects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
