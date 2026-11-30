@@ -6,6 +6,8 @@ HTTP is stubbed. No live Nous, OpenRouter, or Hermes file reads.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1000,3 +1002,121 @@ async def test_nous_credential_preflight_is_not_a_provider_429(
     assert "auth.json" not in rendered
     await GLOBAL_LOGGING_WORKER.stop()
     await litellm.close_litellm_async_clients()
+
+
+def _nous_auth_env(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    for name in (
+        "AAWM_NOUS_OAUTH_AUTH_FILE",
+        "LITELLM_NOUS_OAUTH_AUTH_FILE",
+        "LITELLM_HERMES_AUTH_FILE",
+        "AAWM_HERMES_AUTH_FILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LITELLM_HERMES_AUTH_FILE", str(path))
+
+
+@pytest.mark.asyncio
+async def test_expired_nous_token_is_local_preflight_on_the_live_route(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The handler must load the auth file itself. A stubbed loader hides the 429."""
+
+    import litellm
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy._types import ProxyException
+
+    handler = codex_candidate_calls._handle_codex_nous_chat_completions_adapter_route
+    token = "fixture-expired-nous-access-token"
+    now = datetime.now(timezone.utc)
+    documents = {
+        "expired": (now - timedelta(hours=1)).isoformat(),
+        "near-expiry": (now + timedelta(seconds=30)).isoformat(),
+    }
+
+    def _close_logging_coroutine(async_coroutine, metadata=None):
+        _ = metadata
+        close = getattr(async_coroutine, "close", None)
+        if callable(close):
+            close()
+
+    acompletion_calls: list[dict[str, Any]] = []
+
+    async def _fake_acompletion(**kwargs: Any) -> dict[str, Any]:
+        acompletion_calls.append(kwargs)
+        raise AssertionError("expired Nous token must not reach provider completion")
+
+    monkeypatch.setattr(
+        GLOBAL_LOGGING_WORKER,
+        "ensure_initialized_and_enqueue",
+        _close_logging_coroutine,
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+    host: dict[str, Any] = {
+        "__builtins__": __builtins__,
+        "litellm": litellm,
+        "httpx": httpx,
+        "Response": Response,
+        "HttpPassThroughEndpointHelpers": MagicMock(),
+        "_annotate_request_scope_for_adapted_access_log": MagicMock(),
+        "_build_adapted_route_rollup_kwargs": MagicMock(return_value={}),
+        "_emit_adapted_route_access_log": MagicMock(),
+        "_add_route_family_logging_metadata": lambda body, family: body,
+        "_get_proxy_shared_aiohttp_session": lambda: None,
+        "BaseOpenAIPassThroughHandler": MagicMock(
+            _assemble_headers=MagicMock(return_value={})
+        ),
+    }
+    codex_candidate_calls.install(host)
+    bound_handler = host.get(
+        "_handle_codex_nous_chat_completions_adapter_route",
+        handler,
+    )
+    try:
+        for name, expires_at in documents.items():
+            auth_path = tmp_path / f"{name}.json"
+            auth_path.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "nous": {
+                                "access_token": token,
+                                "expires_at": expires_at,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _nous_auth_env(monkeypatch, auth_path)
+            before = len(acompletion_calls)
+            with pytest.raises(ProxyException) as exc_info:
+                await bound_handler(
+                    endpoint="/v1/responses",
+                    request=_request(),
+                    fastapi_response=MagicMock(spec=Response),
+                    user_api_key_dict=MagicMock(),
+                    prepared_request_body={
+                        "model": "nous/stealth/ox-alpha",
+                        "input": "Reply with exactly the word PONG.",
+                        "stream": False,
+                    },
+                    adapter_model=_ADAPTER_MODEL,
+                    use_alias_candidate_probe=True,
+                )
+            raised = exc_info.value
+            assert str(raised.code) == "400", name
+            assert raised.type == "invalid_request_error", name
+            assert raised.failure_phase == "credential_expiry", name
+            assert raised.attempted_provider_call is False, name
+            assert raised.provider_cooldown is False, name
+            assert raised.provider_attempt_charge is False, name
+            assert len(acompletion_calls) == before, name
+            rendered = json.dumps(raised.detail)
+            assert token not in rendered
+            assert str(auth_path) not in rendered
+            assert "429" not in str(raised.code)
+    finally:
+        await GLOBAL_LOGGING_WORKER.stop()
+        await litellm.close_litellm_async_clients()
