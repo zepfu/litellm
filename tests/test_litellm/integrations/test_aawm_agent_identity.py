@@ -11422,6 +11422,132 @@ def test_failed_session_history_batch_stops_when_spool_fails_after_retry_budget(
     assert "dropping" in error_mock.call_args.args[0]
 
 
+def test_tool_activity_payload_requires_call_id() -> None:
+    """A session ID without litellm_call_id produces no tool-activity insert."""
+    record = {
+        "litellm_call_id": None,
+        "session_id": "session-without-call",
+        "model": "muse-spark-1.3-contributor",
+        "provider": "muse_code",
+        "tool_activity": [
+            {
+                "tool_index": 0,
+                "tool_name": "Bash",
+                "command_text": "pwd",
+            }
+        ],
+    }
+
+    assert aawm_agent_identity._build_tool_activity_db_payloads(record) == []
+    record["litellm_call_id"] = "   "
+    assert aawm_agent_identity._build_tool_activity_db_payloads(record) == []
+    record["litellm_call_id"] = "muse_code:tool:session-without-call:1.000000"
+    payloads = aawm_agent_identity._build_tool_activity_db_payloads(record)
+    assert len(payloads) == 1
+    assert payloads[0][0] == "muse_code:tool:session-without-call:1.000000"
+
+
+def test_wait_checkpoints_with_null_call_ids_coalesce_without_type_error() -> None:
+    """Two missing call IDs persist as one checkpoint and do not raise TypeError."""
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.rows = []
+
+        async def executemany(self, sql, rows):
+            self.rows.append((sql, list(rows)))
+
+    conn = _Conn()
+    records = [
+        {
+            "litellm_call_id": None,
+            "session_id": "session-a",
+            "model": "muse-spark-1.3-contributor",
+            "provider": None,
+            "start_time": datetime(2026, 11, 29, 22, 59, tzinfo=timezone.utc),
+            "metadata": {"wait_accounting": {"sequence": 1}},
+        },
+        {
+            "litellm_call_id": None,
+            "session_id": "session-a",
+            "model": "muse-spark-1.3-contributor",
+            "provider": None,
+            "start_time": datetime(2026, 11, 29, 22, 59, 1, tzinfo=timezone.utc),
+            "metadata": {"wait_accounting": {"sequence": 2}},
+        },
+    ]
+
+    from litellm.integrations.aawm_session_history.waits import (
+        persist_wait_checkpoints,
+    )
+
+    asyncio.run(persist_wait_checkpoints(conn, records))
+
+    assert len(conn.rows) == 1
+    _sql, rows = conn.rows[0]
+    assert len(rows) == 1
+    assert rows[0][0] is None
+    assert json.loads(rows[0][5])["wait_accounting"]["sequence"] == 2
+
+
+def test_spool_replay_drains_valid_records_and_isolates_missing_call_id(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """A mixed batch persists valid files and quarantines the invalid one."""
+    valid = {
+        "litellm_call_id": "call-cohere-audit",
+        "session_id": "session-cohere",
+        "model": "cohere/north-mini-code-1-0",
+        "provider": "cohere",
+        "_skip_session_history": True,
+        "aawm_alias_routing_audit_events": [{"event": "cohere-audit"}],
+    }
+    invalid = {
+        "litellm_call_id": None,
+        "session_id": "session-muse",
+        "model": "muse-spark-1.3-contributor",
+        "provider": "muse_code",
+        "tool_activity": [{"tool_index": 0, "tool_name": "Bash"}],
+    }
+    flushed = []
+
+    monkeypatch.setattr(
+        aawm_agent_identity,
+        "get_secret_str",
+        lambda key: str(tmp_path) if key == aawm_agent_identity._AAWM_SESSION_HISTORY_SPOOL_DIR_ENV else None,
+    )
+    monkeypatch.setattr(
+        aawm_agent_identity,
+        "_ensure_session_history_spool_drainer_started",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        aawm_agent_identity,
+        "_flush_session_history_batch",
+        lambda batch: flushed.append(batch) or True,
+    )
+
+    valid_path = aawm_agent_identity._spool_session_history_records(
+        [valid],
+        reason="cohere audit",
+        start_drainer=False,
+    )
+    invalid_path = aawm_agent_identity._spool_session_history_records(
+        [invalid],
+        reason="muse tool activity",
+        start_drainer=False,
+    )
+
+    aawm_agent_identity._session_history_spool_drainer_main()
+
+    assert flushed == [[valid]]
+    assert not Path(valid_path).exists()
+    assert not Path(invalid_path).exists()
+    assert Path(f"{invalid_path}.bad").exists()
+    assert aawm_agent_identity._session_history_spool_paths() == []
+
+
 def test_session_history_spool_drainer_flushes_and_removes_records(
     monkeypatch,
     tmp_path,

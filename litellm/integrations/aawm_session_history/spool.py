@@ -556,6 +556,35 @@ def _emit_session_history_spool_quarantine_event(
         )
 
 
+def _session_history_record_missing_call_id(record: Dict[str, Any]) -> bool:
+    """A tool-activity row needs a call ID. Other rows may omit one."""
+    tool_activity = record.get("tool_activity")
+    if not isinstance(tool_activity, list) or not tool_activity:
+        return False
+    call_id = record.get("litellm_call_id")
+    return not isinstance(call_id, str) or not call_id.strip()
+
+
+def _partition_session_history_spool_replay(
+    file_records: List[Tuple[str, List[Dict[str, Any]]]],
+) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """Split a loaded batch so one invalid file cannot block the rest.
+
+    A file is invalid when any of its records has tool activity and no
+    ``litellm_call_id``. Valid files stay together for one flush.
+    """
+    valid_records: List[Dict[str, Any]] = []
+    valid_paths: List[str] = []
+    invalid_paths: List[str] = []
+    for path, records in file_records:
+        if any(_session_history_record_missing_call_id(record) for record in records):
+            invalid_paths.append(path)
+            continue
+        valid_records.extend(records)
+        valid_paths.append(path)
+    return valid_records, valid_paths, invalid_paths
+
+
 def _session_history_spool_bad_record(
     path: str,
     exc: Exception,
@@ -650,12 +679,12 @@ def _session_history_spool_drainer_main() -> None:
 
             quarantine_attempt_seen: Set[Tuple[str, str]] = set()
             batch_paths = paths[:batch_size]
-            batch: List[Dict[str, Any]] = []
-            kept_paths: List[str] = []
+            loaded_files: List[Tuple[str, List[Dict[str, Any]]]] = []
             for path in batch_paths:
                 try:
-                    batch.extend(_call("_load_session_history_spool_records", path))
-                    kept_paths.append(path)
+                    loaded_files.append(
+                        (path, _call("_load_session_history_spool_records", path))
+                    )
                 except FileNotFoundError as exc:
                     verbose_logger.warning(
                         "AawmAgentIdentity: skipped missing session_history "
@@ -670,10 +699,22 @@ def _session_history_spool_drainer_main() -> None:
                         quarantine_attempt_seen=quarantine_attempt_seen,
                     )
 
-            if not batch:
+            if not loaded_files:
                 continue
 
-            if not _call("_flush_session_history_batch", batch):
+            valid_records, valid_paths, invalid_paths = (
+                _partition_session_history_spool_replay(loaded_files)
+            )
+            for path in invalid_paths:
+                _session_history_spool_bad_record(
+                    path,
+                    ValueError("session_history spool record is missing litellm_call_id"),
+                    quarantine_attempt_seen=quarantine_attempt_seen,
+                )
+            if not valid_records:
+                continue
+
+            if not _call("_flush_session_history_batch", valid_records):
                 if replay_retry_count < len(replay_backoff_seconds):
                     wait_seconds = replay_backoff_seconds[replay_retry_count]
                     replay_retry_count += 1
@@ -685,8 +726,8 @@ def _session_history_spool_drainer_main() -> None:
                         replay_retry_count,
                         wait_seconds,
                         len(batch_paths),
-                        len(batch),
-                        len(batch),
+                        len(valid_records),
+                        len(valid_records),
                         _call("_session_history_spool_summary", paths),
                     )
                     _writer_time().sleep(wait_seconds)
@@ -698,16 +739,16 @@ def _session_history_spool_drainer_main() -> None:
                     "batch_size=%d, record_count=%d, %s)",
                     replay_retry_count,
                     len(batch_paths),
-                    len(batch),
-                    len(batch),
+                    len(valid_records),
+                    len(valid_records),
                     _call("_session_history_spool_summary", paths),
                 )
                 return
 
             replay_retry_count = 0
-            drained_record_count = len(batch)
+            drained_record_count = len(valid_records)
             removed = 0
-            for path in kept_paths:
+            for path in valid_paths:
                 try:
                     os.remove(path)
                     removed += 1
@@ -726,10 +767,10 @@ def _session_history_spool_drainer_main() -> None:
                 "(spool_replay_recovered=true, record_count=%d, "
                 "attempted_files=%d, removed_files=%d, duration_ms=%.2f, %s)",
                 drained_record_count,
-                len(kept_paths),
+                len(valid_paths),
                 removed,
                 drained_record_count,
-                len(kept_paths),
+                len(valid_paths),
                 removed,
                 (_writer_time().perf_counter() - replay_started_at) * 1000.0,
                 _call("_session_history_spool_summary", ),

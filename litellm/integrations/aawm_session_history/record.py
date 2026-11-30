@@ -85,6 +85,8 @@ _RECORD_API_NAMES: Tuple[str, ...] = (
     "_build_session_history_metadata",
     "_build_session_history_record",
     "_build_session_history_db_payload",
+    "_session_history_call_id_sort_key",
+    "_required_tool_activity_call_id",
     "_build_tool_activity_db_payloads",
     "_build_tool_definition_snapshot_db_payloads",
     "_persist_tool_definition_snapshots_best_effort",
@@ -1816,11 +1818,32 @@ def _build_session_history_db_payload(record: Dict[str, Any]) -> Tuple[Any, ...]
         record.get("agent_id"),
     )
 
+def _session_history_call_id_sort_key(call_id: Any) -> Tuple[bool, str]:
+    """Order call IDs without comparing missing values to each other."""
+    if isinstance(call_id, str) and call_id:
+        return (False, call_id)
+    return (True, "")
+
+
+def _required_tool_activity_call_id(record: Dict[str, Any]) -> Optional[str]:
+    """Return the call ID tool activity may be stored under.
+
+    A session ID alone is not enough. PostgreSQL requires ``litellm_call_id``.
+    """
+    call_id = record.get("litellm_call_id")
+    if isinstance(call_id, str) and call_id.strip():
+        return call_id
+    return None
+
+
 # --- _build_tool_activity_db_payloads ---
 def _build_tool_activity_db_payloads(record: Dict[str, Any]) -> List[Tuple[Any, ...]]:
     record = _strip_postgres_nul_bytes(record)
     tool_activity = record.get("tool_activity") or []
     if not isinstance(tool_activity, list):
+        return []
+    call_id = _required_tool_activity_call_id(record)
+    if call_id is None:
         return []
     agent_id = _clean_non_empty_string(record.get("agent_id"))
 
@@ -1830,7 +1853,7 @@ def _build_tool_activity_db_payloads(record: Dict[str, Any]) -> List[Tuple[Any, 
             continue
         payloads.append(
             (
-                record["litellm_call_id"],
+                call_id,
                 record["session_id"],
                 record.get("trace_id"),
                 record.get("provider"),
@@ -2598,7 +2621,7 @@ async def _persist_session_history_records(records: List[Dict[str, Any]]) -> Non
                 ]
                 # Preserve identity processing order, but take row locks in the
                 # same call-ID order as checkpoint batches and spool replay.
-                payloads.sort(key=lambda payload: payload[0])
+                payloads.sort(key=lambda payload: _session_history_call_id_sort_key(payload[0]))
                 tool_activity_payloads: List[Tuple[Any, ...]] = []
                 for record in history_records:
                     tool_activity_payloads.extend(

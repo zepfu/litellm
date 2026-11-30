@@ -22,6 +22,9 @@ from typing import (
 from uuid import uuid4
 
 from litellm._logging import verbose_logger
+from litellm.integrations.aawm_session_history.record import (
+    _session_history_call_id_sort_key,
+)
 
 _current: ContextVar[Optional["RequestWaits"]] = ContextVar(
     "session_history_waits", default=None
@@ -301,7 +304,13 @@ async def persist_wait_checkpoints(conn: Any, records: list[dict[str, Any]]) -> 
                     record["start_time"],
                     json.dumps(record["metadata"]),
                 )
-                for record in (latest[call_id] for call_id in sorted(latest))
+                for record in (
+                    latest[call_id]
+                    for call_id in sorted(
+                        latest,
+                        key=_session_history_call_id_sort_key,
+                    )
+                )
             ],
         )
 
