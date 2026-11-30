@@ -2446,6 +2446,7 @@ _HOST_FUNCTION_NAMES = (
     "_perform_codex_auto_agent_alias_candidate_request",
     # Provider-specific candidate requests
     "_perform_codex_auto_agent_native_openai_request",
+    "_muse_code_alias_tool_activity_stream",
     "_perform_codex_auto_agent_muse_code_responses_request",
     "_perform_codex_auto_agent_grok_native_responses_request",
     "_perform_codex_auto_agent_oa_xai_responses_request",

@@ -1848,3 +1848,96 @@ async def test_codex_muse_alias_adapts_apply_patch_for_resolved_wonder_model(
     assert restored_item["aawm_route_identity"]["producer_model"] == (
         "muse-wonder-1.0-contributor"
     )
+
+
+@pytest.mark.asyncio
+async def test_codex_muse_alias_stream_resolves_after_host_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The installed alias performer must see helpers added after install."""
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        _perform_codex_auto_agent_muse_code_responses_request,
+    )
+
+    function_call = {
+        "type": "function_call",
+        "id": "fc_alias_pwd",
+        "call_id": "call_alias_pwd",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"pwd\"}",
+        "status": "completed",
+    }
+    completed = {
+        "type": "response.completed",
+        "response": {
+            "id": "resp_alias_pwd",
+            "object": "response",
+            "status": "completed",
+            "model": "muse-spark-1.3-contributor",
+            "output": [function_call],
+        },
+    }
+    sse = (
+        b"event: response.completed\n"
+        + b"data: "
+        + json.dumps(completed, separators=(",", ":")).encode()
+        + b"\n\n"
+    )
+
+    class _ReplayStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield sse
+
+        async def aclose(self) -> None:
+            return None
+
+    requests = _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_ReplayStream(),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    request = _codex_responses_request(
+        {"model": "meta_basic", "stream": True}
+    )
+
+    response = await _perform_codex_auto_agent_muse_code_responses_request(
+        request=request,
+        candidate={
+            "route_family": "muse_code",
+            "model": "muse-spark-1.3-contributor",
+        },
+        request_body={
+            "model": "meta_basic",
+            "input": "Run pwd.",
+            "stream": True,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}},
+                        "required": ["cmd"],
+                    },
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(requests) == 1
+    rendered = b""
+    async for chunk in response.body_iterator:
+        rendered += chunk if isinstance(chunk, bytes) else str(chunk).encode()
+    assert b"exec_command" in rendered
+    assert json.loads(requests[0].content)["model"] == "muse-spark-1.3-contributor"
