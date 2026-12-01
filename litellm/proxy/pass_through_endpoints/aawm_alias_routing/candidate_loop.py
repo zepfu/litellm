@@ -5394,7 +5394,7 @@ async def handle_alias_route(  # noqa: PLR0915
                             }
                             and selection.get("request_mode") == "fresh"
                             and _accepts_excluded_candidate_keys(select_candidate_fn)
-                            and (replay_safety is None or replay_safety.safe)
+                            and account_failover_replay_safe
                         )
                         probe_failure_plan = _resolve_failure_plan(
                             resolve_cooldown_publication_fn=resolve_cooldown_publication_fn,

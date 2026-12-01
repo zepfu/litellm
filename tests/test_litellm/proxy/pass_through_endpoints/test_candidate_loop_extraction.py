@@ -3835,8 +3835,14 @@ async def test_candidate_loop_ineligible_falls_through_without_request_local_sta
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "with_provider_item_reference",
+    [False, True],
+    ids=["fresh-falls-through", "provider-item-reference-stays-terminal"],
+)
 async def test_candidate_loop_nous_credential_preflight_uses_eligible_alias_fallback(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
+    with_provider_item_reference: bool,
 ) -> None:
     request = SimpleNamespace(state=SimpleNamespace())
     alias_routing_state = AliasRoutingStateManager()
@@ -3863,15 +3869,18 @@ async def test_candidate_loop_nous_credential_preflight_uses_eligible_alias_fall
             "selection_reason": "first_available",
             "request_mode": "fresh",
         },
-        {
-            "candidate": fallback_candidate,
-            "lane_key": "openrouter",
-            "cooldown_key": "openrouter:fallback",
-            "selection_reason": "first_available",
-            "skipped": [],
-            "request_mode": "fresh",
-        },
     ]
+    if not with_provider_item_reference:
+        selections.append(
+            {
+                "candidate": fallback_candidate,
+                "lane_key": "openrouter",
+                "cooldown_key": "openrouter:fallback",
+                "selection_reason": "first_available",
+                "skipped": [],
+                "request_mode": "fresh",
+            }
+        )
     preflight_error = ProxyException(
         message="Nous credential preflight failed.",
         type="invalid_request_error",
@@ -3953,12 +3962,26 @@ async def test_candidate_loop_nous_credential_preflight_uses_eligible_alias_fall
         lambda *_args, **_kwargs: False,
     )
 
-    response = await candidate_loop.handle_alias_route(
+    prepared_request_body: dict[str, Any] = {
+        "model": "basic",
+        "input": "hello",
+        "stream": False,
+    }
+    if with_provider_item_reference:
+        prepared_request_body["input"] = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": "hello",
+                "provider_item_id": "resp_provider_item",
+            }
+        ]
+    route = candidate_loop.handle_alias_route(
         services,
         alias_family="codex_auto_agent",
         alias_model="basic",
         request=request,
-        prepared_request_body={"model": "basic", "input": "hello", "stream": False},
+        prepared_request_body=prepared_request_body,
         max_candidate_attempts=2,
         get_active_cooldown_state_fn=_no_active_cooldown,
         attempts_metadata_key="codex_auto_agent_attempts",
@@ -3967,6 +3990,22 @@ async def test_candidate_loop_nous_credential_preflight_uses_eligible_alias_fall
         log_label="Codex",
     )
 
+    if with_provider_item_reference:
+        try:
+            await route
+        except ProxyException as exc:
+            assert exc.status_code == 400
+            assert exc.detail["error"]["code"] == "nous_credential_preflight"
+        else:
+            pytest.fail(
+                "provider item reference unexpectedly fell through: "
+                f"providers={provider_calls}, selections={len(selection_kwargs)}"
+            )
+        assert provider_calls == ["nous"]
+        assert len(selection_kwargs) == 1
+        return
+
+    response = await route
     assert response["candidate"] == fallback_candidate["model"]
     assert provider_calls == ["nous", "openrouter"]
     assert selection_kwargs[0]["excluded_candidate_keys"] == frozenset()
