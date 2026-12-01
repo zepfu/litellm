@@ -3835,6 +3835,193 @@ async def test_candidate_loop_ineligible_falls_through_without_request_local_sta
 
 
 @pytest.mark.asyncio
+async def test_candidate_loop_nous_credential_preflight_uses_eligible_alias_fallback(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = SimpleNamespace(state=SimpleNamespace())
+    alias_routing_state = AliasRoutingStateManager()
+    monkeypatch.setattr(
+        candidate_loop,
+        "alias_routing_state",
+        alias_routing_state,
+    )
+    nous_candidate = {
+        "provider": "nous",
+        "model": "nous/hermes-3",
+        "route_family": "codex_nous_chat_completions_adapter",
+    }
+    fallback_candidate = {
+        "provider": "openrouter",
+        "model": "openrouter/fallback",
+        "route_family": "codex_openrouter_responses_adapter",
+    }
+    selections = [
+        {
+            "candidate": nous_candidate,
+            "lane_key": "nous",
+            "cooldown_key": "nous:hermes-3",
+            "selection_reason": "first_available",
+            "request_mode": "fresh",
+        },
+        {
+            "candidate": fallback_candidate,
+            "lane_key": "openrouter",
+            "cooldown_key": "openrouter:fallback",
+            "selection_reason": "first_available",
+            "skipped": [],
+            "request_mode": "fresh",
+        },
+    ]
+    preflight_error = ProxyException(
+        message="Nous credential preflight failed.",
+        type="invalid_request_error",
+        param="model",
+        code=400,
+    )
+    preflight_error.status_code = 400
+    preflight_error.failure_phase = "credential_file_missing"
+    preflight_error.attempted_provider_call = False
+    preflight_error.provider_cooldown = False
+    preflight_error.provider_attempt_charge = False
+    preflight_error.detail = {
+        "error": {
+            "message": "Nous credential preflight failed.",
+            "type": "invalid_request_error",
+            "code": "nous_credential_preflight",
+            "phase": "credential_file_missing",
+            "attempted_provider_call": False,
+        }
+    }
+    provider_calls: list[str] = []
+    selection_kwargs: list[dict[str, Any]] = []
+    metadata_attempts: list[list[dict[str, Any]]] = []
+    publication_calls: list[dict[str, Any]] = []
+    evidence_calls: list[dict[str, Any]] = []
+
+    async def _select(**kwargs: Any) -> dict[str, Any]:
+        selection_kwargs.append(kwargs)
+        if not selections:
+            raise AssertionError("selection called more than twice")
+        return selections.pop(0)
+
+    async def _perform_candidate(
+        *,
+        candidate: dict[str, Any],
+        candidate_body: dict[str, Any],
+    ) -> object:
+        provider_calls.append(str(candidate.get("provider")))
+        if candidate.get("provider") == "nous":
+            raise preflight_error
+        return {"candidate": candidate["model"], "body": candidate_body}
+
+    async def _no_active_cooldown(_cooldown_key: str) -> tuple[float, str]:
+        return 0.0, "memory"
+
+    async def _set_session_affinity(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def _add_alias_metadata(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        metadata_attempts.append(kwargs["attempts"])
+        return body
+
+    services = SimpleNamespace(
+        select_candidate_fn=_select,
+        perform_candidate_request_fn=_perform_candidate,
+        resolve_cooldown_publication_fn=lambda **kwargs: (
+            publication_calls.append(kwargs)
+            or candidate_loop.CooldownPublicationPlan(
+                memory_keys=("nous:hermes-3",),
+                duration_seconds=60.0,
+                applied_scope="candidate",
+            )
+        ),
+        publish_cooldown_memory_fn=lambda **kwargs: publication_calls.append(kwargs),
+        persist_cooldown_fn=lambda **kwargs: publication_calls.append(kwargs),
+        set_session_affinity_fn=_set_session_affinity,
+        add_alias_metadata_fn=_add_alias_metadata,
+        raise_redispatch_fn=None,
+    )
+
+    monkeypatch.setattr(
+        lpe,
+        "_record_codex_failure_evidence",
+        lambda **kwargs: evidence_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        lpe,
+        "_plan_codex_oauth_account_failover",
+        lambda *_args, **_kwargs: False,
+    )
+
+    response = await candidate_loop.handle_alias_route(
+        services,
+        alias_family="codex_auto_agent",
+        alias_model="basic",
+        request=request,
+        prepared_request_body={"model": "basic", "input": "hello", "stream": False},
+        max_candidate_attempts=2,
+        get_active_cooldown_state_fn=_no_active_cooldown,
+        attempts_metadata_key="codex_auto_agent_attempts",
+        skipped_candidates_metadata_key="codex_auto_agent_skipped_candidates",
+        no_candidate_detail="no candidates",
+        log_label="Codex",
+    )
+
+    assert response["candidate"] == fallback_candidate["model"]
+    assert provider_calls == ["nous", "openrouter"]
+    assert selection_kwargs[0]["excluded_candidate_keys"] == frozenset()
+    assert selection_kwargs[1]["excluded_candidate_keys"] == frozenset(
+        {"nous:hermes-3"}
+    )
+    assert metadata_attempts
+    attempts = metadata_attempts[-1]
+    assert len(attempts) == 2
+    nous_attempt = attempts[0]
+    assert nous_attempt["status"] == "candidate_ineligible_no_cooldown"
+    assert nous_attempt["error_class"] == "candidate_deterministically_ineligible"
+    assert nous_attempt["error_code"] == "nous_credential_preflight"
+    assert nous_attempt["failure_phase"] == "credential_file_missing"
+    assert nous_attempt["attempted_provider_call"] is False
+    assert nous_attempt["provider_cooldown"] is False
+    assert nous_attempt["provider_attempt_charge"] is False
+    assert nous_attempt["provider_attempt_budget_refunded"] is True
+    assert nous_attempt["cooldown_scope"] == "none"
+    assert "cooldown_seconds" not in nous_attempt
+    assert publication_calls == []
+    assert evidence_calls == []
+
+    for status_code, error_code in (
+        (401, "invalid_api_key"),
+        (403, "permission_denied"),
+        (429, "rate_limit_exceeded"),
+    ):
+        provider_error = ProxyException(
+            message="provider rejected the request",
+            type="upstream_error",
+            param="model",
+            code=status_code,
+        )
+        provider_error.status_code = status_code
+        provider_error.failure_phase = "provider_response"
+        provider_error.attempted_provider_call = True
+        provider_error.provider_cooldown = False
+        provider_error.provider_attempt_charge = False
+        provider_error._aawm_provider_returned = True
+        provider_error.detail = {
+            "error": {
+                "type": "upstream_error",
+                "code": error_code,
+                "status": status_code,
+                "message": "provider rejected the request",
+            }
+        }
+        assert not candidate_loop._is_nous_credential_preflight_failure(
+            provider_error,
+            candidate=nous_candidate,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("non_capacity_terminal", [False, True])
 async def test_candidate_loop_capacity_retries_use_one_request_coordinator(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,

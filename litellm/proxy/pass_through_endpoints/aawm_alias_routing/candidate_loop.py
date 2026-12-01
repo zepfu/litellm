@@ -749,6 +749,31 @@ def _store_attempt_failure_state(
     return attempted_provider_call
 
 
+def _is_nous_credential_preflight_failure(
+    exc: Any,
+    *,
+    candidate: Mapping[str, Any],
+) -> bool:
+    """Match the typed local Nous credential rejection without upstream errors."""
+    detail = getattr(exc, "detail", None)
+    error = detail.get("error") if isinstance(detail, Mapping) else None
+    phase = error.get("phase") if isinstance(error, Mapping) else None
+    return bool(
+        str(candidate.get("provider") or "").strip().lower() == "nous"
+        and getattr(exc, "status_code", None) == 400
+        and isinstance(error, Mapping)
+        and error.get("code") == "nous_credential_preflight"
+        and isinstance(phase, str)
+        and phase
+        and len(phase) <= _MAX_ATTEMPT_FAILURE_PHASE_LENGTH
+        and all(character.isalnum() or character in "._-" for character in phase)
+        and getattr(exc, "failure_phase", None) == phase
+        and getattr(exc, "attempted_provider_call", None) is False
+        and getattr(exc, "provider_cooldown", None) is False
+        and getattr(exc, "provider_attempt_charge", None) is False
+    )
+
+
 def _admission_mod():
     """Lazy admission import (safe under module rebinding)."""
     import sys
@@ -3929,6 +3954,8 @@ async def handle_alias_route(  # noqa: PLR0915
                 probe_failure_plan: Optional[CooldownPublicationPlan] = None
                 xai_no_io_selection_skip_reason: Optional[str] = None
                 xai_no_io_selection_reselect_eligible = False
+                nous_preflight_detected = False
+                nous_preflight_reselect_eligible = False
                 skip_after_probe_wait = False
                 alpha_probe_terminal_exc: Optional[HTTPException] = None
                 response: Optional[Response] = None
@@ -5342,6 +5369,33 @@ async def handle_alias_route(  # noqa: PLR0915
                             has_previous_response_id=has_previous_response_id,
                             attempted_provider_call=attempted_provider_call,
                         )
+                        nous_preflight_detected = (
+                            _is_nous_credential_preflight_failure(
+                                probe_failure_exc,
+                                candidate=candidate,
+                            )
+                        )
+                        selection_reason = str(
+                            selection.get("selection_reason") or ""
+                        ).strip().lower()
+                        nous_preflight_reselect_eligible = bool(
+                            is_codex_alias
+                            and nous_preflight_detected
+                            and attempted_provider_call is False
+                            and not selection_provider_egress_reached
+                            and not wire_replay_prohibited
+                            and _genuinely_fresh_dispatch(selection)
+                            and bool(selection_reason)
+                            and selection_reason
+                            not in {
+                                "session_affinity",
+                                "session_owner_pin",
+                                "authenticated_continuation_token_pin",
+                            }
+                            and selection.get("request_mode") == "fresh"
+                            and _accepts_excluded_candidate_keys(select_candidate_fn)
+                            and (replay_safety is None or replay_safety.safe)
+                        )
                         probe_failure_plan = _resolve_failure_plan(
                             resolve_cooldown_publication_fn=resolve_cooldown_publication_fn,
                             record_codex_failure_evidence_fn=_record_codex_failure_evidence,
@@ -5358,6 +5412,9 @@ async def handle_alias_route(  # noqa: PLR0915
                             cooldown_seconds_fn=_get_codex_auto_agent_cooldown_seconds,
                             fresh_codex_auth_error_class=fresh_codex_auth_error_class,
                         )
+                        if nous_preflight_detected:
+                            attempt_record["provider_cooldown"] = False
+                            attempt_record["provider_attempt_charge"] = False
                         xai_no_io_selection_skip_reason = (
                             _xai_no_io_selection_skip_reason(
                                 candidate=candidate,
@@ -6171,6 +6228,8 @@ async def handle_alias_route(  # noqa: PLR0915
                         failure_class=error_class,
                         error_code=attempt_record.get("error_code"),
                     )
+                if nous_preflight_reselect_eligible:
+                    error_class = "candidate_deterministically_ineligible"
                 if wire_replay_prohibited:
                     recovery_decision = _observe_capacity_recovery(
                         failure_exc,
@@ -6298,6 +6357,7 @@ async def handle_alias_route(  # noqa: PLR0915
                     _error_signals._is_codex_auto_agent_candidate_deterministically_ineligible(
                         failure_exc
                     )
+                    or nous_preflight_reselect_eligible
                 )
                 fresh_dispatch = _genuinely_fresh_dispatch(selection)
                 validated_unowned_replay = _validated_unowned_replay(selection)
@@ -6308,6 +6368,7 @@ async def handle_alias_route(  # noqa: PLR0915
                 if (
                     deterministically_ineligible
                     and deterministic_exclusion_eligible
+                    and not nous_preflight_reselect_eligible
                 ):
                     marker_reason = (
                         getattr(failure_exc, "ineligibility_reason", None)
@@ -7281,6 +7342,17 @@ def _resolve_failure_plan(  # noqa: PLR0915
         )
         and not _is_cursor_session_continuation_failure(exc, candidate=candidate)
     ):
+        return CooldownPublicationPlan(
+            memory_keys=(),
+            durable_keys=(),
+            duration_seconds=0.0,
+            applied_scope="none",
+            request_local_action=None,
+            grok_account_quota_exhausted=False,
+            kimi_failure_metadata=None,
+            allow_ttl_shrink=False,
+        )
+    if _is_nous_credential_preflight_failure(exc, candidate=candidate):
         return CooldownPublicationPlan(
             memory_keys=(),
             durable_keys=(),
