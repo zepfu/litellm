@@ -64,6 +64,12 @@ The generic LiteLLM ERROR sink (`AawmErrorLogFileHandler` in
   For Langfuse v2, search intake for `langfuse_upload_batch_id` to identify a
   failed ingestion attempt. The record contains a digest of the SDK event IDs,
   up to five event IDs, the batch size, outcome and observed status codes.
+  `langfuse_upload_trace_digests` contains SHA-256 digests of the UTF-8 bytes of
+  the batch's nonempty trace strings, sorted by trace ID, deduplicated and
+  limited to 15 entries. It omits raw trace and observation IDs. Join directly
+  to `public.session_history` with
+  `encode(digest(trace_id, 'sha256'), 'hex') = ANY($1::text[])`, using the
+  digest array as `$1`.
   Check runtime logs for `accepted_after_failure` with the same batch ID to
   verify that a later SDK retry was accepted. A `terminal_sdk_error` record
   identifies a batch that raised out of the consumer's upload method. It

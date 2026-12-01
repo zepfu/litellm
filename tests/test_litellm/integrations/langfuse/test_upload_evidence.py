@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -14,6 +15,100 @@ from packaging.version import Version
 
 import litellm
 from litellm.integrations.langfuse import langfuse as integration
+
+
+def test_batch_trace_digests_persist_without_raw_trace_ids(tmp_path, monkeypatch):
+    from litellm._logging import AawmErrorLogFileHandler
+    from litellm.integrations.langfuse.upload_evidence import _batch_evidence
+
+    trace_id = str(uuid4())
+    custom_trace_id = "my-unique-existing-trace-id"
+    generation_id = str(uuid4())
+    span_id = str(uuid4())
+    batch = [
+        {
+            "id": str(uuid4()),
+            "type": "trace-create",
+            "body": {"id": trace_id, "input": "private-trace-content"},
+        },
+        {
+            "id": str(uuid4()),
+            "type": "generation-create",
+            "body": {
+                "id": generation_id,
+                "traceId": trace_id,
+                "input": "private-generation-content",
+            },
+        },
+        {
+            "id": str(uuid4()),
+            "type": "span-create",
+            "body": {
+                "id": span_id,
+                "traceId": custom_trace_id,
+                "input": "private-span-content",
+            },
+        },
+    ]
+    evidence = _batch_evidence(batch)
+    assert evidence is not None
+    expected_digest = hashlib.sha256(trace_id.encode("ascii")).hexdigest()
+    expected_digests = [
+        hashlib.sha256(value.encode("utf-8")).hexdigest()
+        for value in sorted((trace_id, custom_trace_id))
+    ]
+    assert evidence["langfuse_upload_trace_digests"] == expected_digests
+    assert evidence["langfuse_upload_event_ids"] == [event["id"] for event in batch]
+    assert expected_digest not in evidence["langfuse_upload_event_ids"]
+
+    other_trace_ids = [
+        f"00000000-0000-4000-8000-{index:012d}" for index in range(16)
+    ]
+    bounded_evidence = _batch_evidence(
+        [
+            {
+                "id": str(uuid4()),
+                "type": "trace-create",
+                "body": {"id": trace_id},
+            }
+            for trace_id in other_trace_ids
+        ]
+    )
+    assert bounded_evidence is not None
+    assert len(bounded_evidence["langfuse_upload_trace_digests"]) == 15
+
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENABLED", "1")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENV", "dev")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_DIR", str(tmp_path))
+    handler = AawmErrorLogFileHandler()
+    record = logging.LogRecord(
+        name="langfuse",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="Langfuse ingestion attempt failed",
+        args=(),
+        exc_info=None,
+    )
+    for field, value in evidence.items():
+        setattr(record, field, value)
+    try:
+        handler.emit(record)
+        handler.flush()
+    finally:
+        handler.close()
+
+    persisted_line = (tmp_path / "dev-error.jsonl").read_text()
+    context = json.loads(persisted_line)["context"]
+    assert context["langfuse_upload_trace_digests"] == expected_digests
+    assert context["langfuse_upload_event_ids"] == [event["id"] for event in batch]
+    assert trace_id not in persisted_line
+    assert custom_trace_id not in persisted_line
+    assert generation_id not in persisted_line
+    assert span_id not in persisted_line
+    assert "private-trace-content" not in persisted_line
+    assert "private-generation-content" not in persisted_line
+    assert "private-span-content" not in persisted_line
 
 
 def test_pending_ingestion_backlog_sample_is_persisted_and_throttled(

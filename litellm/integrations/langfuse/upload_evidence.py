@@ -18,6 +18,7 @@ _event_id = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-
 _INGESTION_BACKLOG_MIN_AGE_SECONDS = 60
 _INGESTION_BACKLOG_SAMPLE_INTERVAL_SECONDS = 60
 _INGESTION_BACKLOG_VALUE_MAX = 2_147_483_647
+_UPLOAD_TRACE_DIGEST_LIMIT = 15  # Langfuse SDK v2's default flush_at.
 
 
 def _timestamp_epoch(value: Any) -> float | None:
@@ -129,6 +130,19 @@ def _observe_pending_ingestion_backlog(manager: Any) -> None:
         pass
 
 
+def _event_trace_id(event: dict[str, Any]) -> str | None:
+    body = event.get("body")
+    if not isinstance(body, dict):
+        return None
+    if event.get("type") == "trace-create":
+        trace_id = body.get("id")
+    else:
+        trace_id = body.get("traceId")
+    if not isinstance(trace_id, str) or not trace_id:
+        return None
+    return trace_id
+
+
 def _batch_evidence(batch: list[dict[str, Any]]) -> dict[str, Any] | None:
     event_ids = [
         event_id
@@ -137,10 +151,19 @@ def _batch_evidence(batch: list[dict[str, Any]]) -> dict[str, Any] | None:
     ]
     if not event_ids:
         return None
+    trace_ids = {
+        trace_id
+        for event in batch
+        if isinstance(event, dict) and (trace_id := _event_trace_id(event)) is not None
+    }
     return {
         "langfuse_upload_batch_id": hashlib.sha256(",".join(sorted(event_ids)).encode("ascii")).hexdigest(),
         "langfuse_upload_batch_size": len(batch),
         "langfuse_upload_event_ids": event_ids[:5],
+        "langfuse_upload_trace_digests": [
+            hashlib.sha256(trace_id.encode("utf-8")).hexdigest()
+            for trace_id in sorted(trace_ids)[:_UPLOAD_TRACE_DIGEST_LIMIT]
+        ],
     }
 
 
