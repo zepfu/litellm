@@ -86,6 +86,9 @@ from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.provider_call_led
     is_openai_capacity_recovery_safe,
     is_openai_wire_replay_prohibited,
 )
+from litellm.secret_managers.grok_native_version_contract import (
+    GrokNativeVersionPreflightError,
+)
 from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.capacity_recovery import (
     CapacityRecoveryAction,
     CapacityRecoveryDecision,
@@ -779,32 +782,14 @@ def _is_grok_native_version_preflight_failure(
     *,
     candidate: Mapping[str, Any],
 ) -> bool:
-    """Mark and match this typed preflight only on the native Grok route."""
+    """Match the request-local preflight signal only on the native Grok route."""
     if (
         str(candidate.get("provider") or "").strip().lower() != "xai"
         or str(candidate.get("route_family") or "").strip().lower()
         != "codex_grok_native_responses_adapter"
     ):
         return False
-    from litellm.secret_managers.grok_native_version_contract import (
-        GrokNativeVersionError,
-    )
-
-    if not _exception_chain_contains_type(exc, GrokNativeVersionError):
-        return False
-    for name, value in (
-        ("code", "grok_native_version_preflight"),
-        ("failure_phase", "grok_native_version_preflight"),
-        ("status_code", 503),
-        ("attempted_provider_call", False),
-        ("provider_cooldown", False),
-        ("provider_attempt_charge", False),
-    ):
-        try:
-            setattr(exc, name, value)
-        except Exception:
-            return False
-    return True
+    return isinstance(exc, GrokNativeVersionPreflightError)
 
 
 def _admission_mod():
@@ -4722,10 +4707,6 @@ async def handle_alias_route(  # noqa: PLR0915
                                     candidate_body=candidate_body,
                                 )
                             except BaseException as caught_exc:
-                                _is_grok_native_version_preflight_failure(
-                                    caught_exc,
-                                    candidate=candidate,
-                                )
                                 perform_exc = caught_exc
                                 if (
                                     isinstance(caught_exc, Exception)
@@ -4838,6 +4819,11 @@ async def handle_alias_route(  # noqa: PLR0915
                                     )
                                 elif candidate_is_openai and request_ledger is not None:
                                     attempted_provider_call = bool(ordinals)
+                                elif isinstance(
+                                    perform_exc,
+                                    GrokNativeVersionPreflightError,
+                                ):
+                                    attempted_provider_call = False
                                 elif perform_exc is None:
                                     attempted_provider_call = True
                                 else:

@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import AsyncMock
 
 from fastapi import HTTPException
 import pytest
@@ -1413,9 +1414,15 @@ async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
 ) -> None:
     from litellm.secret_managers.grok_native_version_contract import (
         GrokNativeVersionError,
+        GrokNativeVersionPreflightError,
     )
 
-    request = SimpleNamespace(state=SimpleNamespace())
+    request = Request(
+        _starlette_request().scope,
+        receive=AsyncMock(
+            return_value={"type": "http.request", "body": b"", "more_body": False}
+        ),
+    )
     preflight_error = GrokNativeVersionError("version cache entry is stale")
     native_candidate = {
         "provider": "xai",
@@ -1450,14 +1457,10 @@ async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
             }
         )
     provider_attempts: list[str] = []
-    grok_egress_calls: list[str] = []
     metadata_attempts: list[list[dict[str, Any]]] = []
+    preflight_wrappers: list[GrokNativeVersionPreflightError] = []
 
-    async def _resolve_grok_version() -> str:
-        raise preflight_error
-
-    async def _select(**kwargs: Any) -> dict[str, Any]:
-        del kwargs
+    async def _select(**_kwargs: Any) -> dict[str, Any]:
         if not selections:
             raise AssertionError("unexpected second candidate selection")
         return selections.pop(0)
@@ -1469,8 +1472,16 @@ async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
     ) -> object:
         provider_attempts.append(str(candidate.get("provider")))
         if candidate.get("provider") == "xai":
-            await _resolve_grok_version()
-            grok_egress_calls.append(str(candidate.get("model")))
+            try:
+                return await codex_candidate_calls._perform_codex_auto_agent_grok_native_responses_request(
+                    endpoint="/v1/responses",
+                    request=request,
+                    user_api_key_dict=None,
+                    request_body=candidate_body,
+                )
+            except GrokNativeVersionPreflightError as exc:
+                preflight_wrappers.append(exc)
+                raise
         return {"candidate": candidate["model"], "body": candidate_body}
 
     async def _no_active_cooldown(_key: str) -> tuple[float, str]:
@@ -1486,6 +1497,18 @@ async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
     def _unexpected_failure_side_effect(**_kwargs: Any) -> None:
         raise AssertionError("local Grok preflight must not publish failure state")
 
+    monkeypatch.setattr(
+        lpe.BaseOpenAIPassThroughHandler,
+        "_prepare_openai_grok_native_oauth_context",
+        AsyncMock(side_effect=preflight_error),
+    )
+    monkeypatch.setattr(
+        lpe,
+        "pass_through_request",
+        AsyncMock(
+            side_effect=AssertionError("Grok preflight must stop before egress")
+        ),
+    )
     services = SimpleNamespace(
         select_candidate_fn=_select,
         perform_candidate_request_fn=_perform_candidate,
@@ -1538,25 +1561,59 @@ async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
     if should_fallback:
         response = await route
         assert response["candidate"] == fallback_candidate["model"]
-        assert provider_attempts == ["xai", "openai"]
     else:
         with pytest.raises(HTTPException) as exc_info:
             await route
         assert exc_info.value.status_code == 503
-        assert provider_attempts == ["xai"]
-    assert grok_egress_calls == []
-    assert metadata_attempts
+    assert provider_attempts == (["xai", "openai"] if should_fallback else ["xai"])
+    assert (
+        type(preflight_wrappers[0]) is GrokNativeVersionPreflightError,
+        preflight_wrappers[0] is not preflight_error,
+        preflight_wrappers[0].__cause__ is preflight_error,
+        not any(
+            hasattr(preflight_error, name)
+            for name in (
+                "code",
+                "failure_phase",
+                "status_code",
+                "attempted_provider_call",
+                "provider_cooldown",
+                "provider_attempt_charge",
+            )
+        ),
+    ) == (True, True, True, True)
+    lpe.pass_through_request.assert_not_awaited()
     attempt = metadata_attempts[-1][0]
-    assert attempt["error_class"] == "candidate_unavailable"
-    assert attempt["error_code"] == "grok_native_version_preflight"
-    assert attempt["failure_phase"] == "grok_native_version_preflight"
-    assert attempt["attempted_provider_call"] is False
-    assert attempt["provider_attempt_budget_refunded"] is True
-    assert attempt["provider_cooldown"] is False
-    assert attempt["provider_attempt_charge"] is False
-    assert attempt["cooldown_scope"] == "none"
-    assert attempt["skip_reason"] == "grok_native_version_preflight"
-    assert "cooldown_seconds" not in attempt
+    assert (
+        {
+            key: attempt.get(key)
+            for key in (
+                "error_class",
+                "error_code",
+                "failure_phase",
+                "attempted_provider_call",
+                "provider_attempt_budget_refunded",
+                "provider_cooldown",
+                "provider_attempt_charge",
+                "cooldown_scope",
+                "skip_reason",
+            )
+        },
+        "cooldown_seconds" in attempt,
+    ) == (
+        {
+            "error_class": "candidate_unavailable",
+            "error_code": "grok_native_version_preflight",
+            "failure_phase": "grok_native_version_preflight",
+            "attempted_provider_call": False,
+            "provider_attempt_budget_refunded": True,
+            "provider_cooldown": False,
+            "provider_attempt_charge": False,
+            "cooldown_scope": "none",
+            "skip_reason": "grok_native_version_preflight",
+        },
+        False,
+    )
 
 
 def _session_owner_no_redis_seam() -> SimpleNamespace:

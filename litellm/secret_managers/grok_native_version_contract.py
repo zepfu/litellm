@@ -91,6 +91,17 @@ class GrokNativeVersionError(Exception):
     """
 
 
+class GrokNativeVersionPreflightError(Exception):
+    """Request-local adapter signal wrapping a shared version-cache failure."""
+
+    code = "grok_native_version_preflight"
+    failure_phase = "grok_native_version_preflight"
+    status_code = 503
+    attempted_provider_call = False
+    provider_cooldown = False
+    provider_attempt_charge = False
+
+
 @dataclasses.dataclass(frozen=True)
 class GrokNativeVersionRecord:
     """Validated, immutable snapshot of the Grok CLI version cache."""

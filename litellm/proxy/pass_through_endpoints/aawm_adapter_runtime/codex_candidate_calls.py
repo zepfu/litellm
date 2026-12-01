@@ -9131,6 +9131,11 @@ async def _perform_codex_auto_agent_grok_native_responses_request(
     user_api_key_dict: Any,
     request_body: dict[str, Any],
 ) -> Response:
+    from litellm.secret_managers.grok_native_version_contract import (
+        GrokNativeVersionError,
+        GrokNativeVersionPreflightError,
+    )
+
     canonical_request_body = copy.deepcopy(request_body)
     _refine_codex_collaboration_wait_timeout_schema(
         canonical_request_body,
@@ -9178,6 +9183,10 @@ async def _perform_codex_auto_agent_grok_native_responses_request(
             request_body=adapted_request_body,
             extra_headers={},
         )
+    except GrokNativeVersionError as exc:
+        raise GrokNativeVersionPreflightError(
+            "Grok native version preflight failed"
+        ) from exc
     except Exception as exc:
         if _grok_native_candidate_unavailable_detail(exc) is not None:
             _raise_grok_native_auto_agent_candidate_unavailable(exc)
