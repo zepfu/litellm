@@ -22,7 +22,7 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import FunctionType, MethodType
-from typing import TYPE_CHECKING, Any, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 
 import litellm
 from litellm._logging import verbose_aawm_route_logger
@@ -2500,6 +2500,8 @@ _HOST_FUNCTION_NAMES = (
     # D1-574 OpenCode direct 429
     "_maybe_raise_opencode_zen_direct_rate_limit",
     "_opencode_zen_direct_stream_terminal_error",
+    "_record_opencode_zen_direct_stream_failure_rollup",
+    "_terminalize_opencode_zen_direct_sse",
     "_opencode_zen_alias_stream_error",
     "_OPENCODE_ZEN_DIRECT_PEEK_MAX_BYTES",
     # CFG-004 encrypted reasoning detection
@@ -11195,6 +11197,75 @@ def _opencode_zen_direct_stream_terminal_error(exc: Exception) -> Optional[str]:
     return "event: response.failed\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n"
 
 
+def _record_opencode_zen_direct_stream_failure_rollup(
+    rollup_kwargs: dict[str, Any],
+    exc: BaseException,
+) -> None:
+    """Record one failed direct-Zen stream turn from the shared classifier."""
+    if not isinstance(exc, Exception):
+        return
+    from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
+        _extract_opencode_zen_failure,
+    )
+    from litellm.proxy.pass_through_endpoints.streaming_handler import (
+        PassThroughStreamingHandler,
+    )
+
+    failure = _extract_opencode_zen_failure(exc)
+    PassThroughStreamingHandler._record_post_first_byte_stream_terminal_rollup(
+        success_handler_kwargs=rollup_kwargs,
+        failure_context={
+            "failure_kind": failure.class_name,
+            "error_class": failure.error_class,
+            "status_code": failure.public_status_code,
+            "stream_failure_stage": "stream_interrupted_after_first_byte",
+        },
+        exc=exc,
+    )
+
+
+async def _terminalize_opencode_zen_direct_sse(
+    responses_iterator: Any,
+    *,
+    on_complete: Optional[Callable[[], None]] = None,
+    rollup_kwargs: Optional[dict[str, Any]] = None,
+    request_body: Optional[dict[str, Any]] = None,
+) -> Any:
+    """Own direct Zen post-first failure: one failed event, one [DONE], one rollup.
+
+    The inner iterator re-raises. Pre-first exceptions stay ordinary errors so
+    the route peek can raise a bounded HTTP failure instead of a 200 stream.
+    """
+    emitted = False
+    completed = False
+    terminalized = False
+    try:
+        async for chunk in _responses_sse_from_iterator(
+            responses_iterator,
+            on_complete=on_complete,
+            request_body=request_body,
+            terminalize_errors=True,
+        ):
+            emitted = True
+            if isinstance(chunk, str) and chunk.startswith("event: response.completed"):
+                completed = True
+            yield chunk
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if not emitted:
+            raise
+        if terminalized or completed:
+            return
+        terminalized = True
+        failed = _opencode_zen_direct_stream_terminal_error(exc)
+        if failed:
+            yield failed
+        yield "data: [DONE]\n\n"
+        if isinstance(rollup_kwargs, dict):
+            _record_opencode_zen_direct_stream_failure_rollup(rollup_kwargs, exc)
+
+
 def _opencode_zen_alias_stream_error(exc: Exception) -> Optional[str]:
     """Preserve provider attribution while alias streams reach retry logic."""
     setattr(exc, "attempted_provider_call", True)
@@ -11571,44 +11642,39 @@ async def _handle_codex_opencode_zen_adapter_route(
             LiteLLMCompletionStreamingIterator,
         )
 
-        stream_response = StreamingResponse(
-            _responses_sse_from_iterator(
-                LiteLLMCompletionStreamingIterator(
-                    model=adapter_model,
-                    litellm_custom_stream_wrapper=completion_response,
-                    request_input=request_input,
-                    responses_api_request=responses_api_request,
-                    custom_llm_provider=litellm.LlmProviders.OPENAI.value,
-                    litellm_metadata=litellm_metadata,
+        streaming_iterator = LiteLLMCompletionStreamingIterator(
+            model=adapter_model,
+            litellm_custom_stream_wrapper=completion_response,
+            request_input=request_input,
+            responses_api_request=responses_api_request,
+            custom_llm_provider=litellm.LlmProviders.OPENAI.value,
+            litellm_metadata=litellm_metadata,
+        )
+        if use_alias_candidate_probe:
+            return StreamingResponse(
+                _responses_sse_from_iterator(
+                    streaming_iterator,
+                    on_complete=lambda: _record_adapted_completed_route_rollup_turn(
+                        rollup_kwargs,
+                        adapter_label="OpenCode Zen",
+                    ),
+                    on_stream_error=_opencode_zen_alias_stream_error,
                 ),
+                media_type="text/event-stream",
+            )
+        stream_response = StreamingResponse(
+            _terminalize_opencode_zen_direct_sse(
+                streaming_iterator,
                 on_complete=lambda: _record_adapted_completed_route_rollup_turn(
                     rollup_kwargs,
                     adapter_label="OpenCode Zen",
                 ),
-                on_stream_error=(
-                    _opencode_zen_alias_stream_error
-                    if use_alias_candidate_probe
-                    else _opencode_zen_direct_stream_terminal_error
+                rollup_kwargs=rollup_kwargs,
+                request_body=(
+                    request_body if isinstance(request_body, dict) else None
                 ),
             ),
             media_type="text/event-stream",
-        )
-        if use_alias_candidate_probe:
-            return stream_response
-        stream_response = _bind_responses_stream_timeout_terminalizer(
-            stream_response,
-            adapter_model=adapter_model,
-            adapter_label="OpenCode Zen",
-            provider="opencode_zen",
-            intake_context=_build_malformed_tool_call_intake_context(
-                request,
-                request_body,
-                adapter="codex_opencode_zen_completion_adapter",
-                upstream_url=target_url,
-                provider="opencode_zen",
-            ),
-            rollup_kwargs=rollup_kwargs,
-            stream_error_callback=_opencode_zen_direct_stream_terminal_error,
         )
         # D1-574: peek for pre-first-byte streaming failures
         try:

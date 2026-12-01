@@ -647,6 +647,7 @@ async def _responses_sse_from_iterator(  # noqa: PLR0915
     on_stream_error: Optional[Callable[[Exception], Optional[str]]] = None,
     *,
     request_body: Optional[dict[str, Any]] = None,
+    terminalize_errors: Optional[bool] = None,
 ) -> Any:
     has_emitted = False
     has_terminal = False
@@ -771,10 +772,14 @@ async def _responses_sse_from_iterator(  # noqa: PLR0915
         yield "data: [DONE]\n\n"
     except Exception as stream_exc:
         if not has_emitted:
-            if on_stream_error is not None:
+            if on_stream_error is not None and terminalize_errors is not True:
                 # Alias streams use this hook to preserve provider attribution;
                 # the original exception still reaches candidate retry logic.
                 on_stream_error(stream_exc)
+            raise
+        if terminalize_errors is True:
+            # Direct Zen owns terminalization outside this iterator. Re-raise
+            # so one outer wrapper emits response.failed, [DONE], and rollup.
             raise
         if on_stream_error is not None:
             terminal_event = on_stream_error(stream_exc)
