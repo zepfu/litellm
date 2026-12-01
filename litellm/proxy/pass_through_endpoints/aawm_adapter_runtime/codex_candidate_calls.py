@@ -2494,6 +2494,9 @@ _HOST_FUNCTION_NAMES = (
     "_consume_opencode_zen_tools_mode_header",
     "_build_opencode_zen_completion_call_kwargs",
     "_perform_opencode_zen_completion_call",
+    "_build_opencode_zen_streaming_iterator",
+    "_return_opencode_zen_alias_stream_after_first_event",
+    "_build_opencode_zen_direct_stream_response",
     "_prepare_opencode_zen_direct_observability_metadata",
     "_prepare_opencode_zen_known_free_logging",
     "_opencode_zen_callback_headers",
@@ -11496,6 +11499,82 @@ async def _perform_opencode_zen_completion_call(
     return await litellm.acompletion(**completion_call_kwargs)
 
 
+def _build_opencode_zen_streaming_iterator(
+    *,
+    adapter_model: str,
+    completion_response: Any,
+    request_input: Any,
+    responses_api_request: Any,
+    litellm_metadata: Any,
+) -> Any:
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    return LiteLLMCompletionStreamingIterator(
+        model=adapter_model,
+        litellm_custom_stream_wrapper=completion_response,
+        request_input=request_input,
+        responses_api_request=responses_api_request,
+        custom_llm_provider=litellm.LlmProviders.OPENAI.value,
+        litellm_metadata=litellm_metadata,
+    )
+
+
+async def _return_opencode_zen_alias_stream_after_first_event(
+    *,
+    streaming_iterator: Any,
+    completion_response: Any,
+    completion_call_kwargs: dict[str, Any],
+    rollup_kwargs: dict[str, Any],
+) -> StreamingResponse:
+    """OC-009: peek one event before the candidate loop can commit."""
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.opencode_zen_alias_stream import (
+        commit_opencode_zen_alias_stream_after_first_event,
+    )
+
+    alias_stream = StreamingResponse(
+        _responses_sse_from_iterator(
+            streaming_iterator,
+            on_complete=lambda: _record_adapted_completed_route_rollup_turn(
+                rollup_kwargs,
+                adapter_label="OpenCode Zen",
+            ),
+            on_stream_error=_opencode_zen_alias_stream_error,
+        ),
+        media_type="text/event-stream",
+    )
+    return await commit_opencode_zen_alias_stream_after_first_event(
+        alias_stream,
+        completion_response=completion_response,
+        shared_session=completion_call_kwargs.get("shared_session"),
+        max_bytes=_OPENCODE_ZEN_DIRECT_PEEK_MAX_BYTES,
+    )
+
+
+def _build_opencode_zen_direct_stream_response(
+    *,
+    streaming_iterator: Any,
+    rollup_kwargs: dict[str, Any],
+    request_body: Any,
+) -> StreamingResponse:
+    """OC-014: one outer terminalizer owns post-first direct failure emission."""
+    return StreamingResponse(
+        _terminalize_opencode_zen_direct_sse(
+            streaming_iterator,
+            on_complete=lambda: _record_adapted_completed_route_rollup_turn(
+                rollup_kwargs,
+                adapter_label="OpenCode Zen",
+            ),
+            rollup_kwargs=rollup_kwargs,
+            request_body=(
+                request_body if isinstance(request_body, dict) else None
+            ),
+        ),
+        media_type="text/event-stream",
+    )
+
+
 async def _handle_codex_opencode_zen_adapter_route(
     *,
     endpoint: str,
@@ -11638,55 +11717,24 @@ async def _handle_codex_opencode_zen_adapter_route(
         if isinstance(_hidden, dict):
             _hidden["response_cost"] = 0.0
     if bool(request_body.get("stream")):
-        from litellm.responses.litellm_completion_transformation.streaming_iterator import (
-            LiteLLMCompletionStreamingIterator,
-        )
-
-        streaming_iterator = LiteLLMCompletionStreamingIterator(
-            model=adapter_model,
-            litellm_custom_stream_wrapper=completion_response,
+        streaming_iterator = _build_opencode_zen_streaming_iterator(
+            adapter_model=adapter_model,
+            completion_response=completion_response,
             request_input=request_input,
             responses_api_request=responses_api_request,
-            custom_llm_provider=litellm.LlmProviders.OPENAI.value,
             litellm_metadata=litellm_metadata,
         )
         if use_alias_candidate_probe:
-            # OC-009: peek one Responses event before the candidate loop can
-            # commit. Pre-first failure raises; a valid event defers promotion.
-            from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.opencode_zen_alias_stream import (
-                commit_opencode_zen_alias_stream_after_first_event,
-            )
-
-            alias_stream = StreamingResponse(
-                _responses_sse_from_iterator(
-                    streaming_iterator,
-                    on_complete=lambda: _record_adapted_completed_route_rollup_turn(
-                        rollup_kwargs,
-                        adapter_label="OpenCode Zen",
-                    ),
-                    on_stream_error=_opencode_zen_alias_stream_error,
-                ),
-                media_type="text/event-stream",
-            )
-            return await commit_opencode_zen_alias_stream_after_first_event(
-                alias_stream,
+            return await _return_opencode_zen_alias_stream_after_first_event(
+                streaming_iterator=streaming_iterator,
                 completion_response=completion_response,
-                shared_session=completion_call_kwargs.get("shared_session"),
-                max_bytes=_OPENCODE_ZEN_DIRECT_PEEK_MAX_BYTES,
-            )
-        stream_response = StreamingResponse(
-            _terminalize_opencode_zen_direct_sse(
-                streaming_iterator,
-                on_complete=lambda: _record_adapted_completed_route_rollup_turn(
-                    rollup_kwargs,
-                    adapter_label="OpenCode Zen",
-                ),
+                completion_call_kwargs=completion_call_kwargs,
                 rollup_kwargs=rollup_kwargs,
-                request_body=(
-                    request_body if isinstance(request_body, dict) else None
-                ),
-            ),
-            media_type="text/event-stream",
+            )
+        stream_response = _build_opencode_zen_direct_stream_response(
+            streaming_iterator=streaming_iterator,
+            rollup_kwargs=rollup_kwargs,
+            request_body=request_body,
         )
         # D1-574: peek for pre-first-byte streaming failures
         try:
