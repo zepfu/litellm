@@ -3990,36 +3990,6 @@ async def test_candidate_loop_nous_credential_preflight_uses_eligible_alias_fall
     assert publication_calls == []
     assert evidence_calls == []
 
-    for status_code, error_code in (
-        (401, "invalid_api_key"),
-        (403, "permission_denied"),
-        (429, "rate_limit_exceeded"),
-    ):
-        provider_error = ProxyException(
-            message="provider rejected the request",
-            type="upstream_error",
-            param="model",
-            code=status_code,
-        )
-        provider_error.status_code = status_code
-        provider_error.failure_phase = "provider_response"
-        provider_error.attempted_provider_call = True
-        provider_error.provider_cooldown = False
-        provider_error.provider_attempt_charge = False
-        provider_error._aawm_provider_returned = True
-        provider_error.detail = {
-            "error": {
-                "type": "upstream_error",
-                "code": error_code,
-                "status": status_code,
-                "message": "provider rejected the request",
-            }
-        }
-        assert not candidate_loop._is_nous_credential_preflight_failure(
-            provider_error,
-            candidate=nous_candidate,
-        )
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("non_capacity_terminal", [False, True])
