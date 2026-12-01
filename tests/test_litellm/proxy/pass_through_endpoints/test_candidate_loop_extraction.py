@@ -1390,6 +1390,175 @@ async def test_candidate_loop_native_xai_admission_denial_continues_to_managed(
     assert exclusion_calls[0]["candidate"] is native
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_item_reference", "should_fallback"),
+    [
+        pytest.param(
+            False,
+            True,
+            id="fresh-safe-fallback",
+        ),
+        pytest.param(
+            True,
+            False,
+            id="unsafe-replay-stays-terminal",
+        ),
+    ],
+)
+async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_item_reference: bool,
+    should_fallback: bool,
+) -> None:
+    from litellm.secret_managers.grok_native_version_contract import (
+        GrokNativeVersionError,
+    )
+
+    request = SimpleNamespace(state=SimpleNamespace())
+    preflight_error = GrokNativeVersionError("version cache entry is stale")
+    native_candidate = {
+        "provider": "xai",
+        "model": "xai/grok-4.7",
+        "route_family": "codex_grok_native_responses_adapter",
+    }
+    fallback_candidate = {
+        "provider": "openai",
+        "model": "gpt-6.2-astra",
+        "route_family": "codex_responses",
+    }
+    selections = [
+        {
+            "candidate": native_candidate,
+            "lane_key": "grok-native",
+            "cooldown_key": "xai:grok-4.7",
+            "selection_reason": "first_available",
+            "request_mode": "fresh",
+            "has_account_bound_state": False,
+            "in_flight_session": False,
+        },
+    ]
+    if should_fallback:
+        selections.append(
+            {
+                "candidate": fallback_candidate,
+                "lane_key": "openai",
+                "cooldown_key": "openai:gpt-6.2-astra",
+                "selection_reason": "first_available",
+                "request_mode": "fresh",
+                "skipped": [],
+            }
+        )
+    provider_attempts: list[str] = []
+    grok_egress_calls: list[str] = []
+    metadata_attempts: list[list[dict[str, Any]]] = []
+
+    async def _resolve_grok_version() -> str:
+        raise preflight_error
+
+    async def _select(**kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        if not selections:
+            raise AssertionError("unexpected second candidate selection")
+        return selections.pop(0)
+
+    async def _perform_candidate(
+        *,
+        candidate: dict[str, Any],
+        candidate_body: dict[str, Any],
+    ) -> object:
+        provider_attempts.append(str(candidate.get("provider")))
+        if candidate.get("provider") == "xai":
+            await _resolve_grok_version()
+            grok_egress_calls.append(str(candidate.get("model")))
+        return {"candidate": candidate["model"], "body": candidate_body}
+
+    async def _no_active_cooldown(_key: str) -> tuple[float, str]:
+        return 0.0, "memory"
+
+    async def _set_session_affinity(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def _add_alias_metadata(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        metadata_attempts.append(kwargs["attempts"])
+        return body
+
+    def _unexpected_failure_side_effect(**_kwargs: Any) -> None:
+        raise AssertionError("local Grok preflight must not publish failure state")
+
+    services = SimpleNamespace(
+        select_candidate_fn=_select,
+        perform_candidate_request_fn=_perform_candidate,
+        resolve_cooldown_publication_fn=_unexpected_failure_side_effect,
+        publish_cooldown_memory_fn=_unexpected_failure_side_effect,
+        persist_cooldown_fn=_unexpected_failure_side_effect,
+        set_session_affinity_fn=_set_session_affinity,
+        add_alias_metadata_fn=_add_alias_metadata,
+        raise_redispatch_fn=None,
+    )
+    monkeypatch.setattr(
+        lpe,
+        "_record_codex_failure_evidence",
+        _unexpected_failure_side_effect,
+    )
+    monkeypatch.setattr(
+        lpe,
+        "_plan_codex_oauth_account_failover",
+        lambda *_args, **_kwargs: False,
+    )
+
+    prepared_request_body: dict[str, Any] = {
+        "model": "expert",
+        "input": "hello",
+        "stream": False,
+    }
+    if provider_item_reference:
+        prepared_request_body["input"] = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": "hello",
+                "provider_item_id": "resp_provider_item",
+            }
+        ]
+    route = candidate_loop.handle_alias_route(
+        services,
+        alias_family="codex_auto_agent",
+        alias_model="expert",
+        request=request,
+        prepared_request_body=prepared_request_body,
+        max_candidate_attempts=2,
+        get_active_cooldown_state_fn=_no_active_cooldown,
+        attempts_metadata_key="codex_auto_agent_attempts",
+        skipped_candidates_metadata_key="codex_auto_agent_skipped_candidates",
+        no_candidate_detail="no candidates",
+        log_label="Codex",
+    )
+
+    if should_fallback:
+        response = await route
+        assert response["candidate"] == fallback_candidate["model"]
+        assert provider_attempts == ["xai", "openai"]
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            await route
+        assert exc_info.value.status_code == 503
+        assert provider_attempts == ["xai"]
+    assert grok_egress_calls == []
+    assert metadata_attempts
+    attempt = metadata_attempts[-1][0]
+    assert attempt["error_class"] == "candidate_unavailable"
+    assert attempt["error_code"] == "grok_native_version_preflight"
+    assert attempt["failure_phase"] == "grok_native_version_preflight"
+    assert attempt["attempted_provider_call"] is False
+    assert attempt["provider_attempt_budget_refunded"] is True
+    assert attempt["provider_cooldown"] is False
+    assert attempt["provider_attempt_charge"] is False
+    assert attempt["cooldown_scope"] == "none"
+    assert attempt["skip_reason"] == "grok_native_version_preflight"
+    assert "cooldown_seconds" not in attempt
+
+
 def _session_owner_no_redis_seam() -> SimpleNamespace:
     async def _owner_guard(**_kwargs: Any) -> object:
         return SimpleNamespace(

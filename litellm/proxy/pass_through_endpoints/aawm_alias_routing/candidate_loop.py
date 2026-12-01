@@ -774,6 +774,39 @@ def _is_nous_credential_preflight_failure(
     )
 
 
+def _is_grok_native_version_preflight_failure(
+    exc: Any,
+    *,
+    candidate: Mapping[str, Any],
+) -> bool:
+    """Mark and match this typed preflight only on the native Grok route."""
+    if (
+        str(candidate.get("provider") or "").strip().lower() != "xai"
+        or str(candidate.get("route_family") or "").strip().lower()
+        != "codex_grok_native_responses_adapter"
+    ):
+        return False
+    from litellm.secret_managers.grok_native_version_contract import (
+        GrokNativeVersionError,
+    )
+
+    if not _exception_chain_contains_type(exc, GrokNativeVersionError):
+        return False
+    for name, value in (
+        ("code", "grok_native_version_preflight"),
+        ("failure_phase", "grok_native_version_preflight"),
+        ("status_code", 503),
+        ("attempted_provider_call", False),
+        ("provider_cooldown", False),
+        ("provider_attempt_charge", False),
+    ):
+        try:
+            setattr(exc, name, value)
+        except Exception:
+            return False
+    return True
+
+
 def _admission_mod():
     """Lazy admission import (safe under module rebinding)."""
     import sys
@@ -1861,6 +1894,14 @@ async def handle_alias_route(  # noqa: PLR0915
     ) -> Optional[str]:
         if (
             not attempted_provider_call
+            and _is_grok_native_version_preflight_failure(
+                exc,
+                candidate=candidate or {},
+            )
+        ):
+            return "candidate_unavailable"
+        if (
+            not attempted_provider_call
             and _is_managed_xai_oauth_candidate(candidate)
             and _exception_chain_contains_type(
                 exc,
@@ -2106,6 +2147,36 @@ async def handle_alias_route(  # noqa: PLR0915
             and not bool(selection.get("in_flight_session"))
         )
 
+    def _fresh_preflight_reselect_eligible(
+        *,
+        detected: bool,
+        attempted_provider_call: bool,
+        selection_provider_egress_reached: bool,
+        wire_replay_prohibited: bool,
+        selection: Mapping[str, Any],
+    ) -> bool:
+        selection_reason = str(
+            selection.get("selection_reason") or ""
+        ).strip().lower()
+        return bool(
+            is_codex_alias
+            and detected
+            and attempted_provider_call is False
+            and not selection_provider_egress_reached
+            and not wire_replay_prohibited
+            and _genuinely_fresh_dispatch(selection)
+            and bool(selection_reason)
+            and selection_reason
+            not in {
+                "session_affinity",
+                "session_owner_pin",
+                "authenticated_continuation_token_pin",
+            }
+            and selection.get("request_mode") == "fresh"
+            and _accepts_excluded_candidate_keys(select_candidate_fn)
+            and account_failover_replay_safe
+        )
+
     async def _read_native_openai_responses_owner_snapshot(
         *,
         candidate: Mapping[str, Any],
@@ -2253,6 +2324,11 @@ async def handle_alias_route(  # noqa: PLR0915
             or attempted_provider_call
         ):
             return None
+        if _is_grok_native_version_preflight_failure(
+            exc,
+            candidate=candidate,
+        ):
+            return "grok_native_version_preflight"
         if _error_signals._is_codex_auto_agent_candidate_deterministically_ineligible(
             exc
         ):
@@ -3954,6 +4030,8 @@ async def handle_alias_route(  # noqa: PLR0915
                 probe_failure_plan: Optional[CooldownPublicationPlan] = None
                 xai_no_io_selection_skip_reason: Optional[str] = None
                 xai_no_io_selection_reselect_eligible = False
+                grok_native_version_preflight_detected = False
+                grok_native_version_preflight_reselect_eligible = False
                 nous_preflight_detected = False
                 nous_preflight_reselect_eligible = False
                 skip_after_probe_wait = False
@@ -4644,6 +4722,10 @@ async def handle_alias_route(  # noqa: PLR0915
                                     candidate_body=candidate_body,
                                 )
                             except BaseException as caught_exc:
+                                _is_grok_native_version_preflight_failure(
+                                    caught_exc,
+                                    candidate=candidate,
+                                )
                                 perform_exc = caught_exc
                                 if (
                                     isinstance(caught_exc, Exception)
@@ -5375,26 +5457,33 @@ async def handle_alias_route(  # noqa: PLR0915
                                 candidate=candidate,
                             )
                         )
-                        selection_reason = str(
-                            selection.get("selection_reason") or ""
-                        ).strip().lower()
-                        nous_preflight_reselect_eligible = bool(
-                            is_codex_alias
-                            and nous_preflight_detected
-                            and attempted_provider_call is False
-                            and not selection_provider_egress_reached
-                            and not wire_replay_prohibited
-                            and _genuinely_fresh_dispatch(selection)
-                            and bool(selection_reason)
-                            and selection_reason
-                            not in {
-                                "session_affinity",
-                                "session_owner_pin",
-                                "authenticated_continuation_token_pin",
-                            }
-                            and selection.get("request_mode") == "fresh"
-                            and _accepts_excluded_candidate_keys(select_candidate_fn)
-                            and account_failover_replay_safe
+                        grok_native_version_preflight_detected = (
+                            _is_grok_native_version_preflight_failure(
+                                probe_failure_exc,
+                                candidate=candidate,
+                            )
+                        )
+                        nous_preflight_reselect_eligible = (
+                            _fresh_preflight_reselect_eligible(
+                                detected=nous_preflight_detected,
+                                attempted_provider_call=attempted_provider_call,
+                                selection_provider_egress_reached=(
+                                    selection_provider_egress_reached
+                                ),
+                                wire_replay_prohibited=wire_replay_prohibited,
+                                selection=selection,
+                            )
+                        )
+                        grok_native_version_preflight_reselect_eligible = (
+                            _fresh_preflight_reselect_eligible(
+                                detected=grok_native_version_preflight_detected,
+                                attempted_provider_call=attempted_provider_call,
+                                selection_provider_egress_reached=(
+                                    selection_provider_egress_reached
+                                ),
+                                wire_replay_prohibited=wire_replay_prohibited,
+                                selection=selection,
+                            )
                         )
                         probe_failure_plan = _resolve_failure_plan(
                             resolve_cooldown_publication_fn=resolve_cooldown_publication_fn,
@@ -5412,7 +5501,10 @@ async def handle_alias_route(  # noqa: PLR0915
                             cooldown_seconds_fn=_get_codex_auto_agent_cooldown_seconds,
                             fresh_codex_auth_error_class=fresh_codex_auth_error_class,
                         )
-                        if nous_preflight_detected:
+                        if (
+                            nous_preflight_detected
+                            or grok_native_version_preflight_detected
+                        ):
                             attempt_record["provider_cooldown"] = False
                             attempt_record["provider_attempt_charge"] = False
                         xai_no_io_selection_skip_reason = (
@@ -5424,10 +5516,15 @@ async def handle_alias_route(  # noqa: PLR0915
                             )
                         )
                         if xai_no_io_selection_skip_reason is not None:
-                            xai_no_io_selection_reselect_eligible = (
-                                _genuinely_fresh_dispatch(selection)
-                                or _validated_unowned_replay(selection)
-                            )
+                            if grok_native_version_preflight_detected:
+                                xai_no_io_selection_reselect_eligible = (
+                                    grok_native_version_preflight_reselect_eligible
+                                )
+                            else:
+                                xai_no_io_selection_reselect_eligible = (
+                                    _genuinely_fresh_dispatch(selection)
+                                    or _validated_unowned_replay(selection)
+                                )
                             probe_failure_plan = CooldownPublicationPlan(
                                 applied_scope="none",
                                 grok_account_quota_exhausted=(
@@ -6358,6 +6455,7 @@ async def handle_alias_route(  # noqa: PLR0915
                         failure_exc
                     )
                     or nous_preflight_reselect_eligible
+                    or grok_native_version_preflight_reselect_eligible
                 )
                 fresh_dispatch = _genuinely_fresh_dispatch(selection)
                 validated_unowned_replay = _validated_unowned_replay(selection)
@@ -6369,6 +6467,7 @@ async def handle_alias_route(  # noqa: PLR0915
                     deterministically_ineligible
                     and deterministic_exclusion_eligible
                     and not nous_preflight_reselect_eligible
+                    and not grok_native_version_preflight_reselect_eligible
                 ):
                     marker_reason = (
                         getattr(failure_exc, "ineligibility_reason", None)
@@ -7303,6 +7402,21 @@ def _resolve_failure_plan(  # noqa: PLR0915
         "aawm_call_ledger_exhausted",
         False,
     ):
+        return CooldownPublicationPlan(
+            memory_keys=(),
+            durable_keys=(),
+            duration_seconds=0.0,
+            applied_scope="none",
+            request_local_action=None,
+            grok_account_quota_exhausted=False,
+            kimi_failure_metadata=None,
+            allow_ttl_shrink=False,
+        )
+
+    if _is_grok_native_version_preflight_failure(exc, candidate=candidate):
+        attempt_record["attempted_provider_call"] = False
+        attempt_record["provider_cooldown"] = False
+        attempt_record["provider_attempt_charge"] = False
         return CooldownPublicationPlan(
             memory_keys=(),
             durable_keys=(),
