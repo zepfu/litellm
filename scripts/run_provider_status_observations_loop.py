@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
 from contextvars import ContextVar, copy_context
 from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass, field as dataclass_field, replace
@@ -10356,6 +10357,875 @@ def _zai_coding_plan_remaining_pct(
     return max(0.0, min(100.0, remaining_pct))
 
 
+def _zai_coding_plan_credit_remaining_pct(
+    *,
+    percentage: Optional[float],
+    usage: Optional[float],
+    remaining: Optional[float],
+) -> Optional[float]:
+    """Return the credit-window remaining percentage, or None to skip it.
+
+    Zero usage and zero remaining without a percentage is not a usable window.
+    A whole-number provider percentage within one point of the absolute
+    remainder wins, so a reported 1% draw stays 99 rather than 99.9983....
+    Smaller positive fractions stay unrounded.
+    """
+    if usage is None or remaining is None or usage < 0 or remaining < 0:
+        return None
+    if remaining == 0.0 and usage == 0 and percentage is None:
+        return None
+    if remaining == 0.0:
+        return 0.0
+    absolute_pct = _zai_coding_plan_remaining_pct(
+        percentage=None if usage > 0 else percentage,
+        usage=usage if usage > 0 else None,
+        remaining=remaining if usage > 0 else None,
+    )
+    provider_pct = _zai_coding_plan_remaining_pct(
+        percentage=percentage,
+        usage=None,
+        remaining=None,
+    )
+    if (
+        absolute_pct is not None
+        and provider_pct is not None
+        and float(provider_pct).is_integer()
+        and abs(absolute_pct - provider_pct) < 1.0
+    ):
+        return provider_pct
+    return absolute_pct
+
+
+_ZAI_CODING_PLAN_REQUIRED_WINDOWS = frozenset({"5h", "7d"})
+_ZAI_CODING_PLAN_AUTHORITATIVE_LIMIT_TYPES = frozenset(
+    {"CREDIT_LIMIT", "TOKENS_LIMIT", "TIME_LIMIT"}
+)
+_ZAI_CODING_PLAN_LEG_OUTCOMES = frozenset(
+    {
+        "ok",
+        "http_error",
+        "timeout",
+        "transport",
+        "auth",
+        "malformed_json",
+        "non_object",
+        "success_false",
+    }
+)
+_ZAI_CODING_PLAN_QUOTA_UNIT_LABELS = {
+    "credits": "credits",
+    "percent": "percent",
+    "count": "count",
+}
+
+
+@dataclass(frozen=True)
+class ZaiCodingPlanPollLeg:
+    """One HTTP leg of a Z.AI Coding Plan status poll."""
+
+    name: str
+    http_status: Optional[int]
+    outcome: str
+    payload: Optional[Mapping[str, Any]]
+    error_class: Optional[str]
+
+
+@dataclass(frozen=True)
+class ZaiCodingPlanPollResult:
+    """Classified two-leg Coding Plan poll.
+
+    ``generation_id`` is set only for a semantically complete generation.
+    A failed or malformed leg is never a clean zero-observation success.
+    """
+
+    quota: ZaiCodingPlanPollLeg
+    subscription: ZaiCodingPlanPollLeg
+    account_hash: Optional[str]
+    identity_count: int
+    component_count: int
+    windows_present: frozenset[str]
+    required_windows_complete: bool
+    generation_complete: bool
+    generation_id: Optional[str]
+    unsupported_only: bool
+    recovery_bearing: bool
+
+
+def _zai_coding_plan_leg(
+    name: str,
+    *,
+    http_status: Optional[int] = None,
+    outcome: str,
+    payload: Optional[Mapping[str, Any]] = None,
+    error_class: Optional[str] = None,
+) -> ZaiCodingPlanPollLeg:
+    if outcome not in _ZAI_CODING_PLAN_LEG_OUTCOMES:
+        raise ValueError(f"unknown Z.AI Coding Plan poll leg outcome: {outcome}")
+    stored_payload = payload if isinstance(payload, Mapping) else None
+    return ZaiCodingPlanPollLeg(
+        name=name,
+        http_status=http_status,
+        outcome=outcome,
+        payload=stored_payload,
+        error_class=error_class,
+    )
+
+
+def _classify_zai_coding_plan_supplied_leg(
+    name: str,
+    payload: Any,
+) -> ZaiCodingPlanPollLeg:
+    """Classify a payload that arrived without an explicit HTTP leg."""
+    if payload is None:
+        return _zai_coding_plan_leg(
+            name,
+            outcome="transport",
+            error_class="missing_payload",
+        )
+    if not isinstance(payload, Mapping):
+        return _zai_coding_plan_leg(
+            name,
+            outcome="non_object",
+            payload=None,
+            error_class="non_object",
+        )
+    if payload.get("success") is False:
+        return _zai_coding_plan_leg(
+            name,
+            http_status=_zai_coding_plan_optional_http_status(payload.get("code")),
+            outcome="success_false",
+            payload=payload,
+            error_class="success_false",
+        )
+    return _zai_coding_plan_leg(name, http_status=200, outcome="ok", payload=payload)
+
+
+def _zai_coding_plan_optional_http_status(value: Any) -> Optional[int]:
+    try:
+        status = int(value)
+    except (TypeError, ValueError):
+        return None
+    if status < 100 or status > 599:
+        return None
+    return status
+
+
+def _zai_coding_plan_identity_count(
+    subscription_payload: Optional[Mapping[str, Any]],
+) -> int:
+    if not isinstance(subscription_payload, Mapping):
+        return 0
+    data = subscription_payload.get("data")
+    if not isinstance(data, list):
+        return 0
+    customer_ids: set[str] = set()
+    for subscription in data:
+        if not isinstance(subscription, Mapping):
+            continue
+        raw_customer_id = subscription.get("customerId")
+        if raw_customer_id is not None and str(raw_customer_id).strip():
+            customer_ids.add(str(raw_customer_id).strip())
+    return len(customer_ids)
+
+
+def _zai_coding_plan_limit_is_authoritative(limit: Mapping[str, Any]) -> bool:
+    """True when the existing builder would emit a row for this limit."""
+    limit_type = str(limit.get("type") or "").strip().upper()
+    if limit_type not in _ZAI_CODING_PLAN_AUTHORITATIVE_LIMIT_TYPES:
+        return False
+    period = _zai_coding_plan_quota_period(limit.get("unit"), limit.get("number"))
+    if period not in _ZAI_CODING_PLAN_REQUIRED_WINDOWS:
+        return False
+    percentage = _zai_coding_plan_optional_float(limit.get("percentage"))
+    usage = _zai_coding_plan_optional_float(limit.get("usage"))
+    remaining = _zai_coding_plan_optional_float(limit.get("remaining"))
+    if limit_type == "CREDIT_LIMIT":
+        return (
+            _zai_coding_plan_credit_remaining_pct(
+                percentage=percentage,
+                usage=usage,
+                remaining=remaining,
+            )
+            is not None
+        )
+    if limit_type == "TOKENS_LIMIT":
+        return (
+            _zai_coding_plan_remaining_pct(
+                percentage=percentage,
+                usage=None,
+                remaining=None,
+            )
+            is not None
+        )
+    if usage is None or remaining is None or usage < 0 or remaining < 0:
+        return False
+    remaining_pct = _zai_coding_plan_remaining_pct(
+        percentage=percentage,
+        usage=usage,
+        remaining=remaining,
+    )
+    if remaining_pct is None:
+        return False
+    current_value = _zai_coding_plan_optional_float(limit.get("currentValue"))
+    quota_used = current_value if current_value is not None else usage - remaining
+    return quota_used is None or quota_used >= 0
+
+
+def _zai_coding_plan_usage_component_scan(
+    usage_payload: Optional[Mapping[str, Any]],
+) -> tuple[int, frozenset[str], bool, bool]:
+    """Return component_count, windows, unsupported_only, structurally_ok.
+
+    ``structurally_ok`` is False when limits are missing or not a list, or
+    when ``data`` is not a mapping. Unknown is never treated as zero remaining.
+    """
+    if not isinstance(usage_payload, Mapping):
+        return 0, frozenset(), False, False
+    data = usage_payload.get("data")
+    if not isinstance(data, Mapping):
+        return 0, frozenset(), False, False
+    limits = data.get("limits")
+    if not isinstance(limits, list):
+        return 0, frozenset(), False, False
+    recognized_limits = [
+        limit for limit in limits if isinstance(limit, Mapping) and str(limit.get("type") or "").strip()
+    ]
+    authoritative = [limit for limit in recognized_limits if _zai_coding_plan_limit_is_authoritative(limit)]
+    windows = frozenset(
+        period
+        for limit in authoritative
+        if (period := _zai_coding_plan_quota_period(limit.get("unit"), limit.get("number")))
+        in _ZAI_CODING_PLAN_REQUIRED_WINDOWS
+    )
+    unsupported_only = bool(recognized_limits) and not authoritative
+    return len(authoritative), windows, unsupported_only, True
+
+
+def _zai_coding_plan_component_rows_from_payloads(
+    payloads: Sequence[tuple[Any, ...]],
+) -> list[dict[str, Any]]:
+    components: list[dict[str, Any]] = []
+    for payload in payloads:
+        components.append(
+            {
+                "quota_period": payload[7],
+                "quota_type": payload[8],
+                "remaining_pct": payload[10],
+                "quota_limit": payload[11],
+                "quota_remaining": payload[13],
+            }
+        )
+    return components
+
+
+def _incomplete_zai_coding_plan_poll_result(
+    *,
+    quota: ZaiCodingPlanPollLeg,
+    subscription: ZaiCodingPlanPollLeg,
+    account_hash: Optional[str] = None,
+    identity_count: int = 0,
+    component_count: int = 0,
+    windows_present: frozenset[str] = frozenset(),
+    required_windows_complete: bool = False,
+    unsupported_only: bool = False,
+) -> ZaiCodingPlanPollResult:
+    return ZaiCodingPlanPollResult(
+        quota=quota,
+        subscription=subscription,
+        account_hash=account_hash,
+        identity_count=identity_count,
+        component_count=component_count,
+        windows_present=windows_present,
+        required_windows_complete=required_windows_complete,
+        generation_complete=False,
+        generation_id=None,
+        unsupported_only=unsupported_only,
+        recovery_bearing=False,
+    )
+
+
+def classify_zai_coding_plan_poll(
+    usage_payload: Any,
+    subscription_payload: Any,
+    *,
+    quota_leg: Optional[ZaiCodingPlanPollLeg] = None,
+    subscription_leg: Optional[ZaiCodingPlanPollLeg] = None,
+    environment: str = "",
+) -> ZaiCodingPlanPollResult:
+    """Classify one two-leg poll into a single generation verdict.
+
+    ``generation_complete`` requires both legs ``ok``, exactly one customer
+    identity, at least one authoritative component in each of 5h and 7d, and
+    no unsupported-only limit set. ``generation_id`` is stable and non-empty
+    only in that case.
+    """
+    quota = quota_leg or _classify_zai_coding_plan_supplied_leg("quota", usage_payload)
+    subscription = subscription_leg or _classify_zai_coding_plan_supplied_leg(
+        "subscription",
+        subscription_payload,
+    )
+    usage_body = quota.payload if quota.outcome == "ok" else None
+    subscription_body = subscription.payload if subscription.outcome == "ok" else None
+    if quota.outcome == "ok":
+        component_count, windows, unsupported_only, structurally_ok = (
+            _zai_coding_plan_usage_component_scan(usage_body)
+        )
+    else:
+        component_count, windows, unsupported_only, structurally_ok = (
+            0,
+            frozenset(),
+            False,
+            False,
+        )
+    required_windows_complete = _ZAI_CODING_PLAN_REQUIRED_WINDOWS.issubset(windows)
+    identity_count = (
+        _zai_coding_plan_identity_count(subscription_body)
+        if subscription.outcome == "ok"
+        else 0
+    )
+    if quota.outcome != "ok" or subscription.outcome != "ok":
+        return _incomplete_zai_coding_plan_poll_result(
+            quota=quota,
+            subscription=subscription,
+            identity_count=identity_count,
+            component_count=component_count,
+            windows_present=windows,
+            required_windows_complete=required_windows_complete,
+            unsupported_only=unsupported_only,
+        )
+
+    account_hash = _hash_zai_coding_plan_account_identity(
+        subscription_payload=subscription_body,
+    )
+    if not structurally_ok or identity_count != 1 or account_hash is None or unsupported_only:
+        return _incomplete_zai_coding_plan_poll_result(
+            quota=quota,
+            subscription=subscription,
+            account_hash=account_hash if identity_count == 1 else None,
+            identity_count=identity_count,
+            component_count=0 if not structurally_ok or unsupported_only else component_count,
+            windows_present=frozenset() if unsupported_only else windows,
+            required_windows_complete=False if unsupported_only else required_windows_complete,
+            unsupported_only=unsupported_only,
+        )
+
+    payloads = _build_zai_coding_plan_quota_rate_limit_payloads(
+        SimpleNamespace(environment=environment or ""),
+        observed_at=datetime.fromtimestamp(0, tz=timezone.utc),
+        usage_payload=usage_body or {},
+        subscription_payload=subscription_body,
+    )
+    windows = frozenset(
+        payload[7]
+        for payload in payloads
+        if payload[7] in _ZAI_CODING_PLAN_REQUIRED_WINDOWS
+    )
+    component_count = len(payloads)
+    required_windows_complete = _ZAI_CODING_PLAN_REQUIRED_WINDOWS.issubset(windows)
+    if component_count <= 0 or not required_windows_complete:
+        return _incomplete_zai_coding_plan_poll_result(
+            quota=quota,
+            subscription=subscription,
+            account_hash=account_hash,
+            identity_count=identity_count,
+            component_count=component_count,
+            windows_present=windows,
+            required_windows_complete=required_windows_complete,
+            unsupported_only=component_count <= 0,
+        )
+    aggregated = aggregate_zai_coding_plan_generation(
+        _zai_coding_plan_component_rows_from_payloads(payloads)
+    )
+    recovery_bearing = bool(aggregated["healthy_clearance"])
+    fingerprint = json.dumps(
+        {
+            "account_hash": account_hash,
+            "environment": environment,
+            "quota": usage_body,
+            "subscription": subscription_body,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    generation_id = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+    return ZaiCodingPlanPollResult(
+        quota=quota,
+        subscription=subscription,
+        account_hash=account_hash,
+        identity_count=identity_count,
+        component_count=component_count,
+        windows_present=windows,
+        required_windows_complete=True,
+        generation_complete=True,
+        generation_id=generation_id,
+        unsupported_only=False,
+        recovery_bearing=recovery_bearing,
+    )
+
+
+def _zai_coding_plan_quota_unit_label(quota_type: Any) -> str:
+    raw = "" if quota_type is None else str(quota_type)
+    return _ZAI_CODING_PLAN_QUOTA_UNIT_LABELS.get(raw, raw)
+
+
+def _empty_zai_coding_plan_window() -> dict[str, Any]:
+    return {
+        "component_count": 0,
+        "complete": False,
+        "exhausted": False,
+        "healthy": False,
+        "remaining_known": False,
+        "remaining_pct": None,
+        "units": [],
+        "mixed_units": False,
+        "same_unit_totals": {},
+    }
+
+
+def aggregate_zai_coding_plan_generation(
+    components: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Conservatively aggregate components inside one generation.
+
+    Each required window uses the minimum known remaining percentage. Mixed
+    units are never summed into one total. ``None`` remaining is unknown, not
+    zero, and leaves the window incomplete.
+    """
+    buckets: dict[str, list[Mapping[str, Any]]] = {"5h": [], "7d": []}
+    unknown_component_count = 0
+    for component in components:
+        period = component.get("quota_period")
+        if period in buckets:
+            buckets[str(period)].append(component)
+        else:
+            unknown_component_count += 1
+
+    windows: dict[str, dict[str, Any]] = {}
+    for period in ("5h", "7d"):
+        windows[period] = _aggregate_zai_coding_plan_window(buckets[period])
+    both_periods_complete = bool(windows["5h"]["complete"] and windows["7d"]["complete"])
+    healthy_clearance = bool(
+        both_periods_complete and windows["5h"]["healthy"] and windows["7d"]["healthy"]
+    )
+    return {
+        "windows": windows,
+        "both_periods_complete": both_periods_complete,
+        "healthy_clearance": healthy_clearance,
+        "unknown_component_count": unknown_component_count,
+    }
+
+
+def _aggregate_zai_coding_plan_window(
+    components: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    window = _empty_zai_coding_plan_window()
+    window["component_count"] = len(components)
+    if not components:
+        return window
+    units: set[str] = set()
+    same_unit_totals: dict[str, dict[str, float]] = {}
+    known_remaining: list[float] = []
+    remaining_known = True
+    for component in components:
+        explicit_unit = component.get("quota_unit")
+        unit = (
+            str(explicit_unit)
+            if explicit_unit not in (None, "")
+            else _zai_coding_plan_quota_unit_label(component.get("quota_type"))
+        )
+        units.add(unit)
+        raw_remaining_pct = component.get("remaining_pct")
+        if raw_remaining_pct is None:
+            remaining_known = False
+        else:
+            try:
+                remaining_pct = float(raw_remaining_pct)
+            except (TypeError, ValueError):
+                remaining_known = False
+            else:
+                if math.isfinite(remaining_pct):
+                    known_remaining.append(remaining_pct)
+                else:
+                    remaining_known = False
+        _accumulate_zai_coding_plan_same_unit(same_unit_totals, unit, component)
+    window["units"] = sorted(units)
+    window["mixed_units"] = len(units) > 1
+    window["same_unit_totals"] = {
+        unit: same_unit_totals[unit] for unit in sorted(same_unit_totals)
+    }
+    window["remaining_known"] = remaining_known and bool(known_remaining)
+    if known_remaining:
+        window["remaining_pct"] = min(known_remaining)
+    complete = bool(components) and remaining_known and len(known_remaining) == len(components)
+    window["complete"] = complete
+    if complete:
+        window["exhausted"] = any(value <= 0.0 for value in known_remaining)
+        window["healthy"] = not window["exhausted"]
+    return window
+
+
+def _accumulate_zai_coding_plan_same_unit(
+    totals: dict[str, dict[str, float]],
+    unit: str,
+    component: Mapping[str, Any],
+) -> None:
+    bucket = totals.setdefault(unit, {"quota_limit": 0.0, "quota_remaining": 0.0})
+    for field_name in ("quota_limit", "quota_remaining"):
+        raw_value = component.get(field_name)
+        if raw_value is None:
+            continue
+        try:
+            numeric = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(numeric):
+            bucket[field_name] += numeric
+
+
+def _zai_coding_plan_row_evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    evidence = row.get("evidence")
+    if isinstance(evidence, Mapping):
+        return evidence
+    if isinstance(evidence, str):
+        try:
+            parsed = json.loads(evidence)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(parsed, Mapping):
+            return parsed
+    return {}
+
+
+def _zai_coding_plan_row_observed_at(row: Mapping[str, Any]) -> Optional[datetime]:
+    observed_at = row.get("observed_at")
+    if isinstance(observed_at, datetime):
+        if observed_at.tzinfo is None:
+            return observed_at.replace(tzinfo=timezone.utc)
+        return observed_at
+    if isinstance(observed_at, str) and observed_at.strip():
+        normalized = observed_at.strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    return None
+
+
+def select_newest_complete_zai_generation(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    expected_environment: str,
+    account_hash: str,
+) -> Optional[dict[str, Any]]:
+    """Pick the newest semantically complete generation for one account.
+
+    Legacy rows without ``generation_id`` / ``generation_complete`` cannot
+    clear cooldown. A generation is selectable only when every component row
+    of that id is complete for the expected environment and account.
+    """
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    observed: dict[str, datetime] = {}
+    rejected: set[str] = set()
+    for row in rows:
+        evidence = _zai_coding_plan_row_evidence(row)
+        generation_id = evidence.get("generation_id")
+        if not isinstance(generation_id, str) or not generation_id:
+            continue
+        if evidence.get("generation_complete") is not True:
+            rejected.add(generation_id)
+            continue
+        if evidence.get("environment") != expected_environment:
+            continue
+        if row.get("account_hash") != account_hash:
+            continue
+        row_observed_at = _zai_coding_plan_row_observed_at(row)
+        if row_observed_at is None:
+            rejected.add(generation_id)
+            continue
+        grouped.setdefault(generation_id, []).append(row)
+        previous = observed.get(generation_id)
+        if previous is None or row_observed_at > previous:
+            observed[generation_id] = row_observed_at
+    candidates = [
+        generation_id
+        for generation_id in grouped
+        if generation_id not in rejected and grouped[generation_id]
+    ]
+    if not candidates:
+        return None
+    selected = max(candidates, key=lambda generation_id: (observed[generation_id], generation_id))
+    selected_rows = list(grouped[selected])
+    aggregated = aggregate_zai_coding_plan_generation(selected_rows)
+    return {
+        "generation_id": selected,
+        "observed_at": observed[selected],
+        "account_hash": account_hash,
+        "environment": expected_environment,
+        "rows": selected_rows,
+        "recovery_bearing": bool(aggregated["healthy_clearance"]),
+    }
+
+
+def zai_coding_plan_generation_select_sql() -> str:
+    """SQL that returns every component row of the newest complete generation.
+
+    Hot rows stay bounded by ``public.aawm_archive_rate_limit_observations_daily``
+    from ``scripts/apply_rate_limit_observation_retention_2026_09_02.sql``.
+    That retention path is supported by
+    ``rate_limit_observations_retention_observed_at_id_idx`` on
+    ``(observed_at, id)``. Generation lookup can also use
+    ``rate_limit_observations_zai_generation_idx`` on
+    ``(provider, source, account_hash, (evidence->>'generation_id'), observed_at DESC)``.
+    """
+    return """
+-- Database: aawm_tristore
+-- Hot rows of public.rate_limit_observations are bounded by the daily archive
+-- public.aawm_archive_rate_limit_observations_daily
+-- (scripts/apply_rate_limit_observation_retention_2026_09_02.sql).
+-- Retention index: rate_limit_observations_retention_observed_at_id_idx
+-- on (observed_at, id).
+-- Optional generation index: rate_limit_observations_zai_generation_idx
+-- on (provider, source, account_hash, (evidence->>'generation_id'), observed_at DESC).
+WITH newest_complete_generation AS (
+    SELECT evidence->>'generation_id' AS generation_id
+    FROM public.rate_limit_observations
+    WHERE provider = %s
+      AND client = %s
+      AND source = %s
+      AND account_hash = %s
+      AND evidence->>'environment' = %s
+      AND evidence->>'generation_complete' = 'true'
+      AND evidence->>'generation_id' IS NOT NULL
+    GROUP BY evidence->>'generation_id'
+    ORDER BY max(observed_at) DESC, evidence->>'generation_id' DESC
+    LIMIT 1
+)
+SELECT observations.*
+FROM public.rate_limit_observations AS observations
+JOIN newest_complete_generation
+  ON observations.evidence->>'generation_id' = newest_complete_generation.generation_id
+WHERE observations.provider = %s
+  AND observations.client = %s
+  AND observations.source = %s
+  AND observations.account_hash = %s
+  AND observations.evidence->>'environment' = %s
+  AND observations.evidence->>'generation_complete' = 'true'
+ORDER BY observations.observed_at DESC, observations.quota_key ASC
+""".strip()
+
+
+def _default_zai_coding_plan_status_fetch(
+    url: str,
+    api_key: str,
+    timeout_seconds: float,
+    cancel_event: threading.Event,
+) -> dict[str, Any]:
+    """Fetch one leg, abandoning the body when the shared deadline fires."""
+    if cancel_event.is_set() or timeout_seconds <= 0:
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll exceeded the shared deadline.",
+            telemetry_class="timeout",
+        )
+    request = urllib_request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib_request.urlopen(request, timeout=timeout_seconds) as response:
+            if cancel_event.is_set():
+                raise ZaiCodingPlanQuotaPollError(
+                    "Z.AI Coding Plan quota poll exceeded the shared deadline.",
+                    telemetry_class="timeout",
+                )
+            status_code = int(getattr(response, "status", None) or response.getcode())
+            body = response.read().decode("utf-8")
+    except ZaiCodingPlanQuotaPollError:
+        raise
+    except urllib_error.HTTPError as exc:
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll HTTP error.",
+            telemetry_class="auth" if exc.code in {401, 403} else "http_error",
+        ) from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll timed out.",
+            telemetry_class="timeout",
+        ) from exc
+    except (urllib_error.URLError, OSError) as exc:
+        if cancel_event.is_set():
+            raise ZaiCodingPlanQuotaPollError(
+                "Z.AI Coding Plan quota poll exceeded the shared deadline.",
+                telemetry_class="timeout",
+            ) from exc
+        message = str(exc).lower()
+        if "timed out" in message or "timeout" in message:
+            raise ZaiCodingPlanQuotaPollError(
+                "Z.AI Coding Plan quota poll timed out.",
+                telemetry_class="timeout",
+            ) from exc
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll failed while contacting the API.",
+            telemetry_class="transport",
+        ) from exc
+    if cancel_event.is_set():
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll exceeded the shared deadline.",
+            telemetry_class="timeout",
+        )
+    if status_code < 200 or status_code >= 300:
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll returned a non-success status.",
+            telemetry_class="http_error",
+        )
+    try:
+        payload = json.loads(body) if body else {}
+    except json.JSONDecodeError as exc:
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll returned malformed JSON.",
+            telemetry_class="malformed_json",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ZaiCodingPlanQuotaPollError(
+            "Z.AI Coding Plan quota poll returned a non-object payload.",
+            telemetry_class="non_object",
+        )
+    return {"status_code": status_code, "payload": payload}
+
+
+def _zai_coding_plan_leg_from_fetch_error(
+    name: str,
+    exc: BaseException,
+) -> ZaiCodingPlanPollLeg:
+    if isinstance(exc, ZaiCodingPlanQuotaPollError):
+        telemetry = exc.telemetry_class
+    else:
+        telemetry = "transport"
+    outcome_by_telemetry = {
+        "auth": "auth",
+        "http_error": "http_error",
+        "timeout": "timeout",
+        "transport": "transport",
+        "malformed_json": "malformed_json",
+        "malformed_telemetry": "malformed_json",
+        "non_object": "non_object",
+    }
+    outcome = outcome_by_telemetry.get(telemetry, "transport")
+    http_status = getattr(exc, "status_code", None)
+    if not isinstance(http_status, int):
+        cause = getattr(exc, "__cause__", None)
+        cause_code = getattr(cause, "code", None)
+        http_status = cause_code if isinstance(cause_code, int) else None
+    return _zai_coding_plan_leg(
+        name,
+        http_status=http_status,
+        outcome=outcome,
+        error_class=exc.__class__.__name__,
+    )
+
+
+def _zai_coding_plan_leg_from_fetch_value(
+    name: str,
+    value: Any,
+) -> ZaiCodingPlanPollLeg:
+    if not isinstance(value, Mapping):
+        return _zai_coding_plan_leg(name, outcome="non_object", error_class="non_object")
+    payload = value.get("payload", value)
+    status_code = value.get("status_code")
+    http_status = status_code if isinstance(status_code, int) else None
+    if not isinstance(payload, Mapping):
+        return _zai_coding_plan_leg(
+            name,
+            http_status=http_status,
+            outcome="non_object",
+            error_class="non_object",
+        )
+    if isinstance(http_status, int) and not 200 <= http_status < 300:
+        outcome = "auth" if http_status in {401, 403} else "http_error"
+        return _zai_coding_plan_leg(
+            name,
+            http_status=http_status,
+            outcome=outcome,
+            payload=None,
+            error_class="HTTPError",
+        )
+    if payload.get("success") is False:
+        return _zai_coding_plan_leg(
+            name,
+            http_status=http_status or _zai_coding_plan_optional_http_status(payload.get("code")),
+            outcome="success_false",
+            payload=payload,
+            error_class="success_false",
+        )
+    return _zai_coding_plan_leg(name, http_status=http_status or 200, outcome="ok", payload=payload)
+
+
+def run_zai_coding_plan_status_fetch(
+    urls: Mapping[str, str],
+    *,
+    api_key: str,
+    deadline_seconds: float,
+    fetch: Optional[Callable[..., Any]] = None,
+) -> tuple[ZaiCodingPlanPollLeg, ZaiCodingPlanPollLeg]:
+    """Fetch quota and subscription under one shared deadline.
+
+    Each in-flight call receives the remaining deadline, not a fresh full
+    timeout. A result that finishes after the deadline is classified
+    ``timeout`` and its payload is dropped.
+    """
+    fetch_impl = fetch or _default_zai_coding_plan_status_fetch
+    deadline = max(0.0, float(deadline_seconds))
+    started = time.monotonic()
+    deadline_at = started + deadline
+    cancel_event = threading.Event()
+    leg_names = ("quota", "subscription")
+    futures: dict[Future[Any], str] = {}
+    finished_on_time: set[Future[Any]] = set()
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="zai-coding-plan-poll")
+    try:
+        for name in leg_names:
+            remaining = max(0.0, deadline_at - time.monotonic())
+            futures[
+                executor.submit(
+                    fetch_impl,
+                    urls[name],
+                    api_key,
+                    remaining,
+                    cancel_event,
+                )
+            ] = name
+        done, not_done = futures_wait(set(futures), timeout=max(0.0, deadline_at - time.monotonic()))
+        # Snapshot before cancel. A future that finishes only while shutdown
+        # runs is late and its payload must not be accepted.
+        finished_on_time = {future for future in done if future.done()}
+    finally:
+        cancel_event.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    legs: dict[str, ZaiCodingPlanPollLeg] = {}
+    for future, name in futures.items():
+        if future not in finished_on_time:
+            legs[name] = _zai_coding_plan_leg(
+                name,
+                outcome="timeout",
+                error_class="TimeoutError",
+            )
+            continue
+        try:
+            value = future.result(timeout=0)
+        except Exception as exc:
+            legs[name] = _zai_coding_plan_leg_from_fetch_error(name, exc)
+            continue
+        legs[name] = _zai_coding_plan_leg_from_fetch_value(name, value)
+    return legs["quota"], legs["subscription"]
+
+
 def _build_zai_coding_plan_quota_rate_limit_payloads(  # noqa: PLR0915
     config: ProviderStatusLoopConfig,
     *,
@@ -10363,6 +11233,11 @@ def _build_zai_coding_plan_quota_rate_limit_payloads(  # noqa: PLR0915
     usage_payload: Mapping[str, Any],
     subscription_payload: Optional[Mapping[str, Any]] = None,
     api_key: Optional[str] = None,
+    generation_id: Optional[str] = None,
+    generation_complete: Optional[bool] = None,
+    recovery_bearing: Optional[bool] = None,
+    poll_quota_outcome: Optional[str] = None,
+    poll_subscription_outcome: Optional[str] = None,
     **_kwargs: Any,
 ) -> list[tuple[Any, ...]]:
     if not isinstance(usage_payload, Mapping):
@@ -10402,18 +11277,11 @@ def _build_zai_coding_plan_quota_rate_limit_payloads(  # noqa: PLR0915
         quota_remaining: Optional[float] = None
         remaining_pct: Optional[float] = None
         if limit_type == "CREDIT_LIMIT":
-            if usage is None or remaining is None or usage < 0 or remaining < 0:
-                continue
-            # Raw remaining of zero is exhausted. A positive usage is only
-            # required to turn a positive remainder into a percentage.
-            if remaining == 0.0:
-                remaining_pct = 0.0
-            else:
-                remaining_pct = _zai_coding_plan_remaining_pct(
-                    percentage=None if usage > 0 else percentage,
-                    usage=usage if usage > 0 else None,
-                    remaining=remaining if usage > 0 else None,
-                )
+            remaining_pct = _zai_coding_plan_credit_remaining_pct(
+                percentage=percentage,
+                usage=usage,
+                remaining=remaining,
+            )
             if remaining_pct is None:
                 continue
             quota_type = "credits"
@@ -10472,6 +11340,14 @@ def _build_zai_coding_plan_quota_rate_limit_payloads(  # noqa: PLR0915
             "health_status": "healthy",
             "environment": config.environment,
         }
+        if generation_id:
+            evidence["generation_id"] = generation_id
+            evidence["generation_complete"] = bool(generation_complete)
+            evidence["recovery_bearing"] = bool(recovery_bearing)
+            if poll_quota_outcome is not None:
+                evidence["poll_quota_outcome"] = poll_quota_outcome
+            if poll_subscription_outcome is not None:
+                evidence["poll_subscription_outcome"] = poll_subscription_outcome
         payloads.append(
             (
                 observed_at,
@@ -10552,6 +11428,41 @@ def _persist_zai_coding_plan_quota_observations(
     return inserted_count
 
 
+def persist_zai_coding_plan_generation(
+    config: ProviderStatusLoopConfig,
+    result: ZaiCodingPlanPollResult,
+    payloads: Sequence[tuple[Any, ...]],
+) -> int:
+    """Persist a generation only when it is semantically complete.
+
+    Incomplete, malformed, timed-out, or identity-ambiguous polls return 0
+    and do not open a database connection. A complete exhausted generation
+    may persist, but only a healthy clearance is recovery-bearing.
+    """
+    if not result.generation_complete or not payloads:
+        return 0
+    return _persist_zai_coding_plan_quota_observations(config, payloads)
+
+
+def zai_coding_plan_poll_can_clear_cooldown(result: ZaiCodingPlanPollResult) -> bool:
+    """Return whether this poll may clear a Z.AI Coding Plan account cooldown.
+
+    Incomplete or unavailable telemetry is never healthy. A complete exhausted
+    generation may be stored, but it does not clear cooldown.
+    """
+    return bool(
+        result.generation_complete
+        and result.recovery_bearing
+        and result.required_windows_complete
+        and result.identity_count == 1
+        and isinstance(result.generation_id, str)
+        and result.generation_id.strip()
+        and result.quota.outcome == "ok"
+        and result.subscription.outcome == "ok"
+        and not result.unsupported_only
+    )
+
+
 def _fetch_zai_coding_plan_json(
     url: str,
     *,
@@ -10626,39 +11537,69 @@ def _run_zai_coding_plan_quota_poll_task(
         "telemetry_class": None,
         "error_class": None,
         "error_message": None,
+        "quota_outcome": None,
+        "subscription_outcome": None,
+        "identity_count": 0,
+        "component_count": 0,
+        "required_windows_complete": False,
+        "generation_complete": False,
+        "generation_id": None,
+        "recovery_bearing": False,
+        "unsupported_only": False,
     }
     try:
         api_key = _resolve_zai_coding_plan_quota_api_key()
-        fetched = _fetch_zai_coding_plan_json(
-            config.zai_coding_plan_quota_url,
+        quota_leg, subscription_leg = run_zai_coding_plan_status_fetch(
+            {
+                "quota": config.zai_coding_plan_quota_url,
+                "subscription": config.zai_coding_plan_subscription_url,
+            },
             api_key=api_key,
-            timeout_seconds=config.zai_coding_plan_quota_poll_http_timeout_seconds,
+            deadline_seconds=config.zai_coding_plan_quota_poll_http_timeout_seconds,
         )
-        summary["status_code"] = fetched["status_code"]
-        subscription_payload: Optional[Mapping[str, Any]] = None
-        try:
-            subscription_fetched = _fetch_zai_coding_plan_json(
-                config.zai_coding_plan_subscription_url,
-                api_key=api_key,
-                timeout_seconds=config.zai_coding_plan_quota_poll_http_timeout_seconds,
-            )
-            subscription_payload = subscription_fetched["payload"]
-        except Exception:
-            subscription_payload = None
-        payloads = _build_zai_coding_plan_quota_rate_limit_payloads(
-            config,
-            observed_at=observed_at,
-            usage_payload=fetched["payload"],
-            subscription_payload=subscription_payload,
-            api_key=api_key,
+        summary["quota_outcome"] = quota_leg.outcome
+        summary["subscription_outcome"] = subscription_leg.outcome
+        summary["status_code"] = quota_leg.http_status
+        result = classify_zai_coding_plan_poll(
+            quota_leg.payload,
+            subscription_leg.payload,
+            quota_leg=quota_leg,
+            subscription_leg=subscription_leg,
+            environment=config.environment,
         )
-        summary["observation_count"] = len(payloads)
-        if config.apply:
-            summary["inserted_count"] = _persist_zai_coding_plan_quota_observations(
+        summary["identity_count"] = result.identity_count
+        summary["component_count"] = result.component_count
+        summary["required_windows_complete"] = result.required_windows_complete
+        summary["generation_complete"] = result.generation_complete
+        summary["generation_id"] = result.generation_id
+        summary["recovery_bearing"] = result.recovery_bearing
+        summary["unsupported_only"] = result.unsupported_only
+        payloads: list[tuple[Any, ...]] = []
+        if result.generation_complete and isinstance(quota_leg.payload, Mapping):
+            payloads = _build_zai_coding_plan_quota_rate_limit_payloads(
                 config,
+                observed_at=observed_at,
+                usage_payload=quota_leg.payload,
+                subscription_payload=subscription_leg.payload,
+                api_key=api_key,
+                generation_id=result.generation_id,
+                generation_complete=result.generation_complete,
+                recovery_bearing=result.recovery_bearing,
+                poll_quota_outcome=quota_leg.outcome,
+                poll_subscription_outcome=subscription_leg.outcome,
+            )
+        summary["observation_count"] = len(payloads)
+        if config.apply and result.generation_complete and payloads:
+            summary["inserted_count"] = persist_zai_coding_plan_generation(
+                config,
+                result,
                 payloads,
             )
-            summary["persisted"] = bool(payloads)
+            summary["persisted"] = True
+        elif quota_leg.outcome != "ok" or subscription_leg.outcome != "ok":
+            failed_leg = quota_leg if quota_leg.outcome != "ok" else subscription_leg
+            summary["error_class"] = failed_leg.error_class
+            summary["telemetry_class"] = failed_leg.outcome
     except Exception as exc:
         summary["error_class"] = exc.__class__.__name__
         summary["error_message"] = _redacted_failure_message(str(exc))

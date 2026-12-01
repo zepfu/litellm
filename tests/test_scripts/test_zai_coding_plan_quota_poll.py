@@ -10,8 +10,9 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import time
 from dataclasses import fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -728,7 +729,9 @@ def test_compose_files_default_zai_coding_plan_quota_poll_off() -> None:
 
 
 def test_run_due_sidecar_tasks_registers_zai_coding_plan_quota_poll() -> None:
-    source = inspect.getsource(loop.run_due_sidecar_tasks)
+    # run_due_sidecar_tasks is a snapshot wrapper. Registration lives on the
+    # inner scheduler it delegates to.
+    source = inspect.getsource(loop._run_due_sidecar_tasks)
     assert "_run_zai_coding_plan_quota_poll_task" in source
     assert '"zai_coding_plan_quota_poll"' in source or "'zai_coding_plan_quota_poll'" in source
 
@@ -803,3 +806,602 @@ def test_negative_and_out_of_range_percentages_are_rejected_or_bounded() -> None
             assert row["quota_used"] >= 0
         if row["quota_limit"] is not None:
             assert row["quota_limit"] >= 0
+
+
+def _both_leg_usage(**limit_overrides):
+    limits = [
+        {
+            "type": "CREDIT_LIMIT",
+            "unit": 3,
+            "number": 5,
+            "usage": 100,
+            "remaining": 40,
+            "percentage": 60,
+        },
+        {
+            "type": "CREDIT_LIMIT",
+            "unit": 6,
+            "number": 1,
+            "usage": 100,
+            "remaining": 80,
+            "percentage": 20,
+        },
+    ]
+    limits[0].update(limit_overrides.get("five_hour", {}))
+    limits[1].update(limit_overrides.get("weekly", {}))
+    extra = list(limit_overrides.get("extra", []))
+    return {
+        "code": 200,
+        "msg": "Operation successful",
+        "success": True,
+        "data": {"limits": limits + extra, "level": "pro"},
+    }
+
+
+def _subscription_with_ids(*customer_ids: str) -> dict:
+    return {
+        "code": 200,
+        "msg": "Operation successful",
+        "success": True,
+        "data": [{"customerId": customer_id, "status": "VALID"} for customer_id in customer_ids],
+    }
+
+
+def _classify(usage, subscription, **kwargs):
+    return loop.classify_zai_coding_plan_poll(
+        usage,
+        subscription,
+        environment=kwargs.pop("environment", "dev"),
+        **kwargs,
+    )
+
+
+def _assert_six_outcomes(result) -> None:
+    assert result.quota.outcome
+    assert result.subscription.outcome
+    assert isinstance(result.identity_count, int)
+    assert isinstance(result.component_count, int)
+    assert isinstance(result.required_windows_complete, bool)
+    assert isinstance(result.generation_complete, bool)
+
+
+def _assert_incomplete_does_not_persist(result, monkeypatch) -> None:
+    calls: list[object] = []
+
+    def spy(config, payloads):
+        calls.append((config, payloads))
+        raise AssertionError("incomplete generation must not open persistence")
+
+    monkeypatch.setattr(loop, "_persist_zai_coding_plan_quota_observations", spy)
+    inserted = loop.persist_zai_coding_plan_generation(
+        _zai_coding_plan_quota_poll_config(apply=True),
+        result,
+        [tuple(range(20))],
+    )
+    assert inserted == 0
+    assert calls == []
+    assert result.generation_complete is False
+    assert result.generation_id is None
+    assert result.recovery_bearing is False
+    assert loop.zai_coding_plan_poll_can_clear_cooldown(result) is False
+    _assert_six_outcomes(result)
+
+
+def test_http_error_leg_stays_explicit_and_does_not_persist(monkeypatch) -> None:
+    quota_leg = loop.ZaiCodingPlanPollLeg(
+        name="quota",
+        http_status=503,
+        outcome="http_error",
+        payload=None,
+        error_class="HTTPError",
+    )
+    result = _classify(None, SUBSCRIPTION_FIXTURE, quota_leg=quota_leg)
+    assert result.quota.outcome == "http_error"
+    assert result.subscription.outcome == "ok"
+    assert result.component_count == 0
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_timeout_leg_is_not_a_zero_observation(monkeypatch) -> None:
+    subscription_leg = loop.ZaiCodingPlanPollLeg(
+        name="subscription",
+        http_status=None,
+        outcome="timeout",
+        payload=None,
+        error_class="TimeoutError",
+    )
+    result = _classify(LIVE_CREDIT_LIMIT_FIXTURE, None, subscription_leg=subscription_leg)
+    assert result.subscription.outcome == "timeout"
+    assert result.quota.outcome == "ok"
+    assert result.recovery_bearing is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_malformed_json_leg_is_explicit(monkeypatch) -> None:
+    quota_leg = loop.ZaiCodingPlanPollLeg(
+        name="quota",
+        http_status=200,
+        outcome="malformed_json",
+        payload=None,
+        error_class="JSONDecodeError",
+    )
+    result = _classify(None, SUBSCRIPTION_FIXTURE, quota_leg=quota_leg)
+    assert result.quota.outcome == "malformed_json"
+    assert result.generation_complete is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_success_false_is_not_a_clean_zero(monkeypatch) -> None:
+    result = _classify(NO_PLAN_FIXTURE, SUBSCRIPTION_FIXTURE)
+    assert result.quota.outcome == "success_false"
+    assert result.generation_complete is False
+    assert result.component_count == 0
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_malformed_limit_structure_is_not_complete(monkeypatch) -> None:
+    usage = {"code": 200, "success": True, "data": {"limits": {"type": "CREDIT_LIMIT"}}}
+    result = _classify(usage, SUBSCRIPTION_FIXTURE)
+    assert result.quota.outcome == "ok"
+    assert result.component_count == 0
+    assert result.generation_complete is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_zero_customer_ids_are_not_complete(monkeypatch) -> None:
+    result = _classify(LIVE_CREDIT_LIMIT_FIXTURE, _subscription_with_ids())
+    assert result.identity_count == 0
+    assert result.account_hash is None
+    assert result.generation_complete is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_multiple_customer_ids_are_not_complete(monkeypatch) -> None:
+    result = _classify(
+        LIVE_CREDIT_LIMIT_FIXTURE,
+        _subscription_with_ids(CUSTOMER_ID, "another-customer"),
+    )
+    assert result.identity_count == 2
+    assert result.account_hash is None
+    assert result.generation_complete is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_unsupported_only_limits_are_not_zero_remaining(monkeypatch) -> None:
+    usage = {
+        "code": 200,
+        "success": True,
+        "data": {
+            "limits": [
+                {"type": "SOMETHING_ELSE", "unit": 3, "number": 5, "percentage": 100, "remaining": 0},
+                {"type": "CREDIT_LIMIT", "unit": 9, "number": 9, "usage": 10, "remaining": 0},
+            ]
+        },
+    }
+    result = _classify(usage, SUBSCRIPTION_FIXTURE)
+    assert result.unsupported_only is True
+    assert result.generation_complete is False
+    assert result.component_count == 0
+    assert result.recovery_bearing is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_missing_5h_window_is_not_a_complete_generation(monkeypatch) -> None:
+    usage = _both_leg_usage()
+    usage["data"]["limits"] = [
+        limit for limit in usage["data"]["limits"] if not (limit["unit"] == 3 and limit["number"] == 5)
+    ]
+    result = _classify(usage, SUBSCRIPTION_FIXTURE)
+    assert "7d" in result.windows_present
+    assert "5h" not in result.windows_present
+    assert result.required_windows_complete is False
+    assert result.generation_complete is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_missing_7d_window_is_not_a_complete_generation(monkeypatch) -> None:
+    usage = _both_leg_usage()
+    usage["data"]["limits"] = [
+        limit for limit in usage["data"]["limits"] if not (limit["unit"] == 6 and limit["number"] == 1)
+    ]
+    result = _classify(usage, SUBSCRIPTION_FIXTURE)
+    assert "5h" in result.windows_present
+    assert "7d" not in result.windows_present
+    assert result.required_windows_complete is False
+    assert result.generation_id is None
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_complete_positive_generation_is_recovery_bearing() -> None:
+    result = _classify(_both_leg_usage(), SUBSCRIPTION_FIXTURE)
+    _assert_six_outcomes(result)
+    assert result.quota.outcome == "ok"
+    assert result.subscription.outcome == "ok"
+    assert result.identity_count == 1
+    assert result.component_count >= 2
+    assert result.account_hash == EXPECTED_ACCOUNT_HASH
+    assert result.required_windows_complete is True
+    assert result.generation_complete is True
+    assert isinstance(result.generation_id, str) and result.generation_id
+    assert result.recovery_bearing is True
+    assert loop.zai_coding_plan_poll_can_clear_cooldown(result) is True
+    again = _classify(_both_leg_usage(), SUBSCRIPTION_FIXTURE)
+    assert again.generation_id == result.generation_id
+
+
+def test_non_object_payload_is_not_zero_quota(monkeypatch) -> None:
+    result = _classify(["not-an-object"], SUBSCRIPTION_FIXTURE)
+    assert result.quota.outcome == "non_object"
+    assert result.component_count == 0
+    assert result.recovery_bearing is False
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_transport_failure_is_not_zero_quota(monkeypatch) -> None:
+    quota_leg = loop.ZaiCodingPlanPollLeg(
+        name="quota",
+        http_status=None,
+        outcome="transport",
+        payload=None,
+        error_class="URLError",
+    )
+    result = _classify(None, SUBSCRIPTION_FIXTURE, quota_leg=quota_leg)
+    assert result.quota.outcome == "transport"
+    assert result.component_count == 0
+    _assert_incomplete_does_not_persist(result, monkeypatch)
+
+
+def test_complete_exhausted_generation_persists_without_recovery(monkeypatch) -> None:
+    usage = _both_leg_usage(five_hour={"usage": 100, "remaining": 0, "percentage": 100})
+    result = _classify(usage, SUBSCRIPTION_FIXTURE)
+    assert result.generation_complete is True
+    assert result.recovery_bearing is False
+    calls: list[int] = []
+
+    def spy(_config, payloads):
+        calls.append(len(payloads))
+        return len(payloads)
+
+    monkeypatch.setattr(loop, "_persist_zai_coding_plan_quota_observations", spy)
+    payloads = _build_quota_payloads(
+        usage,
+        SUBSCRIPTION_FIXTURE,
+        generation_id=result.generation_id,
+        generation_complete=True,
+        recovery_bearing=False,
+        poll_quota_outcome="ok",
+        poll_subscription_outcome="ok",
+    )
+    inserted = loop.persist_zai_coding_plan_generation(
+        _zai_coding_plan_quota_poll_config(apply=True),
+        result,
+        payloads,
+    )
+    assert inserted == len(payloads)
+    assert calls == [len(payloads)]
+    evidence = json.loads(payloads[0][17])
+    assert evidence["complete"] is True
+    assert evidence["health_status"] == "healthy"
+    assert evidence["generation_complete"] is True
+    assert evidence["recovery_bearing"] is False
+    assert evidence["generation_id"] == result.generation_id
+    assert evidence["poll_quota_outcome"] == "ok"
+
+
+def test_builder_omits_generation_fields_when_kwargs_absent() -> None:
+    payloads = _build_quota_payloads(LIVE_CREDIT_LIMIT_FIXTURE, SUBSCRIPTION_FIXTURE)
+    evidence = json.loads(payloads[0][17])
+    assert "generation_id" not in evidence
+    assert evidence["complete"] is True
+    assert evidence["health_status"] == "healthy"
+
+
+def test_aggregate_mixed_units_uses_min_without_summing_limits() -> None:
+    aggregated = loop.aggregate_zai_coding_plan_generation(
+        [
+            {"quota_period": "5h", "quota_type": "credits", "remaining_pct": 40.0, "quota_limit": 100, "quota_remaining": 40},
+            {"quota_period": "5h", "quota_type": "percent", "remaining_pct": 10.0, "quota_limit": None, "quota_remaining": None},
+            {"quota_period": "7d", "quota_type": "credits", "remaining_pct": 70.0, "quota_limit": 50, "quota_remaining": 35},
+        ]
+    )
+    five_hour = aggregated["windows"]["5h"]
+    assert five_hour["remaining_pct"] == 10.0
+    assert five_hour["mixed_units"] is True
+    assert five_hour["units"] == ["credits", "percent"]
+    assert "total" not in five_hour
+    assert five_hour["same_unit_totals"]["credits"]["quota_limit"] == 100.0
+    assert five_hour["same_unit_totals"]["percent"]["quota_limit"] == 0.0
+    assert five_hour["healthy"] is True
+    assert aggregated["healthy_clearance"] is True
+
+
+def test_aggregate_duplicate_same_unit_keeps_min_and_sums_same_unit() -> None:
+    aggregated = loop.aggregate_zai_coding_plan_generation(
+        [
+            {"quota_period": "5h", "quota_type": "credits", "remaining_pct": 40.0, "quota_limit": 10, "quota_remaining": 4},
+            {"quota_period": "5h", "quota_type": "credits", "remaining_pct": 40.0, "quota_limit": 20, "quota_remaining": 8},
+            {"quota_period": "7d", "quota_type": "credits", "remaining_pct": 5.0, "quota_limit": 1, "quota_remaining": 1},
+        ]
+    )
+    five_hour = aggregated["windows"]["5h"]
+    assert five_hour["remaining_pct"] == 40.0
+    assert five_hour["mixed_units"] is False
+    assert five_hour["same_unit_totals"]["credits"]["quota_limit"] == 30.0
+    assert five_hour["same_unit_totals"]["credits"]["quota_remaining"] == 12.0
+
+
+def test_aggregate_one_exhausted_component_exhausts_period() -> None:
+    aggregated = loop.aggregate_zai_coding_plan_generation(
+        [
+            {"quota_period": "5h", "quota_type": "credits", "remaining_pct": 0.0, "quota_limit": 10, "quota_remaining": 0},
+            {"quota_period": "5h", "quota_type": "credits", "remaining_pct": 90.0, "quota_limit": 10, "quota_remaining": 9},
+            {"quota_period": "7d", "quota_type": "percent", "remaining_pct": 90.0, "quota_limit": None, "quota_remaining": None},
+        ]
+    )
+    assert aggregated["windows"]["5h"]["exhausted"] is True
+    assert aggregated["windows"]["5h"]["healthy"] is False
+    assert aggregated["windows"]["5h"]["remaining_pct"] == 0.0
+    assert aggregated["healthy_clearance"] is False
+
+
+def test_aggregate_small_positive_stays_positive_and_zero_is_exhausted() -> None:
+    positive = loop.aggregate_zai_coding_plan_generation(
+        [
+            {"quota_period": "5h", "quota_type": "percent", "remaining_pct": 0.01, "quota_limit": None, "quota_remaining": None},
+            {"quota_period": "7d", "quota_type": "percent", "remaining_pct": 0.01, "quota_limit": None, "quota_remaining": None},
+        ]
+    )
+    assert positive["windows"]["5h"]["exhausted"] is False
+    assert positive["windows"]["5h"]["healthy"] is True
+    assert positive["windows"]["5h"]["remaining_pct"] == 0.01
+    assert positive["healthy_clearance"] is True
+    zero = loop.aggregate_zai_coding_plan_generation(
+        [
+            {"quota_period": "5h", "quota_type": "percent", "remaining_pct": 0.0, "quota_limit": None, "quota_remaining": None},
+            {"quota_period": "7d", "quota_type": "percent", "remaining_pct": 1.0, "quota_limit": None, "quota_remaining": None},
+        ]
+    )
+    assert zero["windows"]["5h"]["exhausted"] is True
+    assert zero["windows"]["5h"]["remaining_pct"] == 0.0
+
+
+def test_aggregate_unknown_period_and_unknown_remaining_do_not_invent_zero() -> None:
+    aggregated = loop.aggregate_zai_coding_plan_generation(
+        [
+            {"quota_period": "1d", "quota_type": "count", "remaining_pct": 50.0, "quota_limit": 10, "quota_remaining": 5},
+            {"quota_period": "5h", "quota_type": "credits", "remaining_pct": None, "quota_limit": 10, "quota_remaining": None},
+            {"quota_period": "7d", "quota_type": "credits", "remaining_pct": 25.0, "quota_limit": 10, "quota_remaining": 2},
+        ]
+    )
+    assert aggregated["unknown_component_count"] == 1
+    five_hour = aggregated["windows"]["5h"]
+    assert five_hour["complete"] is False
+    assert five_hour["remaining_known"] is False
+    assert five_hour["exhausted"] is False
+    assert five_hour["healthy"] is False
+    assert five_hour["remaining_pct"] is None
+    assert aggregated["both_periods_complete"] is False
+    assert aggregated["windows"]["7d"]["complete"] is True
+
+
+def _generation_row(
+    *,
+    generation_id,
+    observed_at,
+    remaining_pct=40.0,
+    period="5h",
+    complete=True,
+    environment="dev",
+    account_hash=EXPECTED_ACCOUNT_HASH,
+    quota_type="credits",
+):
+    evidence = {
+        "environment": environment,
+        "window": period,
+        "complete": True,
+        "health_status": "healthy",
+    }
+    if generation_id is not None:
+        evidence["generation_id"] = generation_id
+    if complete is not None:
+        evidence["generation_complete"] = complete
+    return {
+        "observed_at": observed_at,
+        "account_hash": account_hash,
+        "quota_period": period,
+        "quota_type": quota_type,
+        "remaining_pct": remaining_pct,
+        "quota_limit": 100,
+        "quota_remaining": remaining_pct,
+        "evidence": evidence,
+    }
+
+
+def _complete_pair(generation_id, observed_at, remaining=40.0, **kwargs):
+    return [
+        _generation_row(
+            generation_id=generation_id,
+            observed_at=observed_at,
+            remaining_pct=remaining,
+            period="5h",
+            **kwargs,
+        ),
+        _generation_row(
+            generation_id=generation_id,
+            observed_at=observed_at,
+            remaining_pct=remaining,
+            period="7d",
+            **kwargs,
+        ),
+    ]
+
+
+def test_select_newest_complete_excludes_legacy_partial_and_foreign_rows() -> None:
+    newer = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    older = newer - timedelta(hours=1)
+    rows = [
+        *_complete_pair(None, older, complete=None),
+        *_complete_pair("partial", newer, complete=True),
+        _generation_row(
+            generation_id="partial",
+            observed_at=newer,
+            period="5h",
+            complete=False,
+            remaining_pct=1.0,
+        ),
+        *_complete_pair("other-account", newer, account_hash="f" * 64),
+        *_complete_pair("other-env", newer, environment="prod"),
+        *_complete_pair("older-complete", older, remaining=10.0),
+        *_complete_pair("newer-complete", newer, remaining=10.0),
+    ]
+    rows[0]["evidence"].pop("generation_id", None)
+    rows[1]["evidence"].pop("generation_id", None)
+    selected = loop.select_newest_complete_zai_generation(
+        rows,
+        expected_environment="dev",
+        account_hash=EXPECTED_ACCOUNT_HASH,
+    )
+    assert selected is not None
+    assert selected["generation_id"] == "newer-complete"
+    assert selected["observed_at"] == newer
+    assert selected["account_hash"] == EXPECTED_ACCOUNT_HASH
+    assert selected["environment"] == "dev"
+    assert selected["recovery_bearing"] is True
+    assert {row["quota_period"] for row in selected["rows"]} == {"5h", "7d"}
+
+
+def test_select_newest_complete_prefers_newer_observed_at_when_values_match() -> None:
+    older = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    newer = older + timedelta(minutes=5)
+    selected = loop.select_newest_complete_zai_generation(
+        [
+            *_complete_pair("gen-a", older, remaining=40.0),
+            *_complete_pair("gen-b", newer, remaining=40.0),
+        ],
+        expected_environment="dev",
+        account_hash=EXPECTED_ACCOUNT_HASH,
+    )
+    assert selected is not None
+    assert selected["generation_id"] == "gen-b"
+    assert selected["observed_at"] == newer
+
+
+def test_select_newest_complete_tie_breaks_generation_id_descending() -> None:
+    observed_at = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    selected = loop.select_newest_complete_zai_generation(
+        [
+            *_complete_pair("gen-a", observed_at),
+            *_complete_pair("gen-b", observed_at),
+        ],
+        expected_environment="dev",
+        account_hash=EXPECTED_ACCOUNT_HASH,
+    )
+    assert selected is not None
+    assert selected["generation_id"] == "gen-b"
+
+
+def test_select_newest_complete_returns_none_without_a_qualifier() -> None:
+    observed_at = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    legacy = _generation_row(generation_id=None, observed_at=observed_at, complete=None)
+    legacy["evidence"].pop("generation_id", None)
+    legacy["evidence"].pop("generation_complete", None)
+    assert (
+        loop.select_newest_complete_zai_generation(
+            [legacy],
+            expected_environment="dev",
+            account_hash=EXPECTED_ACCOUNT_HASH,
+        )
+        is None
+    )
+
+
+def test_select_newest_complete_does_not_select_rolled_back_older_generation() -> None:
+    older = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+    newer = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    selected = loop.select_newest_complete_zai_generation(
+        [
+            *_complete_pair("rolled-back", older, remaining=90.0),
+            *_complete_pair("current", newer, remaining=5.0),
+        ],
+        expected_environment="dev",
+        account_hash=EXPECTED_ACCOUNT_HASH,
+    )
+    assert selected is not None
+    assert selected["generation_id"] == "current"
+    assert selected["observed_at"] == newer
+
+
+def test_generation_select_sql_names_tristore_and_complete_generation() -> None:
+    sql = loop.zai_coding_plan_generation_select_sql()
+    assert "aawm_tristore" in sql
+    assert "public.rate_limit_observations" in sql
+    assert "generation_complete" in sql
+    assert "generation_id" in sql
+    assert "rate_limit_observations" in sql
+    assert "aawm_archive_rate_limit_observations_daily" in sql
+    assert "rate_limit_observations_retention_observed_at_id_idx" in sql
+    assert "evidence->>'environment'" in sql
+    assert "max(observed_at)" in sql
+    assert "LIMIT 1" in sql
+
+
+def test_shared_deadline_cancels_hung_leg_without_a_second_timeout() -> None:
+    seen_events = []
+
+    def fetch(url, api_key, timeout_seconds, cancel_event):
+        seen_events.append(cancel_event)
+        if url.endswith("/quota"):
+            if cancel_event.wait(30):
+                raise TimeoutError("cancelled")
+            raise AssertionError("hung quota leg was not cancelled")
+        return {"status_code": 200, "payload": SUBSCRIPTION_FIXTURE}
+
+    started = time.monotonic()
+    quota_leg, subscription_leg = loop.run_zai_coding_plan_status_fetch(
+        {"quota": "https://example.test/quota", "subscription": "https://example.test/subscription"},
+        api_key=FAKE_ZAI_KEY,
+        deadline_seconds=0.25,
+        fetch=fetch,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.8
+    assert quota_leg.outcome == "timeout"
+    assert quota_leg.payload is None
+    assert subscription_leg.outcome == "ok"
+    assert seen_events
+    assert all(event.is_set() for event in seen_events)
+
+
+def test_result_finishing_after_deadline_is_not_persisted(monkeypatch) -> None:
+    _clear_zai_credential_env(monkeypatch)
+    monkeypatch.setenv("ZAI_KEY", FAKE_ZAI_KEY)
+    persist_calls: list[object] = []
+
+    def spy(*_args, **_kwargs):
+        persist_calls.append(True)
+        return 1
+
+    def late_fetch(url, _api_key, _timeout_seconds, _cancel_event):
+        time.sleep(0.35)
+        if "quota" in url:
+            return {"status_code": 200, "payload": _both_leg_usage()}
+        return {"status_code": 200, "payload": SUBSCRIPTION_FIXTURE}
+
+    monkeypatch.setattr(loop, "_persist_zai_coding_plan_quota_observations", spy)
+    monkeypatch.setattr(loop, "_default_zai_coding_plan_status_fetch", late_fetch)
+    started = time.monotonic()
+    event = loop._run_zai_coding_plan_quota_poll_task(
+        _zai_coding_plan_quota_poll_config(
+            apply=True,
+            zai_coding_plan_quota_poll_http_timeout_seconds=0.05,
+        ),
+        loop.SidecarTaskState(),
+        now_monotonic=100.0,
+    )
+    assert time.monotonic() - started < 1.0
+    assert event is not None
+    assert event["generation_complete"] is False
+    assert event["persisted"] is False
+    assert event["quota_outcome"] == "timeout"
+    assert event["subscription_outcome"] == "timeout"
+    assert persist_calls == []
