@@ -28,11 +28,10 @@ from fastapi import HTTPException, Request
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.kimi_code.metadata_gate import KimiMetadataGate
-from litellm.llms.kimi_code.quota_identity import (
-    KimiQuotaTable,
-    cooldown_identity,
-    cooldown_key,
-    identity_key,
+from litellm.llms.kimi_code.quota_identity import KimiQuotaTable
+from litellm.llms.kimi_code.request_path import (
+    kimi_metadata_skip_reason,
+    kimi_quota_skip,
 )
 from litellm.llms.alibaba_token_plan.chat.transformation import (
     ALIBABA_TOKEN_PLAN_SUBSCRIPTION_IDENTITY_SOURCE
@@ -229,6 +228,63 @@ ORDER BY
 
 
 _ALIBABA_TOKEN_PLAN_QUOTA_CURRENT_ROWS_SQL = _SHARED_ACCOUNT_QUOTA_CURRENT_ROWS_SQL
+
+# Newest semantically complete Coding Plan generation, not the latest row of
+# each quota_key. Database: aawm_tristore. Hot rows stay bounded by
+# public.aawm_archive_rate_limit_observations_daily
+# (scripts/apply_rate_limit_observation_retention_2026_09_02.sql), indexed by
+# rate_limit_observations_retention_observed_at_id_idx on (observed_at, id).
+_ZAI_CODING_PLAN_NEWEST_COMPLETE_GENERATION_SQL = """
+WITH newest_complete_generation AS (
+    SELECT account_hash, evidence->>'generation_id' AS generation_id
+    FROM (
+        SELECT
+            account_hash,
+            evidence->>'generation_id' AS generation_id,
+            max(observed_at) AS newest_observed_at,
+            row_number() OVER (
+                PARTITION BY account_hash
+                ORDER BY max(observed_at) DESC, evidence->>'generation_id' DESC
+            ) AS generation_rank
+        FROM public.rate_limit_observations
+        WHERE provider = $1
+          AND client = $2
+          AND source = $3
+          AND NULLIF(BTRIM(evidence->>'environment'), '') = $4
+          AND evidence->>'generation_complete' = 'true'
+          AND NULLIF(BTRIM(evidence->>'generation_id'), '') IS NOT NULL
+        GROUP BY account_hash, evidence->>'generation_id'
+    ) AS ranked_generations
+    WHERE generation_rank = 1
+)
+SELECT
+    observations.observed_at,
+    observations.provider,
+    observations.client,
+    observations.model,
+    observations.account_hash,
+    observations.quota_key,
+    observations.quota_period,
+    observations.quota_type,
+    observations.expected_reset_at,
+    observations.remaining_pct,
+    observations.quota_limit,
+    observations.quota_remaining,
+    observations.raw_provider_fields,
+    observations.evidence,
+    NULLIF(BTRIM(observations.evidence->>'environment'), '') AS environment,
+    observations.source
+FROM public.rate_limit_observations AS observations
+JOIN newest_complete_generation
+  ON observations.account_hash = newest_complete_generation.account_hash
+ AND observations.evidence->>'generation_id' = newest_complete_generation.generation_id
+WHERE observations.provider = $1
+  AND observations.client = $2
+  AND observations.source = $3
+  AND NULLIF(BTRIM(observations.evidence->>'environment'), '') = $4
+  AND observations.evidence->>'generation_complete' = 'true'
+ORDER BY observations.observed_at DESC, observations.quota_key ASC
+"""
 
 
 def configure_selection_runtime(
@@ -1964,32 +2020,6 @@ def bind_kimi_request_gates(
     _kimi_quota_table = quota_table
 
 
-def _kimi_quota_decision(
-    candidate: dict[str, Any],
-    *,
-    dimension: str,
-    now: float,
-) -> tuple[Optional[str], Optional[str]]:
-    """Ask the quota table whether this exact account and model is exhausted."""
-
-    if _kimi_quota_table is None:
-        return None, None
-    account_hash = candidate.get("account_hash") or candidate.get("kimi_account_hash")
-    model = candidate.get("model")
-    if not isinstance(account_hash, str) or not isinstance(model, str):
-        return None, None
-    status = _kimi_quota_table.suppress(model, account_hash, dimension, now=now)
-    identity = cooldown_identity(
-        {"model": model, "account_hash": account_hash, "dimension": dimension}
-    )
-    published = cooldown_key(identity)
-    if published != identity_key(identity):
-        raise RuntimeError("kimi quota cooldown key diverged from identity key")
-    if status not in {"suppressed", "global_dimension"}:
-        return None, published
-    return f"quota_{status}", published
-
-
 def _apply_kimi_code_request_gates(
     *,
     candidate: dict[str, Any],
@@ -2009,16 +2039,22 @@ def _apply_kimi_code_request_gates(
     if candidate.get("provider") != _CODEX_AUTO_AGENT_KIMI_CODE_PROVIDER:
         return cooldown_seconds, cooldown_state_source, skip_reason, None
     observed_at = time.time() if now is None else now
-    metadata_reason = None
-    if _kimi_metadata_gate is not None:
-        decision = _kimi_metadata_gate.decide(candidate.get("model"), now=observed_at)
-        if not decision.eligible:
-            metadata_reason = f"metadata_{decision.reason}"
-    plan_reason, plan_key = _kimi_quota_decision(
-        candidate, dimension="plan", now=observed_at
+    metadata_reason = kimi_metadata_skip_reason(
+        candidate,
+        _kimi_metadata_gate,
+        now=observed_at,
     )
-    model_reason, model_key = _kimi_quota_decision(
-        candidate, dimension="model", now=observed_at
+    plan_reason, plan_key = kimi_quota_skip(
+        candidate,
+        _kimi_quota_table,
+        now=observed_at,
+        dimension="plan",
+    )
+    model_reason, model_key = kimi_quota_skip(
+        candidate,
+        _kimi_quota_table,
+        now=observed_at,
+        dimension="model",
     )
     quota_reason = plan_reason or model_reason
     published_key = plan_key if plan_reason is not None else model_key
@@ -2312,6 +2348,7 @@ async def _hydrate_shared_account_quota_observations(
     label: str,
     state_manager: Optional[Any] = None,
     replace_only_accepted_accounts: bool = False,
+    rows_sql: Optional[str] = None,
 ) -> None:
     """Hydrate one shared-account source through the common durable query.
 
@@ -2353,7 +2390,7 @@ async def _hydrate_shared_account_quota_observations(
             async def _fetch_rows() -> Any:
                 pool = await _get_codex_quota_observation_pool()
                 return await pool.fetch(
-                    _SHARED_ACCOUNT_QUOTA_CURRENT_ROWS_SQL,
+                    rows_sql or _SHARED_ACCOUNT_QUOTA_CURRENT_ROWS_SQL,
                     provider,
                     client,
                     source,
@@ -2847,6 +2884,234 @@ def _zai_coding_plan_quota_exhausted(remaining_pct: float) -> bool:
     return remaining_pct <= 0.0
 
 
+def _zai_generation_window_healthy(window: Any) -> bool:
+    """True when one 5h or 7d window has remaining_pct strictly above 0."""
+    if not isinstance(window, Mapping):
+        return False
+    period = str(window.get("quota_period") or window.get("window") or "").strip()
+    if period not in _ZAI_CODING_PLAN_QUOTA_WINDOWS:
+        return False
+    remaining_pct = window.get("remaining_pct")
+    if isinstance(remaining_pct, bool) or not isinstance(remaining_pct, (int, float)):
+        return False
+    if not math.isfinite(float(remaining_pct)):
+        return False
+    return not _zai_coding_plan_quota_exhausted(float(remaining_pct))
+
+
+def active_zai_account_quota_publication(
+    *,
+    state_manager: Any = None,
+) -> tuple[str | None, float | None]:
+    """Generation recorded on the still-active shared Z.AI account cooldown.
+
+    Returns ``(None, None)`` when that cooldown is absent or expired, so a
+    healthy generation can clear a cooldown that is no longer in force.
+    """
+
+    manager = state_manager or alias_routing_state
+    family = manager.family("codex")
+    return family.active_cooldown_publication(
+        _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY
+    )
+
+
+def causing_zai_account_quota_generation(
+    *,
+    state_manager: Any = None,
+    now_epoch: float | None = None,
+) -> tuple[str | None, float | None]:
+    """Newest complete cached generation that a live quota failure publishes.
+
+    Reads the observations already hydrated for routing. A failure candidate
+    does not carry a generation id. Exhausted windows still identify the
+    generation: a 1308-1317 publish happens because that generation is
+    exhausted, so the healthy-only evidence view is not the source.
+    """
+
+    manager = state_manager or alias_routing_state
+    if _get_codex_quota_observation_environment is None:
+        return None, None
+    try:
+        configured_environment = str(_get_codex_quota_observation_environment() or "").strip()
+    except Exception:
+        return None, None
+    if not configured_environment:
+        return None, None
+    now = time.time() if now_epoch is None else float(now_epoch)
+    with manager._normalized_quota_observations_lock:
+        cached = [
+            dict(observation)
+            for key, observation in manager._normalized_quota_observations.items()
+            if (
+                key[0] == _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_PROVIDER
+                and key[4] == configured_environment
+                and observation.get("source") == _ZAI_CODING_PLAN_QUOTA_SOURCE
+            )
+        ]
+    newest_at_by_generation: dict[str, float] = {}
+    complete_by_generation: dict[str, bool] = {}
+    for observation in cached:
+        evidence = observation.get("evidence")
+        if not isinstance(evidence, Mapping):
+            continue
+        generation_id = str(evidence.get("generation_id") or "").strip()
+        if not generation_id or evidence.get("generation_complete") is not True:
+            complete_by_generation[generation_id] = False
+            continue
+        observed_at = manager._quota_observation_timestamp(observation.get("observed_at"))
+        if (
+            observed_at is None
+            or now < observed_at
+            or now - observed_at > _ZAI_CODING_PLAN_QUOTA_MAX_AGE_SECONDS
+        ):
+            complete_by_generation[generation_id] = False
+            continue
+        complete_by_generation.setdefault(generation_id, True)
+        previous = newest_at_by_generation.get(generation_id)
+        if previous is None or observed_at > previous:
+            newest_at_by_generation[generation_id] = observed_at
+    candidates = [
+        generation_id
+        for generation_id, complete in complete_by_generation.items()
+        if complete and generation_id in newest_at_by_generation
+    ]
+    if not candidates:
+        return None, None
+    selected = max(candidates, key=lambda generation_id: (newest_at_by_generation[generation_id], generation_id))
+    return selected, newest_at_by_generation[selected]
+
+
+def stamp_zai_account_quota_publication_for_plan(
+    plan: Any,
+    *,
+    state_manager: Any = None,
+) -> None:
+    """Stamp the cached generation when a plan publishes the shared account cooldown.
+
+    The live publisher identifies that plan by ``memory_keys``. It does not
+    read candidate generation fields. Any other plan is ignored.
+    """
+
+    memory_keys = tuple(getattr(plan, "memory_keys", ()) or ())
+    if memory_keys != (_CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY,):
+        return
+    generation_id, observed_at = causing_zai_account_quota_generation(
+        state_manager=state_manager,
+    )
+    if (
+        isinstance(generation_id, str)
+        and generation_id.strip()
+        and isinstance(observed_at, (int, float))
+        and not isinstance(observed_at, bool)
+    ):
+        record_zai_account_quota_publication(
+            generation_id=generation_id,
+            observed_at=float(observed_at),
+            state_manager=state_manager,
+        )
+
+
+def record_zai_account_quota_publication(
+    *,
+    generation_id: str,
+    observed_at: float,
+    state_manager: Any = None,
+) -> None:
+    """Stamp the generation that published the shared Z.AI account cooldown."""
+
+    manager = state_manager or alias_routing_state
+    family = manager.family("codex")
+    family.record_cooldown_publication(
+        _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY,
+        generation_id=generation_id,
+        observed_at=observed_at,
+    )
+
+
+def zai_generation_can_clear_cooldown(
+    generation: Mapping,
+    *,
+    active_generation_id: str | None,
+    active_observed_at: float | None,
+) -> bool:
+    """Whether one complete generation may clear the shared account cooldown.
+
+    Requires a non-empty generation id, ``generation_complete``,
+    ``recovery_bearing``, a non-empty account hash, and healthy 5h and 7d
+    windows (``remaining_pct`` > 0; 0.0 cannot clear, 0.01 can). A legacy
+    row with no generation id, an incomplete generation, or a
+    non-recovery-bearing generation cannot clear. When
+    ``active_generation_id`` names a different generation, this generation
+    clears only if its ``observed_at`` is strictly newer. The same id may
+    clear again while it is still recovery-bearing.
+    """
+
+    generation_id = generation.get("generation_id")
+    if not isinstance(generation_id, str) or not generation_id.strip():
+        return False
+    if generation.get("generation_complete") is not True:
+        return False
+    if generation.get("recovery_bearing") is not True:
+        return False
+    account_hash = str(generation.get("account_hash") or "").strip()
+    if not account_hash:
+        return False
+    windows = generation.get("windows")
+    if not isinstance(windows, Mapping):
+        window_list = windows if isinstance(windows, list) else None
+        if window_list is None:
+            return False
+        windows = {
+            str(window.get("quota_period") or window.get("window") or "").strip(): window
+            for window in window_list
+            if isinstance(window, Mapping)
+        }
+    if set(windows) != set(_ZAI_CODING_PLAN_QUOTA_WINDOWS):
+        return False
+    if any(not _zai_generation_window_healthy(windows[period]) for period in _ZAI_CODING_PLAN_QUOTA_WINDOWS):
+        return False
+    if active_generation_id and active_generation_id != generation_id:
+        observed_at = generation.get("observed_at")
+        if isinstance(observed_at, bool) or not isinstance(observed_at, (int, float)):
+            return False
+        if active_observed_at is None or not isinstance(active_observed_at, (int, float)):
+            return False
+        if not math.isfinite(float(observed_at)) or not math.isfinite(float(active_observed_at)):
+            return False
+        if float(observed_at) <= float(active_observed_at):
+            return False
+    return True
+
+
+def publish_zai_account_cooldown_telemetry(
+    plan: Any,
+    *,
+    published_keys: tuple[str, ...],
+    published_scope: str,
+) -> dict:
+    """Whether published cooldown telemetry matches the applied plan.
+
+    ``agrees`` is true only when the published keys equal ``plan.memory_keys``,
+    the published scope equals ``plan.applied_scope``, and the plan's durable
+    keys equal its memory keys.
+    """
+
+    memory_keys = tuple(getattr(plan, "memory_keys", ()) or ())
+    durable_keys = tuple(getattr(plan, "durable_keys", ()) or ())
+    applied_scope = str(getattr(plan, "applied_scope", "") or "")
+    agrees = (
+        tuple(published_keys) == memory_keys
+        and published_scope == applied_scope
+        and durable_keys == memory_keys
+    )
+    return {
+        "agrees": agrees,
+        "memory_keys": memory_keys,
+        "applied_scope": applied_scope,
+    }
+
+
 def _zai_coding_plan_quota_observation_from_row(
     row: Any,
     *,
@@ -2939,7 +3204,7 @@ async def _hydrate_zai_coding_plan_quota_observations(
     *,
     state_manager: Optional[Any] = None,
 ) -> None:
-    """Hydrate Z.AI rows through the shared-account durable query."""
+    """Hydrate the newest complete Z.AI generation, not mixed latest keys."""
     await _hydrate_shared_account_quota_observations(
         provider=_CODEX_AUTO_AGENT_ZAI_CODING_PLAN_PROVIDER,
         client=_ZAI_CODING_PLAN_QUOTA_CLIENT,
@@ -2948,6 +3213,7 @@ async def _hydrate_zai_coding_plan_quota_observations(
         observation_from_row=_zai_coding_plan_quota_observation_from_row,
         label="Z.AI Coding Plan",
         state_manager=state_manager,
+        rows_sql=_ZAI_CODING_PLAN_NEWEST_COMPLETE_GENERATION_SQL,
     )
 
 
@@ -3038,14 +3304,35 @@ def _zai_coding_plan_quota_evidence(
     by_window: dict[str, list[dict[str, Any]]] = {}
     for observation in usable:
         by_window.setdefault(observation["quota_period"], []).append(observation)
-    if set(by_window) != set(_ZAI_CODING_PLAN_QUOTA_WINDOWS) or any(
-        len(window_observations) != 1 for window_observations in by_window.values()
-    ):
+    if set(by_window) != set(_ZAI_CODING_PLAN_QUOTA_WINDOWS):
         return None, []
-    windows = [by_window[period][0] for period in sorted(by_window)]
+    # Multiple components in one window aggregate conservatively for quota
+    # state. Clearance still requires one complete generation below; mixing
+    # the latest 5h row of generation A with the latest 7d row of generation
+    # B must not look healthy.
+    windows = [
+        _aggregate_zai_coding_plan_window_components(by_window[period])
+        for period in sorted(by_window)
+    ]
+    generation_ids = {
+        str(observation.get("evidence", {}).get("generation_id") or "").strip()
+        for observation in usable
+        if isinstance(observation.get("evidence"), Mapping)
+        and str(observation.get("evidence", {}).get("generation_id") or "").strip()
+    }
+    generation_id = next(iter(generation_ids)) if len(generation_ids) == 1 else ""
+    generation_complete = bool(generation_id) and all(
+        observation.get("evidence", {}).get("generation_complete") is True
+        for observation in usable
+        if isinstance(observation.get("evidence"), Mapping)
+    )
+    recovery_bearing = bool(generation_id) and generation_complete and all(
+        observation.get("evidence", {}).get("recovery_bearing") is True
+        and observation.get("exhausted") is not True
+        for observation in usable
+    )
+    observed_at = max(float(window["observed_at"]) for window in windows)
     exhausted = [window for window in windows if window.get("exhausted") is True]
-    if exhausted:
-        return None, exhausted
     evidence = {
         "provider": _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_PROVIDER,
         "client": _ZAI_CODING_PLAN_QUOTA_CLIENT,
@@ -3058,13 +3345,49 @@ def _zai_coding_plan_quota_evidence(
         "fresh": True,
         "complete": True,
         "health_status": "healthy",
-        "observation_age_seconds": max(
-            0.0,
-            now - max(window["observed_at"] for window in windows),
-        ),
+        "generation_id": generation_id or None,
+        "generation_complete": generation_complete,
+        "recovery_bearing": recovery_bearing,
+        "observed_at": observed_at,
+        "observation_age_seconds": max(0.0, now - observed_at),
         "windows": windows,
     }
+    if exhausted:
+        return None, exhausted
+    if not generation_id or not generation_complete or not recovery_bearing:
+        # Legacy and partial generations stay visible for state attachment
+        # but cannot clear. Callers treat a missing generation_id as no clear.
+        evidence["generation_complete"] = False
+        evidence["recovery_bearing"] = False
+        return evidence, windows
     return evidence, windows
+
+
+def _aggregate_zai_coding_plan_window_components(
+    components: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Collapse one window's components. Any exhausted component exhausts it."""
+    ordered = sorted(
+        components,
+        key=lambda component: float(component.get("observed_at") or 0.0),
+    )
+    latest = dict(ordered[-1])
+    remaining_values = [
+        float(component["remaining_pct"])
+        for component in ordered
+        if isinstance(component.get("remaining_pct"), (int, float))
+        and not isinstance(component.get("remaining_pct"), bool)
+    ]
+    remaining_pct = min(remaining_values) if remaining_values else 0.0
+    latest["remaining_pct"] = remaining_pct
+    latest["exhausted"] = any(
+        component.get("exhausted") is True or _zai_coding_plan_quota_exhausted(float(component["remaining_pct"]))
+        for component in ordered
+        if isinstance(component.get("remaining_pct"), (int, float))
+        and not isinstance(component.get("remaining_pct"), bool)
+    )
+    latest["observed_at"] = max(float(component["observed_at"]) for component in ordered)
+    return latest
 
 
 def _attach_zai_coding_plan_quota_state(
@@ -3103,7 +3426,17 @@ async def _clear_zai_coding_plan_account_quota_cooldown(
     evidence: Mapping[str, Any],
     *,
     delete_durable: bool = True,
+    active_generation_id: str | None = None,
+    active_observed_at: float | None = None,
 ) -> bool:
+    generation_id = evidence.get("generation_id")
+    if (
+        not isinstance(generation_id, str)
+        or not generation_id.strip()
+        or evidence.get("generation_complete") is not True
+        or evidence.get("recovery_bearing") is not True
+    ):
+        return False
     if (
         evidence.get("provider") != _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_PROVIDER
         or evidence.get("client") != _ZAI_CODING_PLAN_QUOTA_CLIENT
@@ -3184,6 +3517,31 @@ async def _clear_zai_coding_plan_account_quota_cooldown(
             return False
         seen_windows.add(period)
     if seen_windows != _ZAI_CODING_PLAN_QUOTA_WINDOWS:
+        return False
+    observed_at = evidence.get("observed_at")
+    if observed_at is None:
+        observed_at = max(
+            alias_routing_state._quota_observation_timestamp(window.get("observed_at")) or 0.0
+            for window in windows
+            if isinstance(window, Mapping)
+        )
+    generation = {
+        "generation_id": generation_id,
+        "generation_complete": True,
+        "recovery_bearing": True,
+        "account_hash": account_hash,
+        "observed_at": observed_at,
+        "windows": {
+            str(window.get("quota_period") or "").strip(): window
+            for window in windows
+            if isinstance(window, Mapping)
+        },
+    }
+    if not zai_generation_can_clear_cooldown(
+        generation,
+        active_generation_id=active_generation_id,
+        active_observed_at=active_observed_at,
+    ):
         return False
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.cooldown_state import (
         clear_alias_family_cooldown_state,
@@ -7268,8 +7626,23 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
     ):
         await _hydrate_zai_coding_plan_quota_observations()
         zai_evidence, _zai_windows = _zai_coding_plan_quota_evidence()
-        if zai_evidence is not None:
-            await _clear_zai_coding_plan_account_quota_cooldown(zai_evidence)
+        active_generation_id, active_observed_at = active_zai_account_quota_publication()
+        if (
+            isinstance(zai_evidence, dict)
+            and zai_evidence.get("generation_id")
+            and zai_evidence.get("generation_complete") is True
+            and zai_evidence.get("recovery_bearing") is True
+            and zai_generation_can_clear_cooldown(
+                zai_evidence,
+                active_generation_id=active_generation_id,
+                active_observed_at=active_observed_at,
+            )
+        ):
+            await _clear_zai_coding_plan_account_quota_cooldown(
+                zai_evidence,
+                active_generation_id=active_generation_id,
+                active_observed_at=active_observed_at,
+            )
     states = await _build_codex_auto_agent_candidate_states(
         request,
         alias_model=alias_model,
@@ -7986,6 +8359,12 @@ _HOST_FUNCTION_NAMES = (
     "_zai_coding_plan_quota_evidence",
     "_attach_zai_coding_plan_quota_state",
     "_clear_zai_coding_plan_account_quota_cooldown",
+    "zai_generation_can_clear_cooldown",
+    "active_zai_account_quota_publication",
+    "causing_zai_account_quota_generation",
+    "stamp_zai_account_quota_publication_for_plan",
+    "record_zai_account_quota_publication",
+    "publish_zai_account_cooldown_telemetry",
     "_find_codex_auto_agent_candidate",
     "_find_codex_auto_agent_affinity_candidate",
     "_find_anthropic_auto_agent_candidate",
@@ -8094,8 +8473,6 @@ def install(host_globals: dict) -> None:
         "_apply_cohere_credential_lane_cooldown",
         "_apply_zen_account_lane_cooldown",
         "_apply_openrouter_credit_lane_cooldown",
-        "_apply_kimi_code_request_gates",
-        "_kimi_quota_decision",
         "_is_finite_number",
         "_cohere_observation_exhausted",
         "_cohere_local_quota_exhausted",
@@ -8203,6 +8580,9 @@ def install(host_globals: dict) -> None:
         "_SHARED_ACCOUNT_QUOTA_CURRENT_ROWS_SQL": (
             _SHARED_ACCOUNT_QUOTA_CURRENT_ROWS_SQL
         ),
+        "_ZAI_CODING_PLAN_NEWEST_COMPLETE_GENERATION_SQL": (
+            _ZAI_CODING_PLAN_NEWEST_COMPLETE_GENERATION_SQL
+        ),
         "_ALIBABA_TOKEN_PLAN_QUOTA_CACHE_TTL_SECONDS": (
             _ALIBABA_TOKEN_PLAN_QUOTA_CACHE_TTL_SECONDS
         ),
@@ -8294,6 +8674,20 @@ def install(host_globals: dict) -> None:
             _zai_coding_plan_control_remaining_pct
         ),
         "_zai_coding_plan_quota_exhausted": _zai_coding_plan_quota_exhausted,
+        "_zai_generation_window_healthy": _zai_generation_window_healthy,
+        "zai_generation_can_clear_cooldown": zai_generation_can_clear_cooldown,
+        "active_zai_account_quota_publication": active_zai_account_quota_publication,
+        "causing_zai_account_quota_generation": causing_zai_account_quota_generation,
+        "stamp_zai_account_quota_publication_for_plan": (
+            stamp_zai_account_quota_publication_for_plan
+        ),
+        "record_zai_account_quota_publication": record_zai_account_quota_publication,
+        "publish_zai_account_cooldown_telemetry": (
+            publish_zai_account_cooldown_telemetry
+        ),
+        "_aggregate_zai_coding_plan_window_components": (
+            _aggregate_zai_coding_plan_window_components
+        ),
         "_zai_coding_plan_quota_observation_from_row": (
             _zai_coding_plan_quota_observation_from_row
         ),

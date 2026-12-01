@@ -72,10 +72,13 @@ from .policy import (
     CODEX_AUTO_AGENT_OPENROUTER_PROVIDER as _CODEX_AUTO_AGENT_OPENROUTER_PROVIDER,
     CODEX_AUTO_AGENT_OPENCODE_PROVIDER as _CODEX_AUTO_AGENT_OPENCODE_PROVIDER,
     CODEX_AUTO_AGENT_XAI_PROVIDER as _CODEX_AUTO_AGENT_XAI_PROVIDER,
+    CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY as _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY,
+    CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS as _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS,
+    CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CODES as _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CODES,
     CODEX_AUTO_AGENT_ZAI_CODING_PLAN_PROVIDER as _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_PROVIDER,
     nvidia_completion_adapter_upstream_model as _nvidia_completion_adapter_upstream_model,
 )
-from .interfaces import ProviderAttributedModelUnavailableMatch
+from .interfaces import CooldownPublicationPlan, ProviderAttributedModelUnavailableMatch
 from .types import Payload
 from .retry import (
     OpenAIAlphaCapacityRetryBudget,
@@ -1885,6 +1888,8 @@ def _get_codex_auto_agent_candidate_cooldown_scope(
         return "account"
     if error_class in _CODEX_AUTO_AGENT_ALIBABA_TOKEN_PLAN_EXHAUSTED_ERROR_CLASSES:
         return "candidate"
+    if error_class == _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS:
+        return "account"
     if _is_opencode_zen_candidate(candidate):
         if error_class in {"upstream_timeout", "upstream_transient_internal", "provider_format_rejected"}:
             return "request_local"
@@ -3167,6 +3172,103 @@ def _zai_coding_plan_plain_auth_is_provider_attributed(
     )
 
 
+def _safe_zai_coding_plan_business_code(error_code: object) -> Optional[int]:
+    """Normalize a Coding Plan business code without accepting bools."""
+    if isinstance(error_code, bool):
+        return None
+    if isinstance(error_code, int):
+        return error_code
+    if isinstance(error_code, str) and error_code.strip().isdigit():
+        return int(error_code.strip())
+    return None
+
+
+def resolve_zai_coding_plan_quota_publication(
+    error_code: object,
+    *,
+    candidate_cooldown_key: str,
+) -> CooldownPublicationPlan:
+    """Pure publication plan for one Coding Plan business code.
+
+    Duration for account-wide quota uses the provider-neutral usage-limit
+    constant ``CODEX_AUTO_AGENT_DEFAULT_USAGE_LIMIT_COOLDOWN_SECONDS``.
+    No jitter is applied. Codes 1308, 1309, 1310, 1313, 1316, and 1317
+    publish only the shared Z.AI account key. Code 1302, 1311, ``None``,
+    and any unrecognized code stay on ``candidate_cooldown_key``. The
+    Alibaba account key is never written.
+    """
+
+    normalized_code = _safe_zai_coding_plan_business_code(error_code)
+    failure = classify_zai_coding_plan_failure(
+        status_code=429,
+        error_code=normalized_code,
+    )
+    account_quota = (
+        failure.kind == ZAICodingPlanFailureKind.QUOTA
+        and normalized_code in _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CODES
+    )
+    if account_quota:
+        account_key = _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY
+        return CooldownPublicationPlan(
+            memory_keys=(account_key,),
+            durable_keys=(account_key,),
+            duration_seconds=_CODEX_AUTO_AGENT_DEFAULT_USAGE_LIMIT_COOLDOWN_SECONDS,
+            applied_scope="account",
+        )
+    return CooldownPublicationPlan(
+        memory_keys=(candidate_cooldown_key,),
+        durable_keys=(candidate_cooldown_key,),
+        duration_seconds=_CODEX_AUTO_AGENT_DEFAULT_USAGE_LIMIT_COOLDOWN_SECONDS,
+        applied_scope="candidate",
+    )
+
+
+def _zai_coding_plan_account_quota_failure(
+    exc: Any,
+    *,
+    candidate: Optional[dict[str, Any]],
+) -> Optional[int]:
+    """Return the account-wide business code, or None.
+
+    Follows the plain-auth provider gate: Z.AI candidate, coding route
+    family, and a recognized quota code. Callers still require an
+    attempted, provider-returned call before treating this as attributed.
+    """
+
+    if not isinstance(candidate, dict):
+        return None
+    if candidate.get("provider") != _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_PROVIDER:
+        return None
+    if candidate.get("route_family") not in (None, _ZAI_CODING_PLAN_ROUTE_FAMILY):
+        return None
+    _error_type, error_code = _extract_codex_auto_agent_error_type_and_code(exc)
+    normalized_code = _safe_zai_coding_plan_business_code(error_code)
+    if normalized_code not in _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CODES:
+        return None
+    status_code = _extract_adapter_exception_status_code(exc)
+    failure = classify_zai_coding_plan_failure(
+        status_code=status_code if status_code is not None else 429,
+        error_code=normalized_code,
+        upstream_id=candidate.get("model"),
+    )
+    if failure.kind != ZAICodingPlanFailureKind.QUOTA:
+        return None
+    return normalized_code
+
+
+def _zai_coding_plan_account_quota_is_provider_attributed(
+    exc: Any,
+    *,
+    candidate: Optional[dict[str, Any]],
+    attempted_provider_call: bool,
+) -> bool:
+    return (
+        _zai_coding_plan_account_quota_failure(exc, candidate=candidate) is not None
+        and attempted_provider_call
+        and _exception_provider_returned(exc)
+    )
+
+
 def _is_openrouter_account_auth_failure(
     exc: Any,
     *,
@@ -3305,6 +3407,12 @@ def _classify_codex_auto_agent_retryable_exhaustion(
     )
     if alibaba_exhaustion_class is not None:
         return alibaba_exhaustion_class
+    if _zai_coding_plan_account_quota_is_provider_attributed(
+        exc,
+        candidate=candidate,
+        attempted_provider_call=attempted_provider_call,
+    ):
+        return _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS
     # Unconfirmed Alibaba quota text and local 429s stay generic rate limits.
     # Confirmed five-hour and weekly classes require the provider-returned
     # marker above; matching text without that marker must not become None.
@@ -3765,6 +3873,9 @@ def _get_codex_auto_agent_cooldown_seconds(
             )
         return _resolve_alibaba_token_plan_exhaustion_cooldown_seconds()
     tokens = _extract_codex_auto_agent_error_tokens(exc)
+    if error_class == _CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS:
+        # Same provider-neutral usage-limit duration as resolve_zai_coding_plan_quota_publication.
+        return _CODEX_AUTO_AGENT_DEFAULT_USAGE_LIMIT_COOLDOWN_SECONDS
     if error_class in {"usage_limit_reached", OPENROUTER_CREDIT_EXHAUSTED, "auth"}:
         resolved = _CODEX_AUTO_AGENT_DEFAULT_USAGE_LIMIT_COOLDOWN_SECONDS
         if header_wait is not None:
@@ -4029,6 +4140,9 @@ _HOST_FUNCTION_NAMES = (
     "_openai_responses_unpersisted_item_not_found_message",
     "_classify_alibaba_token_plan_quota_exhaustion_response",
     "_is_nvidia_completion_adapter_model_unavailable_response",
+    "resolve_zai_coding_plan_quota_publication",
+    "_zai_coding_plan_account_quota_failure",
+    "_zai_coding_plan_account_quota_is_provider_attributed",
     "_classify_codex_auto_agent_retryable_exhaustion",
     "_is_codex_auto_agent_retryable_exhaustion",
     "plan_responses_pre_commit_retry",

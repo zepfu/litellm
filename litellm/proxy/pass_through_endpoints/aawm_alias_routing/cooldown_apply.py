@@ -42,6 +42,8 @@ from litellm.llms.alibaba_token_plan.chat.transformation import (
 from .policy import (
     CODEX_AUTO_AGENT_ALIBABA_TOKEN_PLAN_EXHAUSTED_ERROR_CLASSES,
     CODEX_AUTO_AGENT_CONTINUATION_STATE_UNAVAILABLE_ERROR_CLASS,
+    CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY,
+    CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS,
     canonicalize_openrouter_native_responses_route_family,
 )
 from .types import Payload
@@ -232,6 +234,18 @@ def _resolve_auto_agent_cooldown_publication_plan(
             durable_keys=(cooldown_key,),
             duration_seconds=duration,
             applied_scope="candidate",
+            grok_account_quota_exhausted=grok_account_quota_exhausted,
+            kimi_failure_metadata=kimi_failure_metadata,
+        )
+    if error_class == CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS:
+        # Shared Coding Plan account key only. Do not also publish the
+        # selected candidate key, and do not touch the Alibaba account key.
+        account_key = CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY
+        return CooldownPublicationPlan(
+            memory_keys=(account_key,),
+            durable_keys=(account_key,),
+            duration_seconds=duration,
+            applied_scope="account",
             grok_account_quota_exhausted=grok_account_quota_exhausted,
             kimi_failure_metadata=kimi_failure_metadata,
         )
@@ -925,6 +939,14 @@ async def execute_cooldown_publication_transaction(  # noqa: PLR0915
                         if monthly_deadline is not None:
                             memory_kwargs["expires_at_epoch"] = monthly_deadline
                         publish_cooldown_memory_fn(**memory_kwargs)
+                        from litellm.proxy.pass_through_endpoints.aawm_alias_routing.selection import (
+                            stamp_zai_account_quota_publication_for_plan,
+                        )
+
+                        stamp_zai_account_quota_publication_for_plan(
+                            plan,
+                            state_manager=state_mgr,
+                        )
 
                     # Local commit: update index under the same mutation lease.
                     outcome = state_mgr.lane_identity_index.register_batch(
@@ -990,6 +1012,14 @@ async def execute_cooldown_publication_transaction(  # noqa: PLR0915
                     if monthly_deadline is not None:
                         memory_kwargs["expires_at_epoch"] = monthly_deadline
                     publish_cooldown_memory_fn(**memory_kwargs)
+                    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.selection import (
+                        stamp_zai_account_quota_publication_for_plan,
+                    )
+
+                    stamp_zai_account_quota_publication_for_plan(
+                        plan,
+                        state_manager=state_mgr,
+                    )
 
                 # Legacy persist (only when Redis is unconfigured, NOT when
                 # configured-but-unhealthy -- that case already failed closed).

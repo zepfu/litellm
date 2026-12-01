@@ -339,6 +339,9 @@ class AliasFamilyState:
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cooldown_until_monotonic_by_key: dict[str, float] = field(default_factory=dict)
+    # Generation that published each cooldown. Clearance of the Z.AI account
+    # key refuses a hydrated generation that is not strictly newer.
+    cooldown_publication_by_key: dict[str, dict[str, Any]] = field(default_factory=dict)
     cooldown_negative_until_monotonic_by_key: dict[str, float] = field(default_factory=dict)
     candidate_semantic_ineligibility_by_key: dict[str, dict[str, Any]] = field(
         default_factory=dict
@@ -505,6 +508,68 @@ class AliasFamilyState:
             self.clear_negative_cache(cooldown_key)
             bound_memory_map(self.cooldown_until_monotonic_by_key, max_size=max_size)
 
+    def record_cooldown_publication(
+        self,
+        cooldown_key: str,
+        *,
+        generation_id: str,
+        observed_at: float,
+    ) -> None:
+        """Remember the generation that published one cooldown key.
+
+        A later publication replaces the record only when its observed_at is
+        strictly newer, or when it is the same generation. An older generation
+        cannot overwrite a newer publication.
+        """
+
+        normalized_id = str(generation_id or "").strip()
+        if not normalized_id:
+            return
+        try:
+            observed = float(observed_at)
+        except (TypeError, ValueError):
+            return
+        if isinstance(observed_at, bool) or not math.isfinite(observed):
+            return
+        current = self.cooldown_publication_by_key.get(cooldown_key)
+        if isinstance(current, dict) and current.get("generation_id") != normalized_id:
+            current_observed = current.get("observed_at")
+            if isinstance(current_observed, (int, float)) and not isinstance(current_observed, bool):
+                if observed <= float(current_observed):
+                    return
+        self.cooldown_publication_by_key[cooldown_key] = {
+            "generation_id": normalized_id,
+            "observed_at": observed,
+        }
+
+    def active_cooldown_publication(
+        self,
+        cooldown_key: str,
+    ) -> tuple[str | None, float | None]:
+        """Return the generation that published a still-active cooldown.
+
+        An expired cooldown has no active publication. The record stays until
+        a clear or a newer publication replaces it, but callers that fence
+        clearance only see it while the cooldown itself is still in force.
+        """
+
+        now = time.monotonic()
+        until = self.cooldown_until_monotonic_by_key.get(cooldown_key, 0.0)
+        if until <= now:
+            return None, None
+        publication = self.cooldown_publication_by_key.get(cooldown_key)
+        if not isinstance(publication, dict):
+            return None, None
+        generation_id = publication.get("generation_id")
+        observed_at = publication.get("observed_at")
+        if not isinstance(generation_id, str) or not generation_id.strip():
+            return None, None
+        if isinstance(observed_at, bool) or not isinstance(observed_at, (int, float)):
+            return None, None
+        if not math.isfinite(float(observed_at)):
+            return None, None
+        return generation_id, float(observed_at)
+
     def hydrate_cooldown(
         self,
         cooldown_key: str,
@@ -585,6 +650,7 @@ class AliasFamilyState:
             if self.evidence_events_by_key.pop(key, None) is not None:
                 evidence_cleared.append(key)
             self.pending_recovery_by_key.pop(key, None)
+            self.cooldown_publication_by_key.pop(key, None)
         # Advance per-key generation so stale durable reads are detected.
         self.bump_generation(cooldown_keys)
         return positive_cleared, negative_cleared, evidence_cleared
@@ -643,6 +709,7 @@ class AliasFamilyState:
         needing to be rebound.
         """
         self.cooldown_until_monotonic_by_key.clear()
+        self.cooldown_publication_by_key.clear()
         self.cooldown_negative_until_monotonic_by_key.clear()
         self.candidate_semantic_ineligibility_by_key.clear()
         self.session_affinity_by_key.clear()

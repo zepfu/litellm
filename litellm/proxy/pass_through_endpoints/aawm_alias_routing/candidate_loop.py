@@ -134,7 +134,10 @@ from .lane_keys import (
     zen_account_cooldown_key,
 )
 from .durable import get_aawm_alias_routing_state_namespace
-from .policy import CODEX_AUTO_AGENT_OPENROUTER_PROVIDER
+from .policy import (
+    CODEX_AUTO_AGENT_OPENROUTER_PROVIDER,
+    CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS,
+)
 from .pre_commit_retry import (
     ClientDisconnectedCancellation,
     OpenAIAlphaCapacityRetryBudget,
@@ -1510,9 +1513,26 @@ def _classify_codex_zai_coding_plan_candidate_failure(
             and getattr(exc, "provider_returned", False) is not True
         )
     ):
+        # A local missing-key authentication error is terminal even though
+        # the status is a codeless 401. A plain unmarked 401 stays None.
+        if _exception_chain_contains_type(exc, ZAICodingPlanAuthenticationError):
+            return "provider_terminal_error"
         return None
     if failure.kind == ZAICodingPlanFailureKind.FORBIDDEN:
         setattr(exc, "_aawm_zai_coding_plan_safe_failure", "provider_forbidden")
+    if (
+        failure.kind == ZAICodingPlanFailureKind.QUOTA
+        and _error_signals._zai_coding_plan_account_quota_is_provider_attributed(
+            exc,
+            candidate=candidate,
+            attempted_provider_call=attempted_provider_call,
+        )
+    ):
+        # The loop classifies Coding Plan failures before the generic
+        # exhaustion classifier. Provider-attributed account quota must
+        # publish the shared key instead of a candidate usage-limit key.
+        # A local or unmarked 429 keeps the candidate class below.
+        return CODEX_AUTO_AGENT_ZAI_CODING_PLAN_ACCOUNT_QUOTA_ERROR_CLASS
     if failure.kind != ZAICodingPlanFailureKind.UNKNOWN:
         return _ZAI_CODING_PLAN_KIND_TO_ERROR_CLASS.get(failure.kind)
     if _exception_chain_contains_type(exc, ZAICodingPlanAuthenticationError):
