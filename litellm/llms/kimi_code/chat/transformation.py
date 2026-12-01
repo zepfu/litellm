@@ -265,7 +265,9 @@ class KimiCodeChatConfig(OpenAIGPTConfig):
         self._validate_api_base(api_base)
         snapshot = self._bound_or_fresh(api_base=api_base)
         try:
-            base = snapshot.endpoint_url.rsplit("/", 1)[0]
+            # The provider resolver needs the API base; get_complete_url uses
+            # this same snapshot's full endpoint URL for the outbound request.
+            base = snapshot.endpoint_url.removesuffix("/chat/completions")
             return base, snapshot.access_token
         finally:
             self._release_if_ephemeral()
