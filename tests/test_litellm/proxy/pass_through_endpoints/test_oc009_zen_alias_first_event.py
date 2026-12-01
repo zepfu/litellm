@@ -105,6 +105,7 @@ def _install(
     completion_response: _CandidateStream,
     shared_session: _SharedSession,
     responses_events: list[Any],
+    use_shipped_sse: bool = False,
 ) -> dict[str, Any]:
     body = {"model": "opencode_zen/big-pickle", "stream": True}
     normalized = _normalized(body)
@@ -167,7 +168,11 @@ def _install(
         "_perform_opencode_zen_completion_call": AsyncMock(
             return_value=completion_response
         ),
-        "_responses_sse_from_iterator": _responses_sse,
+        "_responses_sse_from_iterator": (
+            sse_mod._responses_sse_from_iterator
+            if use_shipped_sse
+            else _responses_sse
+        ),
         "_record_adapted_completed_route_rollup_turn": MagicMock(),
         "litellm": SimpleNamespace(
             acompletion=AsyncMock(return_value=completion_response),
@@ -178,7 +183,8 @@ def _install(
     host["_perform_opencode_zen_completion_call"] = AsyncMock(
         return_value=completion_response
     )
-    host["_responses_sse_from_iterator"] = _responses_sse
+    if not use_shipped_sse:
+        host["_responses_sse_from_iterator"] = _responses_sse
     host["_get_proxy_shared_aiohttp_session"] = MagicMock(return_value=shared_session)
     return host
 
@@ -211,31 +217,56 @@ def _tracker(response: Any) -> Any:
     return response._aawm_opencode_zen_alias_stream_tracker
 
 
+class _FailingResponsesIterator:
+    """Responses iterator that raises before any event. Uses the shipped SSE path."""
+
+    def __init__(self) -> None:
+        self.closed = 0
+
+    def __aiter__(self) -> "_FailingResponsesIterator":
+        return self
+
+    async def __anext__(self) -> Any:
+        raise RuntimeError("zen upstream failed before first event")
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
 @pytest.mark.asyncio
 async def test_pre_first_exception_releases_and_stays_fallback_eligible() -> None:
     shared = _SharedSession()
     upstream = _CandidateStream([])
-    host = _install(
-        completion_response=upstream,
-        shared_session=shared,
-        responses_events=[RuntimeError("zen upstream failed before first event")],
-    )
-    with pytest.raises(RuntimeError, match="before first event") as exc_info:
-        await host["_handle_codex_opencode_zen_adapter_route"](
-            endpoint="/v1/responses",
-            request=_request(),
-            fastapi_response=MagicMock(),
-            user_api_key_dict=MagicMock(),
-            prepared_request_body={"model": "opencode_zen/big-pickle", "stream": True},
-            adapter_model="opencode_zen/big-pickle",
-            use_alias_candidate_probe=True,
+    failing_iterator = _FailingResponsesIterator()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            codex_candidate_calls,
+            "_build_opencode_zen_streaming_iterator",
+            lambda **kwargs: failing_iterator,
         )
+        host = _install(
+            completion_response=upstream,
+            shared_session=shared,
+            responses_events=[],
+            use_shipped_sse=True,
+        )
+        with pytest.raises(RuntimeError, match="before first event") as exc_info:
+            await host["_handle_codex_opencode_zen_adapter_route"](
+                endpoint="/v1/responses",
+                request=_request(),
+                fastapi_response=MagicMock(),
+                user_api_key_dict=MagicMock(),
+                prepared_request_body={"model": "opencode_zen/big-pickle", "stream": True},
+                adapter_model="opencode_zen/big-pickle",
+                use_alias_candidate_probe=True,
+            )
     failure = getattr(exc_info.value, "_aawm_zen_failure", None)
     assert isinstance(failure, ZenFailure)
     assert failure.route == "alias"
     assert failure.fallback is True
     assert getattr(exc_info.value, "attempted_provider_call", None) is True
     assert upstream.aclose_calls == 1
+    assert failing_iterator.closed == 1
     assert shared.close_calls == 0
     assert shared.aclose_calls == 0
 

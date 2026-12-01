@@ -145,9 +145,10 @@ def _iter_with_tracker(
 def _raise_alias_first_event_failure(exc: BaseException) -> None:
     """Attach alias ZenFailure and raise into the candidate loop.
 
-    A bare exception has no upstream status. Stamp 503 so the existing
-    classifier treats it as a transient alias failure (fallback stays
-    eligible) instead of a non-fallback terminal outcome.
+    A bare exception has no upstream status. The SSE iterator classifies it
+    before this helper runs, and that cache is terminal/502 with fallback
+    off. Stamp 503 first, drop the stale cache, then classify again so the
+    shared policy records a transient alias failure that can fall back.
     """
     if not isinstance(exc, Exception):
         raise exc
@@ -156,7 +157,17 @@ def _raise_alias_first_event_failure(exc: BaseException) -> None:
     )
 
     if not isinstance(getattr(exc, "status_code", None), int):
-        setattr(exc, "status_code", 503)
+        try:
+            exc.status_code = 503
+        except (AttributeError, TypeError):
+            setattr(exc, "status_code", 503)
+        # The pre-first SSE hook already cached a terminal/502 ZenFailure.
+        # That cache ignores a later status stamp, so drop it and classify
+        # the stamped 503.
+        try:
+            delattr(exc, "_aawm_zen_failure")
+        except (AttributeError, TypeError):
+            pass
     _opencode_zen_alias_stream_error(exc)
     raise exc
 
