@@ -11651,7 +11651,13 @@ async def _handle_codex_opencode_zen_adapter_route(
             litellm_metadata=litellm_metadata,
         )
         if use_alias_candidate_probe:
-            return StreamingResponse(
+            # OC-009: peek one Responses event before the candidate loop can
+            # commit. Pre-first failure raises; a valid event defers promotion.
+            from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.opencode_zen_alias_stream import (
+                commit_opencode_zen_alias_stream_after_first_event,
+            )
+
+            alias_stream = StreamingResponse(
                 _responses_sse_from_iterator(
                     streaming_iterator,
                     on_complete=lambda: _record_adapted_completed_route_rollup_turn(
@@ -11661,6 +11667,12 @@ async def _handle_codex_opencode_zen_adapter_route(
                     on_stream_error=_opencode_zen_alias_stream_error,
                 ),
                 media_type="text/event-stream",
+            )
+            return await commit_opencode_zen_alias_stream_after_first_event(
+                alias_stream,
+                completion_response=completion_response,
+                shared_session=completion_call_kwargs.get("shared_session"),
+                max_bytes=_OPENCODE_ZEN_DIRECT_PEEK_MAX_BYTES,
             )
         stream_response = StreamingResponse(
             _terminalize_opencode_zen_direct_sse(
