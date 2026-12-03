@@ -4962,7 +4962,9 @@ def _cursor_replay_function_call_output_items(
                     item=item,
                 )
         if allow_missing_metadata:
-            if item_id is None or (metadata_present and metadata is None):
+            # Retained full history may omit Codex id and metadata together.
+            # A present metadata key that is None is still malformed.
+            if metadata_present and metadata is None:
                 return _cursor_replay_rejected(
                     "fresh_body_copy",
                     "metadata_shape",

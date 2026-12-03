@@ -20,6 +20,10 @@ from litellm.llms.cursor_agent.connect import (
 from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
     codex_candidate_calls,
 )
+from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
+    SessionOwnerLease,
+    set_request_session_owner_lease,
+)
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing.schema_rejections import (
     extract_schema_rejection,
 )
@@ -2147,6 +2151,181 @@ def test_cursor_retained_session_consumes_function_call_output_without_new_run(
     assert "selected@example.com" in rendered
     with pytest.raises(CursorConnectError, match="consumed"):
         codex_candidate_calls._peek_cursor_replay_state("resp-retained")
+
+
+def test_cursor_retained_full_history_accepts_idless_function_call_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeRetainedSession:
+        def __init__(self) -> None:
+            self.outputs: list[list[tuple[str, Any]]] = []
+            self.closed = False
+
+        async def continue_with_tool_outputs(
+            self,
+            outputs: list[tuple[str, Any]],
+        ) -> CursorAgentRunResult:
+            self.outputs.append(outputs)
+            return CursorAgentRunResult(text="read complete", turn_ended=True)
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def aclose(self) -> None:
+            self.close()
+
+    class FakeCursorClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def run(
+            self,
+            payload: dict[str, Any],
+            **kwargs: Any,
+        ) -> CursorAgentRunResult:
+            raise AssertionError("retained full history must not start a fresh run")
+
+    monkeypatch.setattr(
+        "litellm.llms.cursor_agent.connect.CursorAgentConnectClient",
+        FakeCursorClient,
+    )
+
+    owner_scope = ("owner-cache", "owner-id")
+    session = FakeRetainedSession()
+    prior_messages = [
+        {"role": "user", "content": "run the requested read"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "read-call",
+                    "type": "function",
+                    "function": {
+                        "name": "exec_command",
+                        "arguments": '{"cmd":"read"}',
+                    },
+                }
+            ],
+        },
+    ]
+    codex_candidate_calls._store_cursor_replay_state(
+        "resp-retained-full-history",
+        messages=prior_messages,
+        tools=[],
+        retained_session=session,
+        owner_scope=owner_scope,
+        pending_call_ids=["read-call"],
+    )
+    request = _request()
+    set_request_session_owner_lease(
+        request,
+        SessionOwnerLease(
+            session_identity="session-retained",
+            cache_key=owner_scope[0],
+            owner_id=owner_scope[1],
+        ),
+    )
+    body = {
+        "model": "work",
+        "input": [
+            {"role": "user", "content": "run the requested read"},
+            {
+                "type": "function_call",
+                "id": "fc_read-call",
+                "name": "exec_command",
+                "arguments": '{"cmd":"read"}',
+                "call_id": "read-call",
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "read-call",
+                "output": "LITELLM_CURSOR_READ_V1:envelope",
+            },
+        ],
+    }
+    assert set(body["input"][2]) == {"type", "call_id", "output"}
+
+    response = asyncio.run(
+        codex_candidate_calls._perform_codex_auto_agent_cursor_agent_request(
+            endpoint="/v1/responses",
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=None,
+            candidate=_candidate(),
+            candidate_body=body,
+            target_url="",
+            api_key="access-token",
+            forward_headers=False,
+        )
+    )
+
+    assert json.loads(response.body)["output_text"] == "read complete"
+    assert session.outputs == [
+        [("read-call", "LITELLM_CURSOR_READ_V1:envelope")]
+    ]
+
+
+def test_cursor_function_call_output_missing_metadata_keeps_id_pairing() -> None:
+    idless_item = {
+        "type": "function_call_output",
+        "call_id": "read-call",
+        "output": "LITELLM_CURSOR_READ_V1:envelope",
+    }
+    accepted = codex_candidate_calls._cursor_replay_function_call_output_items(
+        {"input": [idless_item]},
+        allow_missing_metadata=True,
+    )
+    assert accepted.rejection is None
+    assert accepted.value == [
+        {
+            "type": "function_call_output",
+            "call_id": "read-call",
+            "output": "LITELLM_CURSOR_READ_V1:envelope",
+        }
+    ]
+
+    metadata_none = {
+        **idless_item,
+        "internal_chat_message_metadata_passthrough": None,
+    }
+    rejected_none = codex_candidate_calls._cursor_replay_function_call_output_items(
+        {"input": [metadata_none]},
+        allow_missing_metadata=True,
+    )
+    assert rejected_none.rejection is not None
+    assert rejected_none.rejection.reason == "metadata_shape"
+
+    idless_with_metadata = {
+        "type": "function_call_output",
+        "call_id": "read-call",
+        "output": "LITELLM_CURSOR_READ_V1:envelope",
+        "internal_chat_message_metadata_passthrough": {
+            "turn_id": "01a06244-8523-79c2-b8ff-59238c523de8",
+            "create_time": 1788355059.5830524,
+        },
+    }
+    rejected_stock = codex_candidate_calls._cursor_replay_function_call_output_items(
+        {"input": [idless_with_metadata]},
+        allow_missing_metadata=False,
+    )
+    assert rejected_stock.rejection is not None
+    assert rejected_stock.rejection.reason == "metadata_shape"
+
+    id_without_metadata = {
+        "type": "function_call_output",
+        "id": "fco_01a06244-9f7f-7fe1-869b-23d587ad56f1",
+        "call_id": "read-call",
+        "output": "LITELLM_CURSOR_READ_V1:envelope",
+    }
+    rejected_unpaired_id = (
+        codex_candidate_calls._cursor_replay_function_call_output_items(
+            {"input": [id_without_metadata]},
+            allow_missing_metadata=False,
+        )
+    )
+    assert rejected_unpaired_id.rejection is not None
+    assert rejected_unpaired_id.rejection.reason == "metadata_shape"
 
 
 def test_cursor_continuation_requires_matching_function_call() -> None:
