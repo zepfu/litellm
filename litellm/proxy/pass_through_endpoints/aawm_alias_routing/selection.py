@@ -123,6 +123,7 @@ _is_kimi_code_candidate: Optional[Callable[[Optional[dict[str, Any]]], bool]] = 
 _get_kimi_managed_account_cooldown_key: Optional[Callable[[], str]] = None
 _kimi_metadata_gate: Optional[KimiMetadataGate] = None
 _kimi_quota_table: Optional[KimiQuotaTable] = None
+_kimi_request_gate_hosts: list[dict] = []
 _get_codex_quota_observation_pool: Optional[Callable[[], Awaitable[Any]]] = None
 _get_codex_quota_observation_environment: Optional[Callable[[], Optional[str]]] = None
 
@@ -2018,6 +2019,9 @@ def bind_kimi_request_gates(
     global _kimi_metadata_gate, _kimi_quota_table
     _kimi_metadata_gate = metadata_gate
     _kimi_quota_table = quota_table
+    for host_globals in _kimi_request_gate_hosts:
+        host_globals["_kimi_metadata_gate"] = _kimi_metadata_gate
+        host_globals["_kimi_quota_table"] = _kimi_quota_table
 
 
 def _apply_kimi_code_request_gates(
@@ -8344,6 +8348,7 @@ _HOST_FUNCTION_NAMES = (
     "_apply_anthropic_auto_agent_forced_candidate_cooldown",
     "_apply_codex_auto_agent_adapter_local_candidate_cooldown",
     "_apply_kimi_code_managed_account_lane_cooldown",
+    "_apply_kimi_code_request_gates",
     "_apply_codex_auto_agent_grok_account_lane_cooldown",
     "_hydrate_shared_account_quota_observations",
     "_apply_codex_auto_agent_alibaba_token_plan_account_cooldown",
@@ -8703,6 +8708,19 @@ def install(host_globals: dict) -> None:
         ),
         "_is_kimi_code_candidate": _is_kimi_code_candidate,
         "_get_kimi_managed_account_cooldown_key": _get_kimi_managed_account_cooldown_key,
+        "_CODEX_AUTO_AGENT_KIMI_CODE_PROVIDER": (
+            _CODEX_AUTO_AGENT_KIMI_CODE_PROVIDER
+        ),
+        "_CODEX_AUTO_AGENT_KIMI_CODE_LANE_KEY": (
+            _CODEX_AUTO_AGENT_KIMI_CODE_LANE_KEY
+        ),
+        "_kimi_metadata_gate": _kimi_metadata_gate,
+        "_kimi_quota_table": _kimi_quota_table,
+        "kimi_metadata_skip_reason": kimi_metadata_skip_reason,
+        "kimi_quota_skip": kimi_quota_skip,
+        "time": time,
         "datetime": datetime,
         "timezone": timezone,
     })
+    if all(existing is not host_globals for existing in _kimi_request_gate_hosts):
+        _kimi_request_gate_hosts.append(host_globals)
