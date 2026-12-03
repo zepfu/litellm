@@ -5112,21 +5112,52 @@ class TestOpenRouterAdapterRetry:
             repo_root / "litellm" / "bundled_model_prices_and_context_window_fallback.json",
         ]
         expected = {
-            "gpt-5.6-sol": (5e-06, 3e-05, 6.25e-06, 5e-07),
-            "gpt-5.6-terra": (2.5e-06, 1.5e-05, 3.125e-06, 2.5e-07),
-            "gpt-5.6-luna": (1e-06, 6e-06, 1.25e-06, 1e-07),
+            "gpt-5.6-sol": {
+                "input_cost_per_token": 5e-06,
+                "output_cost_per_token": 3e-05,
+                "cache_read_input_token_cost": 5e-07,
+                "cache_creation_input_token_cost": 6.25e-06,
+                "cache_creation_input_token_cost_above_1hr": 1.25e-05,
+                "input_cost_per_token_above_272k_tokens": 1e-05,
+                "output_cost_per_token_above_272k_tokens": 4.5e-05,
+                "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+                "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
+                "cache_creation_input_token_cost_above_1hr_above_272k_tokens": 2.5e-05,
+            },
+            "gpt-5.6-terra": {
+                "input_cost_per_token": 2e-06,
+                "output_cost_per_token": 1.2e-05,
+                "cache_read_input_token_cost": 2e-07,
+                "cache_creation_input_token_cost": 2.5e-06,
+                "cache_creation_input_token_cost_above_1hr": 5e-06,
+                "input_cost_per_token_above_272k_tokens": 4e-06,
+                "output_cost_per_token_above_272k_tokens": 1.8e-05,
+                "cache_read_input_token_cost_above_272k_tokens": 4e-07,
+                "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
+                "cache_creation_input_token_cost_above_1hr_above_272k_tokens": 1e-05,
+            },
+            "gpt-5.6-luna": {
+                "input_cost_per_token": 2e-07,
+                "output_cost_per_token": 1.2e-06,
+                "cache_read_input_token_cost": 2e-08,
+                "cache_creation_input_token_cost": 2.5e-07,
+                "cache_creation_input_token_cost_above_1hr": 5e-07,
+                "input_cost_per_token_above_272k_tokens": 4e-07,
+                "output_cost_per_token_above_272k_tokens": 1.8e-06,
+                "cache_read_input_token_cost_above_272k_tokens": 4e-08,
+                "cache_creation_input_token_cost_above_272k_tokens": 5e-07,
+                "cache_creation_input_token_cost_above_1hr_above_272k_tokens": 1e-06,
+            },
         }
         for pricing_map_path in pricing_map_paths:
             pricing_map = json.loads(pricing_map_path.read_text())
-            for model, (inp, out, cache_w, cache_r) in expected.items():
+            for model, expected_rates in expected.items():
                 info = pricing_map[model]
                 assert info["litellm_provider"] == "openai"
                 assert info["mode"] == "chat"
                 assert info["supported_endpoints"] == ["/v1/responses"]
-                assert info["input_cost_per_token"] == inp
-                assert info["output_cost_per_token"] == out
-                assert info["cache_creation_input_token_cost"] == cache_w
-                assert info["cache_read_input_token_cost"] == cache_r
+                for field, rate in expected_rates.items():
+                    assert info[field] == rate
                 assert "max_input_tokens" not in info
                 assert info["supports_reasoning"] is True
                 assert info["supports_none_reasoning_effort"] is True
