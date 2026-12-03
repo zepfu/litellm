@@ -7570,6 +7570,7 @@ _XAI_DEFERRED_STREAM_VALIDATION_FAILURE_CODES = frozenset(
         "missing_terminal_response",
         "repetitive_output_failure",
         "stream_closed_before_validation",
+        "stream_error",
         "stream_prefetch_aborted",
         "stream_prefetch_cancelled",
         "unsuccessful_terminal_status",
@@ -7961,11 +7962,20 @@ def _make_xai_deferred_stream_observer(
                 ),
                 "terminal_status": terminal_status,
             }
-            if valid is False:
-                snapshot["validation_failure_reason_code"] = _normalize_status(
-                    state_value.get("invalid_reason") or state_value.get("reason"),
-                    _XAI_DEFERRED_STREAM_VALIDATION_FAILURE_CODES,
-                )
+            validation_reason = state_value.get("invalid_reason") or state_value.get(
+                "reason"
+            )
+            failure_reason_code = _normalize_status(
+                validation_reason,
+                _XAI_DEFERRED_STREAM_VALIDATION_FAILURE_CODES,
+            )
+            rejected = (
+                state_value.get("invalid") is True
+                or (complete is True and valid is False)
+                or failure_reason_code == "stream_error"
+            )
+            if rejected:
+                snapshot["validation_failure_reason_code"] = failure_reason_code
             return snapshot
 
         def _exception_category(value: Any) -> Optional[str]:

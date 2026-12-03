@@ -146,19 +146,42 @@ def test_observer_emits_healthy_validator_decision_when_flag_on(monkeypatch) -> 
 def test_observer_logs_only_known_validation_failure_codes(monkeypatch) -> None:
     monkeypatch.delenv("AAWM_ALIAS_ROUTE_LOG_HEALTHY", raising=False)
     reason_cases = (
-        ("invalid_reason", "malformed_sse_event", "malformed_sse_event"),
-        ("reason", "unrecognized validator detail", "other"),
-    )
-    for reason_field, reason, expected_code in reason_cases:
-        observe = _observer(
+        (
+            {
+                "complete": False,
+                "valid": False,
+                "invalid": True,
+                "terminal_seen": False,
+                "terminal_status": "in_progress",
+                "invalid_reason": "malformed_sse_event",
+            },
+            "malformed_sse_event",
+        ),
+        (
             {
                 "complete": True,
                 "valid": False,
+                "invalid": False,
                 "terminal_seen": True,
                 "terminal_status": "completed",
-                reason_field: reason,
-            }
-        )
+                "reason": "unrecognized validator detail",
+            },
+            "other",
+        ),
+        (
+            {
+                "complete": False,
+                "valid": False,
+                "invalid": False,
+                "terminal_seen": False,
+                "terminal_status": "in_progress",
+                "reason": "stream_error",
+            },
+            "stream_error",
+        ),
+    )
+    for validation_state, expected_code in reason_cases:
+        observe = _observer(validation_state)
         with patch(
             "litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity.verbose_aawm_route_logger.info"
         ) as info:
@@ -169,7 +192,29 @@ def test_observer_logs_only_known_validation_failure_codes(monkeypatch) -> None:
             f'"validation_failure_reason_code":"{expected_code}"' in message
         )
         if expected_code == "other":
-            assert reason not in message
+            assert "unrecognized validator detail" not in message
+
+
+def test_observer_omits_pending_validation_reason(monkeypatch) -> None:
+    monkeypatch.delenv("AAWM_ALIAS_ROUTE_LOG_HEALTHY", raising=False)
+    observe = _observer(
+        {
+            "complete": False,
+            "valid": False,
+            "invalid": False,
+            "terminal_seen": False,
+            "terminal_status": "in_progress",
+            "reason": "awaiting_terminal_validation",
+        }
+    )
+    with patch(
+        "litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity.verbose_aawm_route_logger.info"
+    ) as info:
+        observe("validator_decision", validation_ok=False)
+    info.assert_called_once()
+    message = info.call_args.args[0]
+    assert '"validation_failure_reason_code"' not in message
+    assert "awaiting_terminal_validation" not in message
 
 
 def test_xai_deferred_stream_suppresses_completed_valid_post_terminal_cancel(
