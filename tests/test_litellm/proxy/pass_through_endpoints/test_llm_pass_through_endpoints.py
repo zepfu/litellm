@@ -3284,9 +3284,9 @@ class TestPassThroughRequestRetryableFailures:
         assert combined.count(b"data: [DONE]") == 1
         expected_terminal_metadata = {
             "stream_failure_stage": "stream_interrupted_after_first_byte",
-            "stream_chunks_seen": 1,
-            "stream_bytes_seen": len(chunks[0]),
-            "stream_hidden_retry_safe": False,
+            "stream_chunks_seen": "1",
+            "stream_bytes_seen": str(len(chunks[0])),
+            "stream_hidden_retry_safe": "false",
             "provider": "openai",
             "model": "gpt-5.4-mini",
             "model_alias": "basic",
@@ -3318,6 +3318,17 @@ class TestPassThroughRequestRetryableFailures:
         assert list(failed_payload["response"]["metadata"]) == list(
             expected_terminal_metadata
         )
+        assert all(
+            isinstance(value, str)
+            for value in failed_payload["response"]["metadata"].values()
+        )
+        metadata = success_handler_kwargs["litellm_params"]["metadata"]
+        assert metadata["stream_chunks_seen"] == 1
+        assert metadata["stream_bytes_seen"] == len(chunks[0])
+        assert metadata["stream_hidden_retry_safe"] is False
+        assert isinstance(metadata["stream_chunks_seen"], int)
+        status_message = status_events[0]["message"] if status_events else ""
+        assert "stream_chunks_seen=1" in status_message
         assert status_events
         assert len(status_events) == 1
         assert status_events[0]["status"] == "Failed"
@@ -3361,6 +3372,164 @@ class TestPassThroughRequestRetryableFailures:
         assert terminal_error_kwargs["marker"] is success_handler_kwargs["litellm_params"]["metadata"]
         logging_obj.async_failure_handler.assert_awaited_once()
         assert streaming_logger_calls == []
+
+    @pytest.mark.asyncio
+    async def test_grok_responses_timeout_stringifies_metadata_chunk_count(  # noqa: PLR0915
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        target_url = "https://cli-chat-proxy.grok.com/v1/responses"
+        chunk_count = 57
+        error_context = {
+            "source": "pass_through_endpoint",
+            "container": "test-container",
+            "endpoint": "/grok/v1/responses",
+            "upstream_url": target_url,
+            "provider": "xai",
+            "model": "grok-4.7",
+            "model_alias": "grok-4.7",
+            "route_family": "grok_cli_chat_proxy",
+            "status_code": None,
+            "trace_id": "trace-grok-after-first-byte",
+            "litellm_call_id": "call-grok-after-first-byte",
+        }
+
+        class PartiallyFailingGrokStreamingResponse:
+            headers = httpx.Headers({})
+
+            def __init__(self, chunks_before_timeout: int):
+                self._chunks_before_timeout = chunks_before_timeout
+
+            async def aiter_bytes(self):
+                for index in range(self._chunks_before_timeout):
+                    yield (
+                        f'event: response.output_text.delta\ndata: {{"type":"response.output_text.delta","index":{index}}}\n\n'
+                    ).encode("utf-8")
+                raise httpx.ReadTimeout(
+                    "Timeout on reading data from socket",
+                    request=httpx.Request("POST", target_url),
+                )
+
+        saved_handlers, saved_level, saved_propagate = self._install_aawm_error_log_handler(tmp_path, monkeypatch)
+
+        async def _noop_streaming_logger(**kwargs):
+            return None
+
+        monkeypatch.setattr(
+            PassThroughStreamingHandler,
+            "_route_streaming_logging_to_handler",
+            _noop_streaming_logger,
+        )
+        status_events: list[dict[str, Any]] = []
+
+        def _capture_status_event(**kwargs):
+            status_events.append(kwargs)
+
+        monkeypatch.setattr(
+            "litellm.proxy.pass_through_endpoints.streaming_handler.emit_aawm_route_status_event",
+            _capture_status_event,
+        )
+        monkeypatch.setattr(
+            "litellm.proxy.pass_through_endpoints.streaming_handler.record_aawm_route_rollup",
+            lambda **kwargs: None,
+        )
+        monkeypatch.setattr(
+            "litellm.proxy.pass_through_endpoints.streaming_handler._emit_aawm_terminal_error",
+            lambda *args, **kwargs: None,
+        )
+
+        logging_obj = MagicMock()
+        logging_obj.async_failure_handler = AsyncMock()
+        logging_obj.async_success_handler = AsyncMock()
+        success_handler_kwargs = {
+            "litellm_params": {
+                "metadata": {
+                    "aawm_route_rollup_context": {
+                        "group_header_label": "Grok/litellm",
+                        "incoming_endpoint": "/grok/v1/responses",
+                        "outgoing_target": target_url,
+                        "model_label": "grok-4.7",
+                    }
+                }
+            }
+        }
+        try:
+            chunks: list[bytes] = []
+            async for chunk in PassThroughStreamingHandler.chunk_processor(
+                response=PartiallyFailingGrokStreamingResponse(chunk_count),  # type: ignore[arg-type]
+                request_body={"model": "grok-4.7"},
+                litellm_logging_obj=logging_obj,
+                endpoint_type=EndpointType.OPENAI,
+                start_time=datetime.now(),
+                passthrough_success_handler_obj=MagicMock(),
+                url_route=target_url,
+                custom_llm_provider="xai",
+                success_handler_kwargs=success_handler_kwargs,
+                error_log_context=error_context,
+            ):
+                chunks.append(chunk)
+        finally:
+            self._restore_verbose_proxy_logger(
+                saved_handlers,
+                saved_level,
+                saved_propagate,
+            )
+
+        failed_chunk = next(chunk for chunk in chunks if b"event: response.failed" in chunk)
+        failed_payload = json.loads(failed_chunk.split(b"\ndata: ", 1)[1])
+        metadata_on_wire = failed_payload["response"]["metadata"]
+        assert metadata_on_wire["stream_chunks_seen"] == str(chunk_count)
+        assert metadata_on_wire["stream_hidden_retry_safe"] == "false"
+        assert all(isinstance(value, str) for value in metadata_on_wire.values())
+        encoded = failed_chunk.decode("utf-8")
+        assert f'"stream_chunks_seen":"{chunk_count}"' in encoded
+        metadata_start = encoded.index('"metadata":')
+        metadata_body = encoded[metadata_start:]
+        assert not re.search(r":-?\d+(?:\.\d+)?(?=[,}])", metadata_body)
+        assert not re.search(r":(?:true|false|null)(?=[,}])", metadata_body)
+
+        log_metadata = success_handler_kwargs["litellm_params"]["metadata"]
+        assert log_metadata["stream_chunks_seen"] == chunk_count
+        assert isinstance(log_metadata["stream_chunks_seen"], int)
+        assert isinstance(log_metadata["stream_bytes_seen"], int)
+        assert log_metadata["stream_hidden_retry_safe"] is False
+        assert log_metadata["aawm_stream_chunk_count"] == chunk_count
+        assert isinstance(log_metadata["aawm_stream_chunk_count"], int)
+        assert status_events
+        assert f"stream_chunks_seen={chunk_count}" in status_events[0]["message"]
+        assert f"stream_bytes_seen={log_metadata['stream_bytes_seen']}" in status_events[0]["message"]
+
+        incomplete_chunks, incomplete_payload = (
+            PassThroughStreamingHandler._build_post_first_byte_terminal_stream_chunks(
+                endpoint_type=EndpointType.OPENAI,
+                url_route=target_url,
+                custom_llm_provider="xai",
+                failure_context={
+                    **error_context,
+                    "stream_failure_stage": "stream_interrupted_after_first_byte",
+                    "stream_chunks_seen": chunk_count,
+                    "stream_bytes_seen": log_metadata["stream_bytes_seen"],
+                    "stream_hidden_retry_safe": False,
+                    "stream_idle_ms": 12.5,
+                    "request_id": None,
+                },
+                incomplete_reason="upstream_stream_ended_without_terminal_event",
+            )
+        )
+        incomplete_wire = incomplete_payload["response"]["metadata"]
+        assert incomplete_payload["type"] == "response.incomplete"
+        assert incomplete_wire["stream_chunks_seen"] == str(chunk_count)
+        assert incomplete_wire["stream_idle_ms"] == "12.5"
+        assert incomplete_wire["stream_hidden_retry_safe"] == "false"
+        assert "request_id" not in incomplete_wire
+        assert all(isinstance(value, str) for value in incomplete_wire.values())
+        incomplete_encoded = incomplete_chunks[0].decode("utf-8")
+        incomplete_metadata = incomplete_encoded[incomplete_encoded.index('"metadata":') :]
+        assert not re.search(r":-?\d+(?:\.\d+)?(?=[,}])", incomplete_metadata)
+        assert not re.search(r":(?:true|false|null)(?=[,}])", incomplete_metadata)
+        assert error_context["stream_chunks_seen"] == chunk_count
+        assert isinstance(error_context["stream_chunks_seen"], int)
 
     @pytest.mark.asyncio
     async def test_post_open_codex_token_failure_reaches_consumer_with_managed_route(

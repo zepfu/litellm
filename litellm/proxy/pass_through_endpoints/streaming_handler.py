@@ -5747,6 +5747,48 @@ class PassThroughStreamingHandler:
             return carried
         return carried
 
+    _RESPONSES_METADATA_VALUE_MAX_CHARS = 512
+
+    @staticmethod
+    def _responses_metadata_string(value: Any) -> Optional[str]:
+        """Render one Responses metadata value as an OpenAI string.
+
+        Response.metadata values are strings. Grok CLI rejects a JSON integer
+        or boolean in that map, so the synthetic terminal must not emit them.
+        """
+
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            text = "true" if value else "false"
+        elif isinstance(value, (int, float)):
+            text = json.dumps(value)
+        elif isinstance(value, str):
+            text = value
+        elif isinstance(value, (dict, list)):
+            text = json.dumps(value, separators=(",", ":"), default=str)
+        else:
+            text = str(value)
+        if len(text) > PassThroughStreamingHandler._RESPONSES_METADATA_VALUE_MAX_CHARS:
+            return text[: PassThroughStreamingHandler._RESPONSES_METADATA_VALUE_MAX_CHARS]
+        return text
+
+    @staticmethod
+    def _stringify_responses_metadata(
+        metadata: Mapping[str, Any],
+    ) -> Dict[str, str]:
+        """Copy a terminal metadata map to string values for the client wire."""
+
+        string_metadata: Dict[str, str] = {}
+        for key, value in metadata.items():
+            if key is None:
+                continue
+            text = PassThroughStreamingHandler._responses_metadata_string(value)
+            if text is None:
+                continue
+            string_metadata[str(key)] = text
+        return string_metadata
+
     @staticmethod
     def _build_post_first_byte_terminal_stream_chunks(
         *,
@@ -5789,6 +5831,11 @@ class PassThroughStreamingHandler:
                 ),
                 "stream_idle_ms": failure_context.get("stream_idle_ms"),
             }
+            wire_metadata = (
+                PassThroughStreamingHandler._stringify_responses_metadata(
+                    terminal_metadata
+                )
+            )
             payload = {
                 "type": "response.incomplete",
                 "response": {
@@ -5797,7 +5844,7 @@ class PassThroughStreamingHandler:
                     "error": None,
                     "incomplete_details": {"reason": incomplete_reason},
                     "output": [],
-                    "metadata": terminal_metadata,
+                    "metadata": wire_metadata,
                 },
             }
             chunks = [
@@ -5873,7 +5920,11 @@ class PassThroughStreamingHandler:
                     "object": "response",
                     "status": "failed",
                     "error": error_payload,
-                    "metadata": legacy_terminal_metadata,
+                    "metadata": (
+                        PassThroughStreamingHandler._stringify_responses_metadata(
+                            legacy_terminal_metadata
+                        )
+                    ),
                 },
             }
             chunks = [
