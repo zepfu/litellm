@@ -1694,7 +1694,14 @@ async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_al
                     "in_flight_session": owned,
                     "session_owner_decision": "compatible_owner" if owned else None,
                 }
-        raise HTTPException(status_code=503, detail="no eligible candidate in the compiled alias")
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": "aawm_codex_auto_agent_all_candidates_cooling_down"
+                }
+            },
+        )
 
     async def perform_candidate(
         *, candidate: dict[str, Any], candidate_body: dict[str, Any]
@@ -1746,8 +1753,20 @@ async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_al
         log_label="Codex",
     )
     if not expect_fallback:
-        with pytest.raises(HTTPException, match="503"):
+        with pytest.raises(HTTPException) as exc_info:
             await response
+        if alias == "provider-kimi_code" and failure == "local":
+            assert exc_info.value.status_code == 503
+            assert exc_info.value.detail["error"] == {
+                "message": (
+                    "Managed Kimi Code native contract descriptor is "
+                    "unavailable or invalid."
+                ),
+                "type": "service_unavailable",
+                "code": contract_code,
+            }
+        else:
+            assert exc_info.value.status_code == 503
     else:
         fallback = next(candidate["model"] for candidate in eligible if candidate["provider"] == "openai")
         assert await response == fallback

@@ -3818,14 +3818,30 @@ async def handle_alias_route(  # noqa: PLR0915
                 elif not _is_auto_agent_alias_in_flight_cooldown_http_exception(
                     exc
                 ):
+                    terminal_exc = exc
+                    last_attempt = attempts[-1] if attempts else None
+                    if (
+                        selection_error_code
+                        == "aawm_codex_auto_agent_all_candidates_cooling_down"
+                        and isinstance(last_retryable_exc, HTTPException)
+                        and isinstance(last_attempt, Mapping)
+                        and last_attempt.get("attempted_provider_call") is False
+                        and _is_kimi_code_contract_preflight_failure(
+                            last_retryable_exc,
+                            candidate=last_attempt,
+                        )
+                    ):
+                        terminal_exc = last_retryable_exc
                     _emit_auto_agent_alias_no_candidate_event(
                         alias_family=alias_family,
                         alias_model=alias_model,
                         request=request,
                         request_body=prepared_request_body,
-                        exc=exc,
+                        exc=terminal_exc,
                         attempts=attempts,
                     )
+                    if terminal_exc is not exc:
+                        raise terminal_exc from None
             raise
         except Exception as exc:
             if attempts:
