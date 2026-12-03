@@ -1878,7 +1878,12 @@ def test_cursor_fresh_full_history_tool_output_emits_continuation_cue(
     user_message_action = run_calls[0]["payload"]["runRequest"]["action"][
         "userMessageAction"
     ]
-    assert user_message_action["userMessage"]["text"] == original_task
+    outbound_user_text = user_message_action["userMessage"]["text"]
+    assert outbound_user_text == original_task
+    assert outbound_user_text != codex_candidate_calls._CURSOR_TOOL_CONTINUATION_CUE
+    assert outbound_user_text.strip() != (
+        codex_candidate_calls._CURSOR_TOOL_CONTINUATION_CUE
+    )
     history = user_message_action["conversationHistory"]["messages"]
     assert len(history) == 3
     assert history[0]["user"]["content"][0]["text"]["text"] == original_task
@@ -1889,6 +1894,97 @@ def test_cursor_fresh_full_history_tool_output_emits_continuation_cue(
     tool_result = history[2]["tool"]
     assert tool_result["toolCallId"] == "read-call"
     assert tool_result["content"][0]["text"]["text"] == tool_output
+
+
+def test_cursor_tool_output_continuation_without_original_user_text_returns_409(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.cursor_agent import common_utils
+
+    build_calls: list[dict[str, Any]] = []
+    real_build_run_request = common_utils.build_run_request
+
+    class FakeRetainedSession:
+        def __init__(self) -> None:
+            self.outputs: list[list[tuple[str, Any]]] = []
+            self.closed = False
+
+        async def continue_with_tool_outputs(
+            self,
+            outputs: list[tuple[str, Any]],
+        ) -> CursorAgentRunResult:
+            self.outputs.append(outputs)
+            return CursorAgentRunResult(text="should not continue", turn_ended=True)
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def aclose(self) -> None:
+            self.close()
+
+    class FakeCursorClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def run(
+            self,
+            payload: dict[str, Any],
+            **kwargs: Any,
+        ) -> CursorAgentRunResult:
+            raise AssertionError("missing original user text must not start a run")
+
+    def _build_run_request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        build_calls.append({"args": args, "kwargs": kwargs})
+        return real_build_run_request(*args, **kwargs)
+
+    monkeypatch.setattr(common_utils, "build_run_request", _build_run_request)
+    monkeypatch.setattr(
+        "litellm.llms.cursor_agent.connect.CursorAgentConnectClient",
+        FakeCursorClient,
+    )
+
+    session = FakeRetainedSession()
+    codex_candidate_calls._store_cursor_replay_state(
+        "resp-no-original-user",
+        messages=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "read-call",
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": '{"cmd":"read"}',
+                        },
+                    }
+                ],
+            },
+        ],
+        tools=[],
+        retained_session=session,
+        pending_call_ids=["read-call"],
+    )
+
+    with pytest.raises(CursorConnectError) as exc_info:
+        _call(
+            {
+                "model": "work",
+                "previous_response_id": "resp-no-original-user",
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "read-call",
+                        "output": "file contents",
+                    }
+                ],
+            }
+        )
+
+    assert exc_info.value.status_code == 409
+    assert session.outputs == []
+    assert build_calls == []
 
 
 def test_cursor_fresh_full_history_tool_output_starts_fresh_run_without_continuation_identity(
