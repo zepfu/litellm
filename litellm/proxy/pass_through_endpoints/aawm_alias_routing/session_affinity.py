@@ -7972,7 +7972,7 @@ def _make_xai_deferred_stream_observer(
             rejected = (
                 state_value.get("invalid") is True
                 or (complete is True and valid is False)
-                or failure_reason_code == "stream_error"
+                or failure_reason_code in _XAI_DEFERRED_STREAM_VALIDATION_FAILURE_CODES
             )
             if rejected:
                 snapshot["validation_failure_reason_code"] = failure_reason_code

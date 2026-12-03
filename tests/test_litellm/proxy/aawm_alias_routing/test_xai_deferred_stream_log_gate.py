@@ -179,6 +179,17 @@ def test_observer_logs_only_known_validation_failure_codes(monkeypatch) -> None:
             },
             "stream_error",
         ),
+        (
+            {
+                "complete": False,
+                "valid": False,
+                "invalid": False,
+                "terminal_seen": False,
+                "terminal_status": "in_progress",
+                "reason": "stream_closed_before_validation",
+            },
+            "stream_closed_before_validation",
+        ),
     )
     for validation_state, expected_code in reason_cases:
         observe = _observer(validation_state)
