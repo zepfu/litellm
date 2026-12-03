@@ -1616,6 +1616,228 @@ async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_mode",
+    [
+        pytest.param("fresh_alias", id="fresh-alias-falls-through"),
+        pytest.param("non_fresh_alias", id="non-fresh-alias-stays-terminal"),
+        pytest.param("session_owner_pin", id="session-owner-stays-terminal"),
+        pytest.param("direct", id="direct-route-stays-terminal"),
+    ],
+)
+async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    route_mode: str,
+) -> None:
+    import litellm
+    from litellm.llms.kimi_code.adapters import adapter as kimi_adapter
+    from litellm.secret_managers.kimi_native_contract import KimiNativeContractError
+
+    request = Request(
+        _starlette_request().scope,
+        receive=AsyncMock(
+            return_value={"type": "http.request", "body": b"", "more_body": False}
+        ),
+    )
+    kimi_candidate = {
+        "provider": "kimi_code",
+        "model": "kimi_code/k3",
+        "route_family": "codex_kimi_chat_completions_adapter",
+    }
+    fallback_candidate = {
+        "provider": "openai",
+        "model": "gpt-6.2-astra",
+        "route_family": "codex_responses",
+    }
+    selection_details = {
+        "fresh_alias": {
+            "selection_reason": "first_available",
+            "request_mode": "fresh",
+            "has_account_bound_state": False,
+            "in_flight_session": False,
+        },
+        "non_fresh_alias": {
+            "selection_reason": "first_available",
+            "request_mode": "ordinary_continuation",
+            "has_account_bound_state": False,
+            "in_flight_session": False,
+        },
+        "session_owner_pin": {
+            "selection_reason": "session_owner_pin",
+            "request_mode": "fresh",
+            "has_account_bound_state": True,
+            "in_flight_session": True,
+            "session_owner_decision": "compatible_owner",
+        },
+    }
+    should_fallback = route_mode == "fresh_alias"
+    selections = [
+        {
+            "candidate": kimi_candidate,
+            "lane_key": "kimi_code_managed_account",
+            "cooldown_key": "kimi_code:kimi_code/k3:kimi_code_managed_account",
+            **selection_details.get(route_mode, selection_details["fresh_alias"]),
+        }
+    ]
+    if should_fallback:
+        selections.append(
+            {
+                "candidate": fallback_candidate,
+                "lane_key": "openai",
+                "cooldown_key": "openai:gpt-6.2-astra",
+                "selection_reason": "first_available",
+                "request_mode": "fresh",
+                "skipped": [],
+            }
+        )
+
+    def _missing_contract() -> None:
+        raise KimiNativeContractError("test descriptor unavailable")
+
+    monkeypatch.setattr(kimi_adapter, "resolve_contract", _missing_contract)
+    provider_completion = AsyncMock(
+        side_effect=AssertionError("required Kimi descriptor refusal must precede egress")
+    )
+    monkeypatch.setattr(litellm, "acompletion", provider_completion)
+    alias_routing_state = AliasRoutingStateManager()
+    monkeypatch.setattr(candidate_loop, "alias_routing_state", alias_routing_state)
+
+    selection_calls: list[dict[str, Any]] = []
+    provider_calls: list[str] = []
+    adapter_refusals: list[HTTPException] = []
+    metadata_attempts: list[list[dict[str, Any]]] = []
+    publication_calls: list[dict[str, Any]] = []
+    evidence_calls: list[dict[str, Any]] = []
+
+    async def _select(**kwargs: Any) -> dict[str, Any]:
+        selection_calls.append(kwargs)
+        if not selections:
+            raise AssertionError("unexpected candidate selection")
+        return selections.pop(0)
+
+    async def _perform_kimi(candidate_body: dict[str, Any], *, alias_probe: bool) -> object:
+        try:
+            return await codex_candidate_calls._handle_codex_kimi_chat_completions_adapter_route(
+                endpoint="/v1/responses",
+                request=request,
+                fastapi_response=None,
+                user_api_key_dict=None,
+                prepared_request_body=candidate_body,
+                adapter_model=kimi_candidate["model"],
+                use_alias_candidate_probe=alias_probe,
+            )
+        except HTTPException as exc:
+            adapter_refusals.append(exc)
+            raise
+
+    async def _perform_candidate(
+        *,
+        candidate: dict[str, Any],
+        candidate_body: dict[str, Any],
+    ) -> object:
+        provider_calls.append(str(candidate.get("provider")))
+        if candidate.get("provider") == "kimi_code":
+            return await _perform_kimi(candidate_body, alias_probe=True)
+        return {"candidate": candidate["model"], "body": candidate_body}
+
+    async def _no_active_cooldown(_key: str) -> tuple[float, str]:
+        return 0.0, "memory"
+
+    async def _set_session_affinity(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def _add_alias_metadata(body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        metadata_attempts.append(kwargs["attempts"])
+        return body
+
+    def _resolve_publication(**kwargs: Any) -> candidate_loop.CooldownPublicationPlan:
+        publication_calls.append(kwargs)
+        return candidate_loop.CooldownPublicationPlan(
+            memory_keys=("kimi_code:kimi_code/k3:kimi_code_managed_account",),
+            duration_seconds=60.0,
+            applied_scope="candidate",
+        )
+
+    services = SimpleNamespace(
+        select_candidate_fn=_select,
+        perform_candidate_request_fn=_perform_candidate,
+        resolve_cooldown_publication_fn=_resolve_publication,
+        publish_cooldown_memory_fn=lambda **kwargs: publication_calls.append(kwargs),
+        persist_cooldown_fn=lambda **kwargs: publication_calls.append(kwargs),
+        set_session_affinity_fn=_set_session_affinity,
+        add_alias_metadata_fn=_add_alias_metadata,
+        raise_redispatch_fn=None,
+    )
+    monkeypatch.setattr(
+        lpe,
+        "_record_codex_failure_evidence",
+        lambda **kwargs: evidence_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        lpe,
+        "_plan_codex_oauth_account_failover",
+        lambda *_args, **_kwargs: False,
+    )
+
+    prepared_request_body: dict[str, Any] = {
+        "model": "expert",
+        "input": "hello",
+        "stream": False,
+    }
+    if route_mode == "direct":
+        with pytest.raises(HTTPException) as exc_info:
+            await _perform_kimi(prepared_request_body, alias_probe=False)
+        assert exc_info.value.status_code == 503
+        assert selection_calls == []
+        assert provider_calls == []
+    else:
+        route = candidate_loop.handle_alias_route(
+            services,
+            alias_family="codex_auto_agent",
+            alias_model="expert",
+            request=request,
+            prepared_request_body=prepared_request_body,
+            max_candidate_attempts=2,
+            get_active_cooldown_state_fn=_no_active_cooldown,
+            attempts_metadata_key="codex_auto_agent_attempts",
+            skipped_candidates_metadata_key="codex_auto_agent_skipped_candidates",
+            no_candidate_detail="no candidates",
+            log_label="Codex",
+        )
+        if should_fallback:
+            response = await route
+            assert response["candidate"] == fallback_candidate["model"]
+        else:
+            with pytest.raises(HTTPException) as exc_info:
+                await route
+            assert exc_info.value.status_code == 503
+
+    assert len(adapter_refusals) == 1
+    refusal = adapter_refusals[0]
+    assert refusal.status_code == 503
+    assert refusal.detail["error"]["code"] == "kimi_code_contract_unavailable"
+    provider_completion.assert_not_awaited()
+    assert publication_calls == []
+    assert evidence_calls == []
+    assert provider_calls == (["kimi_code", "openai"] if should_fallback else ([] if route_mode == "direct" else ["kimi_code"]))
+    assert len(selection_calls) == (2 if should_fallback else (0 if route_mode == "direct" else 1))
+    if should_fallback:
+        assert selection_calls[1]["excluded_candidate_keys"] == frozenset(
+            {"kimi_code:kimi_code/k3:kimi_code_managed_account"}
+        )
+        kimi_attempt = metadata_attempts[-1][0]
+        assert kimi_attempt["status"] == "candidate_ineligible_no_cooldown"
+        assert kimi_attempt["error_class"] == "candidate_deterministically_ineligible"
+        assert kimi_attempt["error_code"] == "kimi_code_contract_unavailable"
+        assert kimi_attempt["attempted_provider_call"] is False
+        assert kimi_attempt["provider_attempt_budget_refunded"] is True
+        assert kimi_attempt["provider_cooldown"] is False
+        assert kimi_attempt["provider_attempt_charge"] is False
+        assert kimi_attempt["cooldown_scope"] == "none"
+        assert "cooldown_seconds" not in kimi_attempt
+
+
 def _session_owner_no_redis_seam() -> SimpleNamespace:
     async def _owner_guard(**_kwargs: Any) -> object:
         return SimpleNamespace(

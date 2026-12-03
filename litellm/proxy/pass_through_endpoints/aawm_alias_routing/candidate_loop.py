@@ -795,6 +795,28 @@ def _is_grok_native_version_preflight_failure(
     return isinstance(exc, GrokNativeVersionPreflightError)
 
 
+def _is_kimi_code_contract_preflight_failure(
+    exc: Any,
+    *,
+    candidate: Mapping[str, Any],
+) -> bool:
+    """Match the Kimi adapter's required native-contract refusal shape."""
+    if (
+        str(candidate.get("provider") or "").strip().lower() != "kimi_code"
+        or str(candidate.get("route_family") or "").strip().lower()
+        != "codex_kimi_chat_completions_adapter"
+        or getattr(exc, "status_code", None) != 503
+    ):
+        return False
+    detail = getattr(exc, "detail", None)
+    error = detail.get("error") if isinstance(detail, Mapping) else None
+    return bool(
+        isinstance(error, Mapping)
+        and error.get("type") == "service_unavailable"
+        and error.get("code") == "kimi_code_contract_unavailable"
+    )
+
+
 def _admission_mod():
     """Lazy admission import (safe under module rebinding)."""
     import sys
@@ -4037,6 +4059,8 @@ async def handle_alias_route(  # noqa: PLR0915
                 xai_no_io_selection_reselect_eligible = False
                 grok_native_version_preflight_detected = False
                 grok_native_version_preflight_reselect_eligible = False
+                kimi_contract_preflight_detected = False
+                kimi_contract_preflight_reselect_eligible = False
                 nous_preflight_detected = False
                 nous_preflight_reselect_eligible = False
                 skip_after_probe_wait = False
@@ -4844,6 +4868,11 @@ async def handle_alias_route(  # noqa: PLR0915
                                     GrokNativeVersionPreflightError,
                                 ):
                                     attempted_provider_call = False
+                                elif _is_kimi_code_contract_preflight_failure(
+                                    perform_exc,
+                                    candidate=candidate,
+                                ):
+                                    attempted_provider_call = False
                                 elif perform_exc is None:
                                     attempted_provider_call = True
                                 else:
@@ -5469,6 +5498,13 @@ async def handle_alias_route(  # noqa: PLR0915
                                 candidate=candidate,
                             )
                         )
+                        kimi_contract_preflight_detected = (
+                            not attempted_provider_call
+                            and _is_kimi_code_contract_preflight_failure(
+                                probe_failure_exc,
+                                candidate=candidate,
+                            )
+                        )
                         nous_preflight_reselect_eligible = (
                             _fresh_preflight_reselect_eligible(
                                 detected=nous_preflight_detected,
@@ -5483,6 +5519,17 @@ async def handle_alias_route(  # noqa: PLR0915
                         grok_native_version_preflight_reselect_eligible = (
                             _fresh_preflight_reselect_eligible(
                                 detected=grok_native_version_preflight_detected,
+                                attempted_provider_call=attempted_provider_call,
+                                selection_provider_egress_reached=(
+                                    selection_provider_egress_reached
+                                ),
+                                wire_replay_prohibited=wire_replay_prohibited,
+                                selection=selection,
+                            )
+                        )
+                        kimi_contract_preflight_reselect_eligible = (
+                            _fresh_preflight_reselect_eligible(
+                                detected=kimi_contract_preflight_detected,
                                 attempted_provider_call=attempted_provider_call,
                                 selection_provider_egress_reached=(
                                     selection_provider_egress_reached
@@ -5510,6 +5557,7 @@ async def handle_alias_route(  # noqa: PLR0915
                         if (
                             nous_preflight_detected
                             or grok_native_version_preflight_detected
+                            or kimi_contract_preflight_detected
                         ):
                             attempt_record["provider_cooldown"] = False
                             attempt_record["provider_attempt_charge"] = False
@@ -6333,6 +6381,8 @@ async def handle_alias_route(  # noqa: PLR0915
                     )
                 if nous_preflight_reselect_eligible:
                     error_class = "candidate_deterministically_ineligible"
+                if kimi_contract_preflight_reselect_eligible:
+                    error_class = "candidate_deterministically_ineligible"
                 if wire_replay_prohibited:
                     recovery_decision = _observe_capacity_recovery(
                         failure_exc,
@@ -6462,6 +6512,7 @@ async def handle_alias_route(  # noqa: PLR0915
                     )
                     or nous_preflight_reselect_eligible
                     or grok_native_version_preflight_reselect_eligible
+                    or kimi_contract_preflight_reselect_eligible
                 )
                 fresh_dispatch = _genuinely_fresh_dispatch(selection)
                 validated_unowned_replay = _validated_unowned_replay(selection)
@@ -6474,6 +6525,7 @@ async def handle_alias_route(  # noqa: PLR0915
                     and deterministic_exclusion_eligible
                     and not nous_preflight_reselect_eligible
                     and not grok_native_version_preflight_reselect_eligible
+                    and not kimi_contract_preflight_reselect_eligible
                 ):
                     marker_reason = (
                         getattr(failure_exc, "ineligibility_reason", None)
@@ -7420,6 +7472,24 @@ def _resolve_failure_plan(  # noqa: PLR0915
         )
 
     if _is_grok_native_version_preflight_failure(exc, candidate=candidate):
+        attempt_record["attempted_provider_call"] = False
+        attempt_record["provider_cooldown"] = False
+        attempt_record["provider_attempt_charge"] = False
+        return CooldownPublicationPlan(
+            memory_keys=(),
+            durable_keys=(),
+            duration_seconds=0.0,
+            applied_scope="none",
+            request_local_action=None,
+            grok_account_quota_exhausted=False,
+            kimi_failure_metadata=None,
+            allow_ttl_shrink=False,
+        )
+
+    if (
+        _is_kimi_code_contract_preflight_failure(exc, candidate=candidate)
+        and attempt_record.get("attempted_provider_call") is False
+    ):
         attempt_record["attempted_provider_call"] = False
         attempt_record["provider_cooldown"] = False
         attempt_record["provider_attempt_charge"] = False
