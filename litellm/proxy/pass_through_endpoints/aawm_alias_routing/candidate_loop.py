@@ -89,6 +89,7 @@ from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.provider_call_led
 from litellm.secret_managers.grok_native_version_contract import (
     GrokNativeVersionPreflightError,
 )
+from litellm.secret_managers.kimi_native_contract import KimiNativeContractError
 from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.capacity_recovery import (
     CapacityRecoveryAction,
     CapacityRecoveryDecision,
@@ -800,21 +801,16 @@ def _is_kimi_code_contract_preflight_failure(
     *,
     candidate: Mapping[str, Any],
 ) -> bool:
-    """Match the Kimi adapter's required native-contract refusal shape."""
+    """Match only a local Kimi contract refusal before provider egress."""
     if (
         str(candidate.get("provider") or "").strip().lower() != "kimi_code"
         or str(candidate.get("route_family") or "").strip().lower()
         != "codex_kimi_chat_completions_adapter"
         or getattr(exc, "status_code", None) != 503
+        or getattr(exc, "attempted_provider_call", None) is True
     ):
         return False
-    detail = getattr(exc, "detail", None)
-    error = detail.get("error") if isinstance(detail, Mapping) else None
-    return bool(
-        isinstance(error, Mapping)
-        and error.get("type") == "service_unavailable"
-        and error.get("code") == "kimi_code_contract_unavailable"
-    )
+    return isinstance(getattr(exc, "__cause__", None), KimiNativeContractError)
 
 
 def _admission_mod():

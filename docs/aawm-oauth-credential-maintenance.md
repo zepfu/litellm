@@ -50,14 +50,13 @@ consumer's native client identity.
 The standalone image default
 `LITELLM_KIMI_NATIVE_CONTRACT_REQUIRED=false` is compatibility mode and does
 not establish exact-parity acceptance. Managed dev Compose defaults the gate
-to `true`. Required mode requires a resolved Kimi identity, not a fresh
-descriptor: an expired but structurally valid descriptor remains usable as the
-last valid identity, while a missing, malformed, digest-invalid,
-endpoint-mismatched, version-incoherent, or hostile descriptor selects the
-conservative built-in installed-client identity. Descriptor publication or
-expiry alone does not disable installed Kimi. Neither fallback may change the
-native endpoint or recover through a Moonshot API key, generic `moonshot/*`
-route, or another provider.
+to `true`. Required mode needs a current descriptor or a previously valid
+descriptor within the bounded last-known-good window; when neither is
+available, it returns a sanitized 503 before Kimi provider egress. A fresh,
+replay-safe Codex alias request may continue to the next configured eligible
+candidate. Direct Kimi routes and pinned or non-fresh requests retain the Kimi
+refusal. The Kimi adapter keeps its native endpoint and OAuth route; this
+failure does not retry through a Moonshot API key or generic `moonshot/*` route.
 
 This document is the operator-facing maintenance guide for AAWM OAuth and OIDC
 credential files used by LiteLLM and the provider-status sidecar. It covers the

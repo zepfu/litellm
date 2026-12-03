@@ -1618,17 +1618,25 @@ async def test_candidate_loop_grok_native_stale_version_is_local_preflight(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route_mode",
+    ("route_mode", "contract_failure"),
     [
-        pytest.param("fresh_alias", id="fresh-alias-falls-through"),
-        pytest.param("non_fresh_alias", id="non-fresh-alias-stays-terminal"),
-        pytest.param("session_owner_pin", id="session-owner-stays-terminal"),
-        pytest.param("direct", id="direct-route-stays-terminal"),
+        pytest.param("fresh_alias", "native", id="fresh-alias-falls-through"),
+        pytest.param(
+            "non_fresh_alias", "native", id="non-fresh-alias-stays-terminal"
+        ),
+        pytest.param("session_owner_pin", "native", id="session-owner-stays-terminal"),
+        pytest.param("direct", "native", id="direct-route-stays-terminal"),
+        pytest.param(
+            "fresh_alias",
+            "untyped_503",
+            id="fresh-alias-does-not-trust-untyped-503",
+        ),
     ],
 )
 async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_alias(
     monkeypatch: pytest.MonkeyPatch,
     route_mode: str,
+    contract_failure: str,
 ) -> None:
     import litellm
     from litellm.llms.kimi_code.adapters import adapter as kimi_adapter
@@ -1671,7 +1679,7 @@ async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_al
             "session_owner_decision": "compatible_owner",
         },
     }
-    should_fallback = route_mode == "fresh_alias"
+    should_fallback = route_mode == "fresh_alias" and contract_failure == "native"
     selections = [
         {
             "candidate": kimi_candidate,
@@ -1693,7 +1701,21 @@ async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_al
         )
 
     def _missing_contract() -> None:
-        raise KimiNativeContractError("test descriptor unavailable")
+        if contract_failure == "native":
+            raise KimiNativeContractError("test descriptor unavailable")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "message": (
+                        "Managed Kimi Code native contract descriptor is "
+                        "unavailable or invalid."
+                    ),
+                    "type": "service_unavailable",
+                    "code": "kimi_code_contract_unavailable",
+                }
+            },
+        )
 
     monkeypatch.setattr(kimi_adapter, "resolve_contract", _missing_contract)
     provider_completion = AsyncMock(
@@ -1818,8 +1840,9 @@ async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_al
     assert refusal.status_code == 503
     assert refusal.detail["error"]["code"] == "kimi_code_contract_unavailable"
     provider_completion.assert_not_awaited()
-    assert publication_calls == []
-    assert evidence_calls == []
+    if contract_failure == "native":
+        assert publication_calls == []
+        assert evidence_calls == []
     assert provider_calls == (["kimi_code", "openai"] if should_fallback else ([] if route_mode == "direct" else ["kimi_code"]))
     assert len(selection_calls) == (2 if should_fallback else (0 if route_mode == "direct" else 1))
     if should_fallback:
@@ -1836,6 +1859,9 @@ async def test_candidate_loop_kimi_contract_refusal_falls_back_only_for_fresh_al
         assert kimi_attempt["provider_attempt_charge"] is False
         assert kimi_attempt["cooldown_scope"] == "none"
         assert "cooldown_seconds" not in kimi_attempt
+    elif contract_failure == "untyped_503":
+        assert refusal.__cause__ is None
+        assert len(selection_calls) == 1
 
 
 def _session_owner_no_redis_seam() -> SimpleNamespace:
