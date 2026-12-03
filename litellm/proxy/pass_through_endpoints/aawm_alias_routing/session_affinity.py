@@ -7556,6 +7556,25 @@ _XAI_DEFERRED_STREAM_TERMINAL_STATUSES = frozenset(
         "requires_action",
     }
 )
+# Keep this allowlist aligned with the validation reason codes in
+# payload_validation.py.
+_XAI_DEFERRED_STREAM_VALIDATION_FAILURE_CODES = frozenset(
+    {
+        "byte_limit",
+        "event_after_terminal",
+        "failed_response",
+        "invalid_response_shape",
+        "invalid_stream",
+        "malformed_sse_event",
+        "malformed_tool_call_text",
+        "missing_terminal_response",
+        "repetitive_output_failure",
+        "stream_closed_before_validation",
+        "stream_prefetch_aborted",
+        "stream_prefetch_cancelled",
+        "unsuccessful_terminal_status",
+    }
+)
 _XAI_DEFERRED_STREAM_WIRE_DISPOSITIONS = frozenset(
     {"completed", "failed", "incomplete", "cancelled", "disconnected", "error"}
 )
@@ -7929,7 +7948,7 @@ def _make_xai_deferred_stream_observer(
                 state_value.get("terminal_status"),
                 _XAI_DEFERRED_STREAM_TERMINAL_STATUSES,
             )
-            return {
+            snapshot = {
                 "validation_state_present": True,
                 "complete": (
                     complete if isinstance(complete, bool) else "unknown"
@@ -7942,6 +7961,12 @@ def _make_xai_deferred_stream_observer(
                 ),
                 "terminal_status": terminal_status,
             }
+            if valid is False:
+                snapshot["validation_failure_reason_code"] = _normalize_status(
+                    state_value.get("invalid_reason") or state_value.get("reason"),
+                    _XAI_DEFERRED_STREAM_VALIDATION_FAILURE_CODES,
+                )
+            return snapshot
 
         def _exception_category(value: Any) -> Optional[str]:
             if value is None:

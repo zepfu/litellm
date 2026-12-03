@@ -58,22 +58,26 @@ def _xai_lease() -> SessionOwnerLease:
     )
 
 
-def _completed_response() -> SimpleNamespace:
+def _completed_response(
+    validation_state: dict[str, object] | None = None,
+) -> SimpleNamespace:
     return SimpleNamespace(
-        _aawm_responses_validation_state={
+        _aawm_responses_validation_state=validation_state
+        if validation_state is not None
+        else {
             "complete": True,
             "valid": True,
             "terminal_seen": True,
             "terminal_status": "completed",
-        }
+        },
     )
 
 
-def _observer():
+def _observer(validation_state: dict[str, object] | None = None):
     return _make_xai_deferred_stream_observer(
         _xai_request(),
         _xai_lease(),
-        _completed_response(),
+        _completed_response(validation_state),
         success_finalizer=lambda: None,
     )
 
@@ -136,6 +140,36 @@ def test_observer_emits_healthy_validator_decision_when_flag_on(monkeypatch) -> 
     assert message.startswith("AAWM_XAI_DEFERRED_STREAM: ")
     assert '"phase":"validator_decision"' in message
     assert '"validation_ok":true' in message
+    assert '"validation_failure_reason_code"' not in message
+
+
+def test_observer_logs_only_known_validation_failure_codes(monkeypatch) -> None:
+    monkeypatch.delenv("AAWM_ALIAS_ROUTE_LOG_HEALTHY", raising=False)
+    reason_cases = (
+        ("invalid_reason", "malformed_sse_event", "malformed_sse_event"),
+        ("reason", "unrecognized validator detail", "other"),
+    )
+    for reason_field, reason, expected_code in reason_cases:
+        observe = _observer(
+            {
+                "complete": True,
+                "valid": False,
+                "terminal_seen": True,
+                "terminal_status": "completed",
+                reason_field: reason,
+            }
+        )
+        with patch(
+            "litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity.verbose_aawm_route_logger.info"
+        ) as info:
+            observe("validator_decision", validation_ok=False)
+        info.assert_called_once()
+        message = info.call_args.args[0]
+        assert (
+            f'"validation_failure_reason_code":"{expected_code}"' in message
+        )
+        if expected_code == "other":
+            assert reason not in message
 
 
 def test_xai_deferred_stream_suppresses_completed_valid_post_terminal_cancel(

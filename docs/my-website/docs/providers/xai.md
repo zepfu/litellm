@@ -204,7 +204,9 @@ The transport renews that reservation, while the handler retains promotion
 until response validation succeeds. Streams promote only after a validated
 terminal response and complete consumption; failure or cancellation releases
 the reservation and finalizes transfer status without running deferred success
-callbacks. Upstream headers alone do not establish ownership.
+callbacks. Correlated deferred-stream diagnostics record known validation
+failure codes while omitting arbitrary reason text. Upstream headers alone do
+not establish ownership.
 
 For a provider-owned managed xAI `401` before response bytes are committed,
 LiteLLM may reread the exact bound file and scope and retry once on alias,
