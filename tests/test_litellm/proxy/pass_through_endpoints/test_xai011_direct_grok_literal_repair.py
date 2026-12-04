@@ -402,10 +402,31 @@ async def test_direct_grok_nonstream_quoted_tool_label_prose_without_payload_is_
 
 @pytest.mark.asyncio
 async def test_direct_grok_stream_without_literal_marker_forwards_original_sse():
+    function_call = {
+        "id": "fc_xai011_typed_read_file",
+        "type": "function_call",
+        "call_id": "call_xai011_typed_read_file",
+        "name": "read_file",
+        "arguments": '{"path":"/tmp/example"}',
+        "status": "completed",
+    }
     original_chunks = [
         (
             "event: response.output_text.delta\n"
-            'data: {"type": "response.output_text.delta", "delta": "hello from grok"}\n\n'
+            'data: {"type": "response.output_text.delta", "sequence_number": 1, "delta": "hello from grok"}\n\n'
+        ).encode("utf-8"),
+        (
+            "event: response.output_item.done\n"
+            "data: "
+            + json.dumps(
+                {
+                    "type": "response.output_item.done",
+                    "sequence_number": 2,
+                    "output_index": 1,
+                    "item": function_call,
+                }
+            )
+            + "\n\n"
         ).encode("utf-8"),
         (
             "event: response.completed\n"
@@ -413,6 +434,7 @@ async def test_direct_grok_stream_without_literal_marker_forwards_original_sse()
             + json.dumps(
                 {
                     "type": "response.completed",
+                    "sequence_number": 3,
                     "response": {
                         "id": "resp_xai011_stream_ok",
                         "status": "completed",
@@ -426,7 +448,8 @@ async def test_direct_grok_stream_without_literal_marker_forwards_original_sse()
                                         "text": "hello from grok",
                                     }
                                 ],
-                            }
+                            },
+                            function_call,
                         ],
                     },
                 }
@@ -452,7 +475,7 @@ async def test_direct_grok_stream_without_literal_marker_forwards_original_sse()
     rendered = await _collect_stream_text(response)
     assert rendered == b"".join(original_chunks).decode("utf-8")
     assert "Tool label:" not in rendered
-    assert '"type": "function_call"' not in rendered
+    assert '"type": "function_call"' in rendered
 
 
 @pytest.mark.asyncio
@@ -486,12 +509,18 @@ async def test_direct_grok_stream_repairs_literal_marker_into_function_call_even
     assert '"name": "search_replace"' in rendered
     assert "event: response.function_call_arguments.done" in rendered
     assert "event: response.completed" in rendered
-    completed_line = next(
-        line
-        for line in rendered.splitlines()
-        if line.startswith('data: {"type": "response.completed"')
-    )
-    completed_event = json.loads(completed_line.removeprefix("data: "))
+    completed_event = None
+    for line in rendered.splitlines():
+        if not line.startswith("data:"):
+            continue
+        try:
+            event = json.loads(line.partition(":")[2].strip())
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "response.completed":
+            completed_event = event
+            break
+    assert completed_event is not None
     function_calls = _function_calls(completed_event["response"])
     assert len(function_calls) == 4
     assert [item["call_id"] for item in function_calls] == call_ids
@@ -541,5 +570,302 @@ async def test_direct_grok_stream_incomplete_literal_marker_at_ceiling_returns_5
     _assert_malformed_reject(exc_info.value)
     records = await _wait_for_intake_records(tmp_path)
     assert records
+    assert records[0]["failure_kind"] == "malformed_tool_call"
+    assert records[0]["adapter"] == "direct_grok_responses"
+
+
+
+def _response_delta_chunk(delta: str, *, sequence_number: int = 0) -> bytes:
+    return (
+        "event: response.output_text.delta\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": sequence_number,
+                "delta": delta,
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+
+def _response_completed_chunk(text: str, *, sequence_number: int = 0) -> bytes:
+    return (
+        "event: response.completed\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "response.completed",
+                "sequence_number": sequence_number,
+                "response": _literal_tool_response_payload(text),
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+
+def _response_output_item_done_chunk(
+    text: str, *, sequence_number: int = 0
+) -> bytes:
+    item = _literal_tool_response_payload(text)["output"][0]
+    return (
+        "event: response.output_item.done\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": "response.output_item.done",
+                "sequence_number": sequence_number,
+                "output_index": 0,
+                "item": item,
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+
+def _response_content_part_chunk(
+    event_type: str,
+    text: str,
+    *,
+    sequence_number: int,
+) -> bytes:
+    return (
+        f"event: {event_type}\n"
+        + "data: "
+        + json.dumps(
+            {
+                "type": event_type,
+                "sequence_number": sequence_number,
+                "item_id": "msg_xai011_markup",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": text},
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+
+def _angle_bracket_tool_stanza(
+    *, include_parameter_element: bool = False
+) -> tuple[str, str]:
+    preface = "I will inspect the fixture."
+    lines = [preface, "<tool_call>"]
+    if include_parameter_element:
+        lines.append('<parameter name="query">fixture</parameter>')
+    lines.extend(
+        [
+            "read_file(path=/tmp/example)",
+            "grep(pattern)=fixture, path=/tmp/example",
+        ]
+    )
+    return preface, "\n".join(lines)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed_source",
+    ["stream_delta", "output_item_snapshot", "terminal_snapshot"],
+)
+async def test_direct_grok_stream_angle_bracket_tool_stanza_rejects_before_handoff(
+    monkeypatch,
+    tmp_path,
+    malformed_source,
+):
+    _enable_malformed_intake(monkeypatch, tmp_path)
+    preface, malformed = _angle_bracket_tool_stanza(
+        include_parameter_element=malformed_source == "output_item_snapshot"
+    )
+    if malformed_source == "stream_delta":
+        split_at = len(preface) + 1 + len("<tool_")
+        deltas = [malformed[:split_at], malformed[split_at:]]
+    else:
+        deltas = [f"{preface}\nSafe output."]
+
+    async def _chunks():
+        for index, delta in enumerate(deltas):
+            yield _response_delta_chunk(delta, sequence_number=index)
+        if malformed_source == "output_item_snapshot":
+            yield _response_output_item_done_chunk(malformed, sequence_number=2)
+        elif malformed_source == "terminal_snapshot":
+            yield _response_completed_chunk(malformed, sequence_number=2)
+        else:
+            yield _response_completed_chunk(malformed, sequence_number=2)
+
+    upstream = StreamingResponse(_chunks(), media_type="text/event-stream")
+    request_body = _search_replace_tool_request_body()
+    request_body["stream"] = True
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _invoke_direct_grok_responses(
+            request_body=request_body,
+            upstream_response=upstream,
+        )
+
+    _assert_malformed_reject(exc_info.value)
+    records = await _wait_for_intake_records(tmp_path)
+    assert records[0]["failure_kind"] == "malformed_tool_call"
+    assert records[0]["adapter"] == "direct_grok_responses"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed_source",
+    [
+        "stream_delta",
+        "multiline_invocation",
+        "content_part_added",
+        "content_part_done",
+    ],
+)
+async def test_direct_grok_stream_late_angle_bracket_stanza_emits_failed_terminal(
+    monkeypatch,
+    tmp_path,
+    malformed_source,
+):
+    """A stanza after committed safe output closes with a structured failure."""
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as lpe
+
+    _enable_malformed_intake(monkeypatch, tmp_path)
+    # Bound the real peek so the first frames are forwarded before the
+    # stanza arrives through the lazy continuation.
+    monkeypatch.setattr(lpe, "_AAWM_VALIDATE_RESPONSES_STREAM_MAX_BUFFERED_CHUNKS", 1)
+
+    preface, malformed = _angle_bracket_tool_stanza()
+    safe_frames = ["First safe frame. ", "Second safe frame. "]
+    stanza_tail = malformed[len(preface) + len("\n<tool_") :]
+
+    async def _chunks():
+        for index, frame in enumerate(safe_frames):
+            yield _response_delta_chunk(frame, sequence_number=index)
+        if malformed_source == "stream_delta":
+            yield _response_delta_chunk(f"{preface}\n<tool_", sequence_number=2)
+            yield _response_delta_chunk(stanza_tail, sequence_number=3)
+            yield _response_completed_chunk(malformed, sequence_number=4)
+        elif malformed_source == "multiline_invocation":
+            yield _response_delta_chunk(
+                f"{preface}\n<tool_call>\nwrite(name=value,\n",
+                sequence_number=2,
+            )
+        else:
+            event_type = (
+                "response.content_part.added"
+                if malformed_source == "content_part_added"
+                else "response.content_part.done"
+            )
+            yield _response_content_part_chunk(
+                event_type,
+                malformed,
+                sequence_number=2,
+            )
+            yield _response_output_item_done_chunk(malformed, sequence_number=3)
+            yield _response_completed_chunk(malformed, sequence_number=4)
+
+    upstream = StreamingResponse(_chunks(), media_type="text/event-stream")
+    request_body = _search_replace_tool_request_body()
+    request_body["stream"] = True
+
+    response = await _invoke_direct_grok_responses(
+        request_body=request_body,
+        upstream_response=upstream,
+    )
+    assert isinstance(response, StreamingResponse)
+    forwarded = await _collect_stream_text(response)
+
+    assert "First safe frame. " in forwarded
+    assert "Second safe frame. " in forwarded
+    assert "event: response.failed" in forwarded
+    assert "aawm_auto_agent_malformed_tool_call_text" in forwarded
+    assert "data: [DONE]" in forwarded
+    assert "<tool_call>" not in forwarded
+    assert "<tool_" not in forwarded
+    assert "grep(pattern)=fixture" not in forwarded
+    assert "write(name=value," not in forwarded
+    assert "event: response.completed" not in forwarded
+    assert "I will inspect the fixture." not in forwarded
+    assert "response.function_call_arguments" not in forwarded
+    failed_event = next(
+        json.loads(line.partition(":")[2].strip())
+        for line in forwarded.splitlines()
+        if line.startswith("data:")
+        and json.loads(line.partition(":")[2].strip()).get("type")
+        == "response.failed"
+    )
+    expected_sequence_number = 4 if malformed_source == "stream_delta" else 3
+    assert failed_event["sequence_number"] == expected_sequence_number
+    records = await _wait_for_intake_records(tmp_path)
+    assert records[0]["failure_kind"] == "malformed_tool_call"
+    assert records[0]["adapter"] == "direct_grok_responses"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prose_kind", ["inline", "xml_fragment"])
+async def test_direct_grok_stream_prose_opener_is_forwarded_before_eof(
+    monkeypatch, prose_kind
+):
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as lpe
+
+    monkeypatch.setattr(lpe, "_AAWM_VALIDATE_RESPONSES_STREAM_MAX_BUFFERED_CHUNKS", 1)
+    release_upstream = asyncio.Event()
+    safe_deltas = (
+        ["Docs say <tool_", "call> is a literal label."]
+        if prose_kind == "inline"
+        else [
+            "The XML fragment is:\n<tool_call>\n",
+            "</tool_call>\nThat element is empty.",
+        ]
+    )
+
+    async def _chunks():
+        for sequence_number, delta in enumerate(safe_deltas):
+            yield _response_delta_chunk(delta, sequence_number=sequence_number)
+        await release_upstream.wait()
+
+    upstream = StreamingResponse(_chunks(), media_type="text/event-stream")
+    request_body = _search_replace_tool_request_body()
+    request_body["stream"] = True
+
+    response = await _invoke_direct_grok_responses(
+        request_body=request_body,
+        upstream_response=upstream,
+    )
+    assert isinstance(response, StreamingResponse)
+    iterator = response.body_iterator.__aiter__()
+    try:
+        first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=1)
+        if prose_kind == "inline":
+            assert b"Docs say <tool_" in first_chunk
+        else:
+            assert b"The XML fragment is:" in first_chunk
+            assert b"<tool_call>" in first_chunk
+    finally:
+        release_upstream.set()
+        await iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_direct_grok_json_mixed_tool_text_rejects_standalone_opener(
+    monkeypatch,
+    tmp_path,
+):
+    _enable_malformed_intake(monkeypatch, tmp_path)
+    literal_text, _, _ = _search_replace_literal_blocks()
+    response_body = _literal_tool_response_payload(
+        f"{literal_text}\n<tool_call>\nread_file(path=/tmp/example)"
+    )
+    upstream = Response(
+        content=json.dumps(response_body),
+        media_type="application/json",
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _invoke_direct_grok_responses(
+            request_body=_search_replace_tool_request_body(),
+            upstream_response=upstream,
+        )
+
+    _assert_malformed_reject(exc_info.value)
+    records = await _wait_for_intake_records(tmp_path)
     assert records[0]["failure_kind"] == "malformed_tool_call"
     assert records[0]["adapter"] == "direct_grok_responses"

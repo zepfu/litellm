@@ -98,9 +98,14 @@ tool-call text or payload without scraping container logs. Enable it with
 error sink or setting `LITELLM_AAWM_ERROR_LOG_DIR`. The malformed-specific
 enable flag is enough to default the path to the current working directory's
 `.analysis/malformed-error.jsonl`. Direct `/grok/v1/responses` uses the same
-intake (`adapter=direct_grok_responses`) after Composer repair rejects unknown,
-invalid, or schema-invalid `Tool label:` dumps. That path is not alias routing
-and does not write Redis cooldowns.
+intake (`adapter=direct_grok_responses`) when Composer repair rejects unknown,
+invalid, or schema-invalid `Tool label:` dumps, or when assistant text contains
+a standalone `<tool_call>` line followed by a tool-like invocation such as
+`grep(pattern)=...` or `read_file(ARG=...)`, or a named `<parameter name=...>`
+tag. A match in prefetched stream data returns a typed 502; a later match drops
+the malformed stream blocks and emits `response.failed`. Inline mentions remain
+prose, and pending stream blocks stay within the existing chunk and byte limits.
+This path is not alias routing and does not write Redis cooldowns.
 
 Terminal agent-session errors use a dedicated structured writer that appends to
 the normal `<environment>-error.jsonl` file under the same local intake
