@@ -24,6 +24,7 @@ alias routes remain separate.
 - `alibaba_token_plan/qwen3.8-flash`
 - `alibaba_token_plan/deepseek-v4.1-flash`
 - `alibaba_token_plan/deepseek-v4-pro`
+- `alibaba_token_plan/glm-5.4`
 - `alibaba_token_plan/glm-5.3`
 
 The configured DeepSeek Flash model is `deepseek-v4.1-flash`; the provider
@@ -51,6 +52,7 @@ body. Source: the QwenCloud OpenAI chat API reference.
 | `qwen3.8-max` | `max` | `reasoning_effort=xhigh` (`max` and `high` map to `xhigh`; `none` sets `enable_thinking=false`) |
 | `qwen3.7-max`, `qwen3.7-plus` | `max` when set | `enable_thinking=true`. `reasoning_effort` is not a supported wire field |
 | `deepseek-v4-pro`, `glm-5.3` | `max` | `reasoning_effort=max` (native `high` or `max`; `low`/`medium` map to `high`; `xhigh` maps to `max`) |
+| `glm-5.4` | `max` | `reasoning_effort=max` (native `low`, `high`, or `max`; `medium` maps to `high`; `xhigh` maps to `max`) |
 | `deepseek-v4.1-flash` | omitted | no effort field; provider default is `high` |
 | `qwen3.8-flash` | omitted | no effort field; provider default is unchanged |
 | `qwen3.8-max-preview` | — | reasoning effort is rejected |
@@ -119,8 +121,9 @@ The AAWM proxy configuration may expose:
 
 - `sota-alibaba`: Qwen 3.8 Max, then Qwen 3.7 Max.
 - `sota-deepseek`: DeepSeek V4 Pro.
-- `sota-zai`: last-resort Alibaba Token Plan GLM 5.3 after Z.AI Coding
-  Plan `zai_coding_plan/glm-5.3`. Do not invent a second public name.
+- `sota-zai` uses Alibaba Token Plan GLM-5.4 after Z.AI Coding Plan GLM-5.4
+  on Codex ingress and uses Alibaba Token Plan GLM-5.4 on Anthropic ingress.
+- `provider-alibaba` includes Alibaba Token Plan GLM-5.4 on both ingresses.
 
 Alpha mounts overrides from `config/alpha-alias-overrides/` that place
 `qwen4-max-preview` first in `sota-alibaba`, `provider-alibaba`, and

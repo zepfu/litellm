@@ -141,17 +141,17 @@ def test_should_prefer_coding_plan_then_alibaba_on_public_sota_zai() -> None:
     ] == [
         (
             "zai_coding_plan",
-            "zai_coding_plan/glm-5.3",
+            "zai_coding_plan/glm-5.4",
             "codex_zai_coding_plan_chat_completions_adapter",
         ),
         (
             "alibaba_token_plan",
-            "alibaba_token_plan/glm-5.3",
+            "alibaba_token_plan/glm-5.4",
             "codex_alibaba_token_plan_chat_completions_adapter",
         ),
     ]
     assert [candidate["model"] for candidate in anthropic_candidates] == [
-        "alibaba_token_plan/glm-5.3"
+        "alibaba_token_plan/glm-5.4"
     ]
     assert all(
         candidate["provider"] == "alibaba_token_plan"

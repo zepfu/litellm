@@ -195,7 +195,7 @@ def test_priority_descending_with_zero_last_resort_in_snapshot() -> None:
 
 
 def test_canonical_sota_zai_compiles_coding_plan_ahead_of_alibaba() -> None:
-    """Public sota-zai prefers Coding Plan glm-5.3 (110) then Alibaba glm-5.2 (100)."""
+    """Public sota-zai prefers Coding Plan GLM-5.4 over Alibaba GLM-5.4."""
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
         DEFAULT_CONFIG_DIR,
         compile_directory,
@@ -215,13 +215,13 @@ def test_canonical_sota_zai_compiles_coding_plan_ahead_of_alibaba() -> None:
     assert identities == [
         (
             "zai_coding_plan",
-            "zai_coding_plan/glm-5.3",
+            "zai_coding_plan/glm-5.4",
             "codex_zai_coding_plan_chat_completions_adapter",
             110,
         ),
         (
             "alibaba_token_plan",
-            "alibaba_token_plan/glm-5.3",
+            "alibaba_token_plan/glm-5.4",
             "codex_alibaba_token_plan_chat_completions_adapter",
             100,
         ),

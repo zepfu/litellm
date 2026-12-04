@@ -19,6 +19,7 @@ not a fallback.
 
 ## Supported models
 
+- `zai_coding_plan/glm-5.4`
 - `zai_coding_plan/glm-5.3`
 - `zai_coding_plan/glm-5.3-flash`
 - `zai_coding_plan/glm-5-turbo`
@@ -92,9 +93,9 @@ maps onto Z.AI `low` / `high` / `max`.
 
 Public `sota-zai` prefers this provider first:
 
-1. `zai_coding_plan/glm-5.3` on
+1. `zai_coding_plan/glm-5.4` on
    `codex_zai_coding_plan_chat_completions_adapter` (priority 110)
-2. last-resort `alibaba_token_plan/glm-5.3` on
+2. `alibaba_token_plan/glm-5.4` on
    `codex_alibaba_token_plan_chat_completions_adapter` (priority 100)
 
 Usage is `POST /openai_passthrough/v1/responses` with `model=sota-zai` or

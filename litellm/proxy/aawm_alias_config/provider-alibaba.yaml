@@ -27,10 +27,10 @@ aliases:
         reasoning_effort: max
 
       - provider: alibaba_token_plan
-        model: alibaba_token_plan/glm-5.3
+        model: alibaba_token_plan/glm-5.4
         route_family: codex_alibaba_token_plan_chat_completions_adapter
         priority: 70
-        # Wire: reasoning_effort=max. Native values are high and max.
+        # Wire: reasoning_effort=max. Native values are low, high, and max.
         reasoning_effort: max
 
       - provider: alibaba_token_plan
