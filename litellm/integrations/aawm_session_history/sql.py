@@ -2383,16 +2383,31 @@ _AAWM_COHERE_ACCEPTED_CALLS_INDEX_STATEMENTS = (
 )
 
 # Checkpoints own only additive wait metadata and initial identity enrichment.
+# Checkpoint runtime identity fills only an empty column: a normal history
+# write's identity always wins, and the terminal merge can still replace it.
 _AAWM_SESSION_HISTORY_WAIT_CHECKPOINT_SQL = """
 INSERT INTO public.session_history (
-    litellm_call_id, session_id, model, provider, start_time, metadata
-) VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+    litellm_call_id, session_id, model, provider, start_time, metadata,
+    litellm_environment, litellm_version, litellm_fork_version
+) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
 ON CONFLICT (litellm_call_id) DO UPDATE SET
     session_id = CASE WHEN session_history.session_id = 'request:' || EXCLUDED.litellm_call_id
         THEN EXCLUDED.session_id ELSE session_history.session_id END,
     model = CASE WHEN session_history.model = 'unknown'
         THEN EXCLUDED.model ELSE session_history.model END,
     provider = COALESCE(session_history.provider, EXCLUDED.provider),
+    litellm_environment = COALESCE(
+        NULLIF(session_history.litellm_environment, ''),
+        NULLIF(EXCLUDED.litellm_environment, '')
+    ),
+    litellm_version = COALESCE(
+        NULLIF(session_history.litellm_version, ''),
+        NULLIF(EXCLUDED.litellm_version, '')
+    ),
+    litellm_fork_version = COALESCE(
+        NULLIF(session_history.litellm_fork_version, ''),
+        NULLIF(EXCLUDED.litellm_fork_version, '')
+    ),
     metadata = COALESCE(session_history.metadata, '{}'::jsonb)
         || jsonb_build_object('wait_accounting', EXCLUDED.metadata->'wait_accounting')
 WHERE COALESCE((session_history.metadata->'wait_accounting'->>'sequence')::bigint, -1)

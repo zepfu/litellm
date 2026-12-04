@@ -1,14 +1,17 @@
 import asyncio
 import json
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import Request, Response
 
+from litellm.integrations import aawm_agent_identity
 from litellm.integrations.aawm_session_history import writer
 from litellm.integrations.aawm_session_history.waits import (
     SessionHistoryWaitMiddleware,
+    persist_wait_checkpoints,
     record_candidate_selection_failure,
 )
 from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
@@ -198,3 +201,113 @@ async def test_codex_alias_http500_retains_only_local_failure_origin(monkeypatch
         assert failure["exception_type"] == "ConfigDirectoryError"
         assert failure["module"] == config_startup.__name__
         assert failure["function"] and failure["line"] > 0
+
+
+def _use_runtime_identity(monkeypatch, environment: str, version: str) -> None:
+    fork_version = version.split("+", 1)[1]
+    secrets = {
+        "AAWM_LITELLM_ENVIRONMENT": environment,
+        "AAWM_LITELLM_FORK_VERSION": fork_version,
+    }
+    # Runtime resolvers are process-wide lru caches, and the suite's
+    # module-scope litellm reload leaves no importable litellm._version, so
+    # replace the cached resolver instead of relying on its first-call result.
+    monkeypatch.setattr(
+        aawm_agent_identity, "get_secret_str", lambda key: secrets.get(key)
+    )
+    monkeypatch.setattr(
+        aawm_agent_identity, "_resolve_runtime_litellm_version", lambda: version
+    )
+    monkeypatch.setattr(aawm_agent_identity, "_resolve_runtime_wheel_versions", dict)
+
+
+def test_wait_checkpoint_keeps_requesting_runtime_identity(monkeypatch) -> None:
+    """A checkpoint is tagged by the requesting runtime, not the one that
+    persists it. Rows queued before checkpoints carried identity stay null."""
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.rows = []
+
+        async def executemany(self, sql, rows):
+            self.rows.append((sql, list(rows)))
+
+    _use_runtime_identity(monkeypatch, "litellm-alpha", "1.82.3+aawm.139")
+    from litellm.integrations.aawm_session_history.waits import RequestWaits
+
+    checkpoints = []
+    started = datetime(2026, 12, 4, 15, 3, tzinfo=UTC)
+    monkeypatch.setattr(writer, "_enqueue_session_history_record", checkpoints.append)
+    tracker = RequestWaits("captured-call", "session-captured")
+    tracker.started_at = started
+    tracker.checkpoint(force=True)
+    captured = checkpoints[-1]
+    assert (
+        captured["litellm_environment"],
+        captured["litellm_version"],
+        captured["litellm_fork_version"],
+    ) == (
+        "litellm-alpha",
+        "1.82.3+aawm.139",
+        "aawm.139",
+    )
+
+    # A different worker or build persists the spooled record.
+    _use_runtime_identity(monkeypatch, "litellm-beta", "1.82.3+aawm.140")
+    legacy_row = {
+        "litellm_call_id": "legacy-call",
+        "session_id": "session-legacy",
+        "model": "work",
+        "provider": None,
+        "start_time": started,
+        "metadata": {"wait_accounting": {"sequence": 2, "status": "failed"}},
+    }
+
+    conn = _Conn()
+    asyncio.run(persist_wait_checkpoints(conn, [legacy_row, captured]))
+
+    assert len(conn.rows) == 1
+    _sql, rows = conn.rows[0]
+    assert [(row[0], row[6], row[7], row[8]) for row in rows] == [
+        ("captured-call", "litellm-alpha", "1.82.3+aawm.139", "aawm.139"),
+        ("legacy-call", None, None, None),
+    ]
+
+
+def test_wait_checkpoint_survives_runtime_identity_failure(monkeypatch) -> None:
+    """A failing diagnostic identity lookup must not fail the live request or
+    drop its checkpoint. The row is persisted with null identity."""
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.rows = []
+
+        async def executemany(self, sql, rows):
+            self.rows.append((sql, list(rows)))
+
+    def _fail_identity(**_kwargs):
+        raise ValueError("secret backend unavailable")
+
+    monkeypatch.setattr(
+        aawm_agent_identity, "_build_session_runtime_identity", _fail_identity
+    )
+    from litellm.integrations.aawm_session_history.waits import RequestWaits
+
+    checkpoints = []
+    monkeypatch.setattr(writer, "_enqueue_session_history_record", checkpoints.append)
+    tracker = RequestWaits("identity-failure-call", "session-identity-failure")
+    tracker.checkpoint(force=True)
+
+    assert len(checkpoints) == 1
+    captured = checkpoints[0]
+    assert "litellm_environment" not in captured
+
+    conn = _Conn()
+    asyncio.run(persist_wait_checkpoints(conn, [captured]))
+    _sql, rows = conn.rows[0]
+    assert (rows[0][0], rows[0][6], rows[0][7], rows[0][8]) == (
+        "identity-failure-call",
+        None,
+        None,
+        None,
+    )

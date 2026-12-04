@@ -130,9 +130,17 @@ Checkpoints are cumulative and also coalesced per call within each writer batch.
 Older queued/spooled snapshots cannot replace a newer sequence. Checkpoints do
 not update terminal payloads, costs, tokens, tools, latency fields, or previous
 response gaps; checkpoint-only rows are excluded from previous-gap lookups.
-Normal history writes preserve the reserved wait object. Until
-identity becomes available, the row uses session `request:<call-id>` and model
-`unknown`. Normal callbacks populate the same row with full attribution.
+Admission resolves `litellm_environment`, `litellm_version`, and
+`litellm_fork_version` from the standard runtime identity, and every checkpoint
+for the request carries those values. The writer uses only the checkpoint's
+own values, so a checkpoint persisted by another worker or build keeps the
+requesting runtime's identity, and one queued before checkpoints carried
+identity stays null. On conflict an existing non-empty identity takes
+precedence over the checkpoint's values; a normal history write still replaces
+wait-only identity through its existing merge. Normal history writes preserve
+the reserved wait object. Until identity becomes available, the row uses
+session `request:<call-id>` and model `unknown`. Normal callbacks populate the
+same row with full attribution.
 
 Persistence has the existing writer's flush delay and outage behavior. A hard
 exit before a checkpoint flush/spool can lose that checkpoint. Client-side

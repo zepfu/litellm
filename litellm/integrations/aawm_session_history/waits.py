@@ -43,6 +43,7 @@ class RequestWaits:
         self.session_id = session_id or f"request:{call_id}"
         self.model = "unknown"
         self.provider: Optional[str] = None
+        self.runtime_identity = _request_runtime_identity()
         self.started_at = _now()
         self.sequence = 0
         self.status = "running"
@@ -108,6 +109,7 @@ class RequestWaits:
                     "model": self.model,
                     "provider": self.provider,
                     "start_time": self.started_at,
+                    **self.runtime_identity,
                     "metadata": {"wait_accounting": snapshot},
                 }
             )
@@ -161,6 +163,33 @@ class RequestWaits:
             self.end(key)
         self.status = status
         self.checkpoint(force=True, response_status_code=response_status_code)
+
+
+def _request_runtime_identity() -> dict[str, Any]:
+    """Resolve the requesting runtime once so every checkpoint carries it.
+
+    A record retains these fields through the queue and spool, so a worker or
+    build other than the requester replays it under the requester's identity.
+    Identity is diagnostic, so a lookup failure leaves the checkpoint intact
+    with null identity rather than failing the live request.
+    """
+    from litellm.integrations import aawm_agent_identity as identity_host
+
+    try:
+        identity = identity_host._build_session_runtime_identity(
+            metadata={}, allow_runtime=True
+        )
+    except Exception:  # noqa: BLE001
+        # Secret backends and metadata lookups raise unrelated exception types,
+        # and this runs in the request path before any checkpoint is enqueued.
+        verbose_logger.warning(
+            "Session history wait runtime identity resolution failed", exc_info=True
+        )
+        return {}
+    return {
+        key: identity[key]
+        for key in ("litellm_environment", "litellm_version", "litellm_fork_version")
+    }
 
 
 def _failure_origin(error: BaseException) -> dict[str, Any]:
@@ -303,6 +332,9 @@ async def persist_wait_checkpoints(conn: Any, records: list[dict[str, Any]]) -> 
                     record.get("provider"),
                     record["start_time"],
                     json.dumps(record["metadata"]),
+                    record.get("litellm_environment"),
+                    record.get("litellm_version"),
+                    record.get("litellm_fork_version"),
                 )
                 for record in (
                     latest[call_id]
