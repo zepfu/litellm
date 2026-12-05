@@ -363,6 +363,18 @@ Leave that variable unset on `litellm-dev` and production. When unset,
   top-level `reasoning_effort`). Catalog rows stay `:none`. Muse TUI
   default `high` renders `:high`. Muse TUI `max` is `ultra` on the
   wire and renders `:ultra`, not `:none`.
+- OpenAI account attribution renders the full login email for each
+  account hash the server validated on an actual attempt. The mapping
+  is a local JSON object at
+  `.analysis/runtime/litellm-alpha/codex_oauth_account_display.json`
+  (container `/app/.analysis/runtime/litellm-alpha/`), keyed by the
+  12-hex account hash. Invalid entries are skipped. A missing file, an
+  unmapped hash, or a credential replacement under an unmapped account
+  falls back to the masked or redacted display. A replaced credential
+  under a mapped account keeps the full email, because the key is the
+  stable account hash and never the rotating access token. The mapping
+  is display-only, is read once per worker, and is never taken from
+  request tokens or headers. Audit events keep the masked display.
 - Meta `429` / `5xx` are retried inside the alpha gateway for a short
   budget (`AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS`, default 12s).
   Recovered attempts log an INFO retry line, not a WARNING, and do not

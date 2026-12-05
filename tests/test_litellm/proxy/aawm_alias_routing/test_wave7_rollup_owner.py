@@ -10,6 +10,7 @@ candidate model expansion.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -1666,6 +1667,100 @@ class TestRecordRouteStatusRollup:
         lines = accumulator.flush(force=True)
         assert lines[1].startswith(" - gpt-5.6-sol:none")
 
+    def test_full_login_email_renders_only_for_mapped_account_hash(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+    ) -> None:
+        runtime_dir = tmp_path / "runtime" / "litellm-alpha"
+        runtime_dir.mkdir(parents=True)
+        (runtime_dir / "codex_oauth_account_display.json").write_text(
+            json.dumps(
+                {
+                    "000000000001": "first.login@example.com",
+                    "000000000002": "second.login@example.com",
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_DIR", str(tmp_path))
+        monkeypatch.setenv("AAWM_LITELLM_ENVIRONMENT", "litellm-alpha")
+        monkeypatch.setattr(
+            aawm_route_logging,
+            "_aawm_route_rollup_account_display",
+            None,
+        )
+        accumulator = aawm_route_logging.AawmRouteRollupAccumulator(
+            interval_seconds=60
+        )
+        common = {
+            "group_header_label": "repo",
+            "incoming_endpoint": "/v1/responses",
+            "outgoing_target": "chatgpt.com/backend-api/codex/responses",
+            "model_label": "gpt-5.6-sol",
+            "effort": "none",
+            "turns": 0,
+        }
+        accumulator.record(
+            **common,
+            status="Failed",
+            origin_identity=aawm_route_logging._AawmRouteRollupOriginIdentity(
+                litellm_call_id="call-1",
+                account_identity="000000000001",
+                account_display="OpenAI-account(redacted)",
+            ),
+        )
+        accumulator.record(
+            **common,
+            status="Recovered",
+            origin_identity=aawm_route_logging._AawmRouteRollupOriginIdentity(
+                litellm_call_id="call-2",
+                account_identity="000000000002",
+                account_display="OpenAI-account(redacted)",
+            ),
+        )
+
+        lines = accumulator.flush(force=True)
+        assert " - gpt-5.6-sol (first.login@example.com):none" in lines[1]
+        assert " - gpt-5.6-sol (second.login@example.com):none" in lines[2]
+        assert "OpenAI-account(redacted)" not in "\n".join(lines)
+
+    def test_unmapped_hash_keeps_masked_display_without_display_map(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+    ) -> None:
+        monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_DIR", str(tmp_path))
+        monkeypatch.setenv("AAWM_LITELLM_ENVIRONMENT", "litellm-alpha")
+        monkeypatch.setattr(
+            aawm_route_logging,
+            "_aawm_route_rollup_account_display",
+            None,
+        )
+        accumulator = aawm_route_logging.AawmRouteRollupAccumulator(
+            interval_seconds=60
+        )
+        accumulator.record(
+            group_header_label="repo",
+            incoming_endpoint="/v1/responses",
+            outgoing_target="chatgpt.com/backend-api/codex/responses",
+            model_label="gpt-5.6-sol",
+            effort="none",
+            turns=1,
+            status="Recovered",
+            origin_identity=aawm_route_logging._AawmRouteRollupOriginIdentity(
+                litellm_call_id="call-1",
+                account_identity="000000000009",
+                account_display="OpenAI-account(redacted)",
+            ),
+        )
+
+        lines = accumulator.flush(force=True)
+        assert (
+            " - gpt-5.6-sol (OpenAI-account(redacted)):none - Turns: 1 [Recovered]"
+            in lines
+        )
+
     def test_request_failure_is_not_hidden_by_unrelated_recovery(self) -> None:
         accumulator = aawm_route_logging.AawmRouteRollupAccumulator(
             interval_seconds=60
@@ -1727,6 +1822,7 @@ class TestRecordRouteStatusRollup:
         reverse_lines = reverse_accumulator.flush(force=True)
         assert " - Request: [Failed]" in reverse_lines
         assert " - Request: [Recovered]" not in reverse_lines
+
 
 # ---------------------------------------------------------------------------
 # install() host binding

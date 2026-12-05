@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -35,6 +36,10 @@ from litellm.integrations.aawm_review_decisions import (
 from litellm.proxy.pass_through_endpoints.aawm_request_policy.observability_metadata import (
     _extract_passthrough_repository,
 )
+from litellm.secret_managers.codex_oauth_inventory import (
+    CODEX_OAUTH_ACCOUNT_HASH_LENGTH,
+    codex_oauth_valid_account_email,
+)
 
 _AAWM_ROUTE_ACCESS_LOG_SCOPE_KEY = "aawm_route_access_log_emitted"
 _AAWM_ROUTE_ACCESS_LOG_REPLACEMENT_SCOPE_KEY = (
@@ -54,6 +59,13 @@ _AAWM_ROUTE_ROLLUP_MAX_SUBLINES = 16
 _AAWM_ROUTE_ROLLUP_MAX_ORIGIN_IDENTITIES = 256
 _AAWM_ROUTE_ROLLUP_MAX_REVIEW_RATIONALES = 8
 _AAWM_ROUTE_ROLLUP_CONTEXT_METADATA_KEY = "aawm_route_rollup_context"
+_AAWM_ROUTE_ROLLUP_ACCOUNT_HASH_RE = re.compile(
+    rf"\A[0-9a-f]{{{CODEX_OAUTH_ACCOUNT_HASH_LENGTH}}}\Z"
+)
+_AAWM_ROUTE_ROLLUP_ACCOUNT_DISPLAY_FILE_NAME = "codex_oauth_account_display.json"
+_AAWM_ROUTE_ROLLUP_ACCOUNT_DISPLAY_ENVIRONMENT_ENV = "AAWM_LITELLM_ENVIRONMENT"
+_aawm_route_rollup_account_display_lock = threading.Lock()
+_aawm_route_rollup_account_display: Optional[dict[str, str]] = None
 _AAWM_ROUTE_ROLLUP_OBSERVATION_SETTING_KEY = (
     "aawm_route_rollup_provenance_observation"
 )
@@ -261,6 +273,68 @@ def _resolve_aawm_route_host_name_from_tailscale_self_identity(
             now + _aawm_route_host_local_cache_ttl_for_source("tailscale_self"),
         )
     return resolved_host, "tailscale_self"
+
+
+def _load_aawm_route_rollup_account_display_map(path: str) -> dict[str, str]:
+    """Read the optional local ``account hash -> full email`` display map.
+
+    Keys must be the validated server-side account hash and values must pass
+    the same strict email validation as the inventory's masked display, so an
+    operator-owned file cannot inject control characters or free-form text into
+    the rollup. Malformed entries are skipped. A missing, unreadable, or
+    non-object file yields an empty map and the rollup keeps the masked display.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    display_map: dict[str, str] = {}
+    for account_hash, email in payload.items():
+        if not isinstance(account_hash, str):
+            continue
+        normalized_hash = account_hash.strip().lower()
+        if _AAWM_ROUTE_ROLLUP_ACCOUNT_HASH_RE.fullmatch(normalized_hash) is None:
+            continue
+        full_email = codex_oauth_valid_account_email(email)
+        if full_email is not None:
+            display_map[normalized_hash] = full_email
+    return display_map
+
+
+def _get_aawm_route_rollup_account_display_map() -> dict[str, str]:
+    """Return the worker's account display map, reading it once on first use.
+
+    The map lives under the environment-scoped runtime directory
+    (``<LITELLM_AAWM_ERROR_LOG_DIR>/runtime/<AAWM_LITELLM_ENVIRONMENT>/``).
+    Only a deployment that names its environment and provisions the file there
+    resolves full login emails; every other runtime keeps the masked display.
+    Changes to the file are picked up by the normal worker reload.
+    """
+    global _aawm_route_rollup_account_display
+    with _aawm_route_rollup_account_display_lock:
+        if _aawm_route_rollup_account_display is None:
+            log_dir = _clean_aawm_route_log_field(
+                os.environ.get("LITELLM_AAWM_ERROR_LOG_DIR")
+            )
+            environment = _clean_aawm_route_log_field(
+                os.environ.get(_AAWM_ROUTE_ROLLUP_ACCOUNT_DISPLAY_ENVIRONMENT_ENV)
+            )
+            _aawm_route_rollup_account_display = (
+                _load_aawm_route_rollup_account_display_map(
+                    os.path.join(
+                        log_dir,
+                        "runtime",
+                        environment,
+                        _AAWM_ROUTE_ROLLUP_ACCOUNT_DISPLAY_FILE_NAME,
+                    )
+                )
+                if log_dir and environment
+                else {}
+            )
+        return _aawm_route_rollup_account_display
 
 
 _AAWM_ROUTE_HOST_LOCAL_FALLBACK_SOURCES = {
@@ -2226,6 +2300,7 @@ class _AawmRouteRollupGroup:
             tuple[str, ...],
         ]
     ]:
+        account_display_map = _get_aawm_route_rollup_account_display_map()
         return [
             (
                 subline_key[0],
@@ -2238,7 +2313,8 @@ class _AawmRouteRollupGroup:
                 tuple(self.sublines[subline_key].approved_rationales),
                 self.sublines[subline_key].denied_reviews,
                 tuple(self.sublines[subline_key].denied_rationales),
-                self.account_display_by_identity.get(subline_key[3])
+                account_display_map.get(subline_key[3])
+                or self.account_display_by_identity.get(subline_key[3])
                 if subline_key[3] is not None
                 else None,
                 self.sublines[subline_key].retry_logical_count,

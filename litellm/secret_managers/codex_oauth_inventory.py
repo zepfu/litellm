@@ -345,12 +345,13 @@ def is_codex_oauth_inventory_generation(value: Any) -> bool:
     return isinstance(value, str) and _INVENTORY_GENERATION_RE.fullmatch(value) is not None
 
 
-def codex_oauth_masked_account_display(email: Any) -> Optional[str]:
-    """Return a bounded display form for an untrusted email claim.
+def codex_oauth_valid_account_email(email: Any) -> Optional[str]:
+    """Return the cleaned email when it is a strict, display-safe address.
 
-    Long local parts expose exactly four leading and four trailing
-    characters. Short local parts expose only their first character, so no
-    complete local part is returned. Invalid values have no display.
+    Returns ``None`` for anything that is not a plain, bounded email with a
+    printable local part and a multi-label domain. Shared by the masked
+    display path and the operator-provided full-display overlay so both agree
+    on what counts as a valid address.
     """
     if not isinstance(email, str) or email != email.strip():
         return None
@@ -375,6 +376,20 @@ def codex_oauth_masked_account_display(email: Any) -> Optional[str]:
         or any(_EMAIL_DOMAIN_LABEL_RE.fullmatch(label) is None for label in domain_labels)
     ):
         return None
+    return cleaned
+
+
+def codex_oauth_masked_account_display(email: Any) -> Optional[str]:
+    """Return a bounded display form for an untrusted email claim.
+
+    Long local parts expose exactly four leading and four trailing
+    characters. Short local parts expose only their first character, so no
+    complete local part is returned. Invalid values have no display.
+    """
+    cleaned = codex_oauth_valid_account_email(email)
+    if cleaned is None:
+        return None
+    local_part, domain = cleaned.split("@", 1)
     if len(local_part) >= 10:
         return f"{local_part[:4]}*{local_part[-4:]}@{domain}"
     if len(local_part) >= 3:
@@ -1090,6 +1105,7 @@ __all__ = [
     "CodexOAuthRoutingPolicy",
     "codex_oauth_account_identity_hash",
     "codex_oauth_masked_account_display",
+    "codex_oauth_valid_account_email",
     "codex_oauth_inventory_generation_digest",
     "is_codex_oauth_inventory_generation",
     "get_codex_oauth_token_data",

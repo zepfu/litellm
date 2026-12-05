@@ -183,6 +183,38 @@ def test_codex_oauth_masked_account_display_bounded_by_local_length() -> None:
     assert codex_oauth_masked_account_display("local@") is None
 
 
+def test_rollup_account_display_map_keeps_only_validated_entries(
+    tmp_path: Path,
+) -> None:
+    from litellm.proxy import aawm_route_logging
+
+    display_map_path = tmp_path / "codex_oauth_account_display.json"
+    display_map_path.write_text(
+        json.dumps(
+            {
+                "000000000001": "first.login@example.com",
+                "not-a-hash": "skipped@example.com",
+                "000000000002": "not-an-email",
+                " 000000000003 ": "third.login@example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert aawm_route_logging._load_aawm_route_rollup_account_display_map(
+        str(display_map_path)
+    ) == {
+        "000000000001": "first.login@example.com",
+        "000000000003": "third.login@example.com",
+    }
+    assert (
+        aawm_route_logging._load_aawm_route_rollup_account_display_map(
+            str(tmp_path / "missing.json")
+        )
+        == {}
+    )
+
+
 def test_loader_derives_only_masked_account_display(tmp_path: Path) -> None:
     account = _account(
         tmp_path,
