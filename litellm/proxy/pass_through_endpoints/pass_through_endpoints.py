@@ -7034,6 +7034,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             "cookie",
             "x-xai-token-auth",
             "x-litellm-api-key",
+            "x-codex-turn-state",
         }
         for header_name, header_value in list(masked_headers.items()):
             if header_name.lower() not in sensitive_header_names:
@@ -7837,6 +7838,102 @@ def _build_immutable_openai_binding(
         endpoint_contract=endpoint_contract,
         state_format=endpoint_contract if responses else route_family,
     )
+
+
+async def _apply_managed_codex_turn_state(
+    *,
+    request: Request,
+    headers: dict[str, str],
+    immutable_openai_binding: _OpenAIEgressBinding,
+    user_api_key_dict: Optional[UserAPIKeyAuth],
+) -> None:
+    """Restore the client's same-turn ``x-codex-turn-state`` replay.
+
+    Managed OAuth drops every inbound header. Stock Codex replays the exact
+    value the provider issued for this turn, which keeps sticky routing and
+    prompt-cache affinity. The value is re-added only when it was issued to
+    this caller on this account, so an absent header stays absent and any
+    stale, unknown, or other-account value is left stripped. Client-supplied
+    ``x-pass-`` and direct state never reaches the upstream request.
+    """
+
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_turn_state import (
+        CODEX_TURN_STATE_HEADER,
+        is_verified_codex_turn_state,
+        request_codex_turn_state_header,
+        resolve_codex_turn_scope,
+    )
+
+    # Managed egress owns its header set, so drop every client-supplied form
+    # of this header before deciding whether a verified replay may return.
+    for name in list(headers):
+        if str(name).casefold() == CODEX_TURN_STATE_HEADER:
+            del headers[name]
+    if user_api_key_dict is None:
+        return
+    request_headers = _safe_get_request_headers(request)
+    turn_state = request_codex_turn_state_header(request_headers)
+    if turn_state is None:
+        return
+    scope = resolve_codex_turn_scope(
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+    )
+    if scope is None:
+        return
+    if await is_verified_codex_turn_state(
+        scope=scope,
+        account_hash=immutable_openai_binding.expected_account_hash or "",
+        lane_key=immutable_openai_binding.expected_lane_key or "",
+        turn_state=turn_state,
+    ):
+        headers[CODEX_TURN_STATE_HEADER] = turn_state
+
+
+async def _record_managed_codex_turn_state(
+    *,
+    request: Request,
+    response: httpx.Response,
+    immutable_openai_binding: Optional[_OpenAIEgressBinding],
+    user_api_key_dict: Optional[UserAPIKeyAuth],
+) -> None:
+    """Record the provider-issued turn state for the account that sent it.
+
+    The account comes from the immutable binding captured at this send, so
+    a later reselection cannot relabel an earlier response. Codex keeps the
+    first value it receives, so each issued value is recorded under its own
+    key and never overwritten.
+    """
+
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_turn_state import (
+        CODEX_TURN_STATE_HEADER,
+        record_codex_turn_state,
+        resolve_codex_turn_scope,
+    )
+
+    if immutable_openai_binding is None or user_api_key_dict is None:
+        return
+    turn_state = response.headers.get(CODEX_TURN_STATE_HEADER)
+    if not turn_state:
+        return
+    try:
+        scope = resolve_codex_turn_scope(
+            request=request,
+            user_api_key_dict=user_api_key_dict,
+        )
+        if scope is None:
+            return
+        await record_codex_turn_state(
+            scope=scope,
+            account_hash=immutable_openai_binding.expected_account_hash or "",
+            lane_key=immutable_openai_binding.expected_lane_key or "",
+            turn_state=turn_state,
+        )
+    except Exception:  # noqa: BLE001
+        verbose_proxy_logger.debug(
+            "Failed to record managed Codex turn state",
+            exc_info=True,
+        )
 
 
 def _resolve_immutable_openai_credential_family(
@@ -9570,6 +9667,13 @@ async def pass_through_request(  # noqa: PLR0915
             and immutable_openai_binding.endpoint_contract == "codex_responses"
             and immutable_openai_binding.expected_account_hash is not None
         )
+        if codex_managed_responses_route:
+            await _apply_managed_codex_turn_state(
+                request=request,
+                headers=headers,
+                immutable_openai_binding=immutable_openai_binding,
+                user_api_key_dict=user_api_key_dict,
+            )
         if openai_bound_egress:
             if egress_credential_family is None:
                 egress_credential_family = (
@@ -11829,6 +11933,13 @@ async def pass_through_request(  # noqa: PLR0915
                 headers=response.headers,
                 litellm_call_id=litellm_call_id,
             )
+            if codex_managed_responses_route:
+                await _record_managed_codex_turn_state(
+                    request=request,
+                    response=response,
+                    immutable_openai_binding=immutable_openai_binding,
+                    user_api_key_dict=user_api_key_dict,
+                )
             if is_native_openai_responses_route:
                 if not native_wire_stream_installed:
                     processed_chunks, wire_trace = wrap_openai_responses_stream(
@@ -12251,7 +12362,19 @@ async def pass_through_request(  # noqa: PLR0915
             end_time=upstream_wait_completed_at,
             span_metadata={"stage": "upstream_wait", "stream": False},
         )
-        verbose_proxy_logger.debug("response.headers= %s", response.headers)
+        verbose_proxy_logger.debug(
+            "response.headers= %s",
+            HttpPassThroughEndpointHelpers.get_masked_passthrough_headers(
+                dict(response.headers)
+            ),
+        )
+        if codex_managed_responses_route:
+            await _record_managed_codex_turn_state(
+                request=request,
+                response=response,
+                immutable_openai_binding=immutable_openai_binding,
+                user_api_key_dict=user_api_key_dict,
+            )
 
         if _is_streaming_response(response) is True:
             wire_trace = (

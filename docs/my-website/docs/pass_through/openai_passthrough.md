@@ -171,6 +171,26 @@ does not mean the retry budget was consumed. Diagnostic event and reason labels
 come from closed sets; unknown event names use a fixed label. Diagnostics
 exclude raw reasoning, tool names, arguments, user payloads and credentials.
 
+### Turn-state affinity
+
+Stock Codex captures the `x-codex-turn-state` response header once per turn
+and replays that exact value on every later request in the turn, which keeps
+the provider's sticky routing and prompt-cache affinity. Managed Codex OAuth
+(`forward_headers: false`) builds its own header set, so it drops that replay.
+The managed route restores it: when the inbound request carries
+`x-codex-turn-state` together with `x-codex-turn-metadata`, the proxy forwards
+the value unchanged only if the provider issued that exact value to the same
+authenticated caller, canonical session, turn, account, and lane. Codex keeps
+the first value it receives, so each issued value is recorded under its own
+key and a later response issuing a different value does not invalidate it.
+
+Any other value is dropped: a prior-turn or prior-account value, a value this
+proxy never saw issued, an absent header, or a client-supplied
+`x-pass-x-codex-turn-state`. The provider's response header is still relayed
+to the client. Durable state holds only a presence marker and expiry keyed by
+the SHA-256 digest of the value; the raw value is never persisted or logged.
+State expires with session-owner affinity.
+
 ### Delivery and attribution
 
 Route rollups attribute a managed request to the explicitly dispatched agent
