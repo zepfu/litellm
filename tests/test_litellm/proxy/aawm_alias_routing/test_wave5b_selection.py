@@ -23,6 +23,7 @@ from litellm.llms.alibaba_token_plan.chat.transformation import (
 )
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing import selection
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+    codex_quota_balance,
     cooldown_state,
     durable,
     lane_keys,
@@ -3607,6 +3608,46 @@ def test_codex_quota_validity_boundaries_apply_to_both_selection_paths(
         assert dual_family == {"overall": None, "spark": None}
         assert "quota_observation" not in attached
     manager.reset_for_tests()
+
+
+@pytest.mark.parametrize(
+    ("period", "remaining_pct", "source", "reset_excess_seconds", "expected_reason"),
+    [
+        ("seven_day", 100, "codex_quota_poll", 0.160263, None),
+        ("seven_day", 100, "codex_quota_poll", 60.000001, "invalid_reset_window"),
+        ("seven_day", 99, "codex_quota_poll", 0.160263, "invalid_reset_window"),
+        ("seven_day", 100, "other_source", 0.160263, "invalid_reset_window"),
+        ("five_hour", 100, "codex_quota_poll", 0.160263, "invalid_reset_window"),
+    ],
+)
+def test_codex_quota_poll_tolerates_only_short_full_weekly_reset_credit_gap(
+    period: str,
+    remaining_pct: float,
+    source: str,
+    reset_excess_seconds: float,
+    expected_reason: str | None,
+) -> None:
+    observed_at = 1_796_479_737.839737
+    duration = 10_080 * 60 if period == "seven_day" else 300 * 60
+    row = {
+        "quota_family": "overall",
+        "quota_period": period,
+        "window_minutes": 10_080 if period == "seven_day" else 300,
+        "remaining_pct": remaining_pct,
+        "observed_at": observed_at,
+        "expected_reset_at": observed_at + duration + reset_excess_seconds,
+        "source": source,
+        "status": "fresh",
+        "evidence": {"codex_paid_credits": {"has_credits": True}},
+    }
+
+    window = codex_quota_balance._window(
+        row,
+        now=observed_at + 30,
+        horizon=600,
+    )
+
+    assert window["unusable_reason"] == expected_reason
 
 
 def test_codex_quota_hydration_ttl_remains_30_seconds() -> None:

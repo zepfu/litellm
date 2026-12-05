@@ -118,10 +118,16 @@ def _window(row: Mapping[str, Any], *, now: float, horizon: float) -> dict[str, 
         reason = "invalid_observation_age"
     elif reset_at is None:
         reason = "missing_reset"
-    elif observed_at is not None and (
-        reset_at <= observed_at or reset_at - observed_at > _PERIOD_MINUTES[period] * 60
-    ):
-        reason = "invalid_reset_window"
+    elif observed_at is not None:
+        reset_window_seconds = _PERIOD_MINUTES[period] * 60
+        if (
+            period == "seven_day"
+            and remaining == 100
+            and row.get("source") == POLL_SOURCE
+        ):
+            reset_window_seconds += 60
+        if reset_at <= observed_at or reset_at - observed_at > reset_window_seconds:
+            reason = "invalid_reset_window"
     evidence = row.get("evidence")
     paid_credits = evidence.get("codex_paid_credits") if isinstance(evidence, Mapping) else None
     window = {
