@@ -407,7 +407,9 @@ Comparison uses each eligible account's latest available `codex_quota_poll`
 weekly observation in the configured shared observation scope and requested
 quota family. Overall and Spark windows are independent. Each window must have
 a valid remaining percentage, a nonfuture observation timestamp, consistent
-seven-day duration, and a reset timestamp within that observed window.
+seven-day duration, and a reset timestamp within the observed window. A shared
+poll with 100% weekly quota remaining allows up to 60 extra seconds for the
+sidecar's requests, since it timestamps the observation before sending them.
 Observation age, `stale` status, and a reset that has since passed do not prevent
 ranking. Original age, status, and reset metadata remain visible; historical
 quota is not relabeled fresh. Accounts need not reset together. Duplicate
