@@ -787,7 +787,7 @@ async def proxy_shutdown_event():
     if "langfuse" in litellm.success_callback:
         try:
             # flush langfuse logs on shutdow
-            from litellm.utils import langFuseLogger
+            from litellm.litellm_core_utils.litellm_logging import langFuseLogger
 
             if langFuseLogger is not None:
                 langFuseLogger.Langfuse.flush()

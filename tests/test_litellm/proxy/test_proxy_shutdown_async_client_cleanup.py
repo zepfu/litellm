@@ -1,6 +1,40 @@
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+
+
+@pytest.mark.asyncio
+async def test_proxy_shutdown_event_flushes_initialized_langfuse_client():
+    import litellm
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.proxy import proxy_server as proxy_server_module
+
+    langfuse_client = SimpleNamespace(flush=Mock(name="Langfuse.flush"))
+    initialized_logger = SimpleNamespace(Langfuse=langfuse_client)
+
+    with patch.object(
+        litellm_logging, "LangFuseLogger", return_value=initialized_logger
+    ), patch.object(
+        litellm_logging, "langFuseLogger"
+    ), patch.object(
+        litellm, "success_callback", ["langfuse"]
+    ), patch.object(
+        litellm, "close_litellm_async_clients", new=AsyncMock()
+    ), patch.object(
+        proxy_server_module, "_close_guardrail_shutdown_hooks", new=AsyncMock()
+    ), patch.object(
+        litellm, "cache", None
+    ), patch.object(
+        proxy_server_module, "prisma_client", None
+    ), patch.object(
+        proxy_server_module, "db_writer_client", None
+    ):
+        litellm_logging.set_callbacks(["langfuse"])
+
+        await proxy_server_module.proxy_shutdown_event()
+
+    langfuse_client.flush.assert_called_once_with()
 
 
 @pytest.mark.asyncio
