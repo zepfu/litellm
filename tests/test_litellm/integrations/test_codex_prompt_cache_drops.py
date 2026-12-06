@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import pytest
 
@@ -61,6 +62,12 @@ def _row(**overrides: Any) -> dict[str, Any]:
         "account_label": "codex-oauth-primary",
         "account_hash": "acct_abc123",
         "sent_model": "gpt-5.3-codex",
+        "turn_state_stages": {
+            "received": True,
+            "verified": True,
+            "final_header_present": True,
+            "forwarded": True,
+        },
         "upstream_request_id": "req_abc123",
         "upstream_request_id_source": "response.id",
         "attempt_provider_response_id": "resp_abc123",
@@ -90,11 +97,16 @@ class _Transaction:
     def __init__(self) -> None:
         self.entered = False
 
-    async def __aenter__(self) -> _Transaction:
+    async def __aenter__(self) -> Self:
         self.entered = True
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
         return False
 
 
@@ -105,7 +117,12 @@ class _Acquire:
     async def __aenter__(self) -> _Connection:
         return self.conn
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool:
         return False
 
 
@@ -259,9 +276,7 @@ async def test_should_run_read_only_with_transaction_local_timeout_and_bound_arg
         ({"is_follow_up": False}, False),
     ],
 )
-def test_should_apply_exact_inclusive_and_exclusive_thresholds(
-    overrides: dict[str, Any], expected: bool
-) -> None:
+def test_should_apply_exact_inclusive_and_exclusive_thresholds(overrides: dict[str, Any], expected: bool) -> None:
     base: dict[str, Any] = {
         "is_follow_up": True,
         "current_input": 100_001,
@@ -278,12 +293,14 @@ def test_should_apply_exact_inclusive_and_exclusive_thresholds(
 
 
 def test_should_compute_gap_from_integer_microseconds() -> None:
-    assert drops._exact_gap_seconds(
-        followup_started_at_utc=T0 + timedelta(seconds=10), predecessor_terminal_at_utc=T0
-    ) == 10
-    assert drops._exact_gap_seconds(
-        followup_started_at_utc=T0 + timedelta(microseconds=1), predecessor_terminal_at_utc=T0
-    ) == 1e-6
+    assert (
+        drops._exact_gap_seconds(followup_started_at_utc=T0 + timedelta(seconds=10), predecessor_terminal_at_utc=T0)
+        == 10
+    )
+    assert (
+        drops._exact_gap_seconds(followup_started_at_utc=T0 + timedelta(microseconds=1), predecessor_terminal_at_utc=T0)
+        == 1e-6
+    )
     assert drops._exact_gap_seconds(followup_started_at_utc=None, predecessor_terminal_at_utc=T0) is None
 
 
@@ -460,6 +477,7 @@ def test_should_project_allowlisted_fields_and_never_leak_forbidden_material() -
         "cached_tokens",
         "cached_share",
         "provider_diagnostic",
+        "turn_state_stages",
         "comparison",
         "retry_parent",
         "litellm_cache_label",
@@ -477,9 +495,7 @@ def test_should_project_allowlisted_fields_and_never_leak_forbidden_material() -
         ({"predecessor_attempt_conflict": True}, "predecessor_attempt_conflicted"),
     ],
 )
-def test_should_exclude_conflicted_attempts_instead_of_matching(
-    overrides: dict[str, Any], reason: str
-) -> None:
+def test_should_exclude_conflicted_attempts_instead_of_matching(overrides: dict[str, Any], reason: str) -> None:
     matches, exclusions = drops._project_fetched_rows([_row(**overrides)])
     assert matches == []
     assert [e["reason"] for e in exclusions] == [reason]
@@ -552,17 +568,13 @@ async def test_should_refuse_any_database_other_than_aawm_tristore(
     conn = _Connection([], database_name="litellm")
     _patch_pool(monkeypatch, conn)
     with pytest.raises(RuntimeError, match="aawm_tristore"):
-        await drops.fetch_recent_codex_prompt_cache_drops(
-            since=SINCE, until=UNTIL, environment="litellm-alpha"
-        )
+        await drops.fetch_recent_codex_prompt_cache_drops(since=SINCE, until=UNTIL, environment="litellm-alpha")
     assert conn.fetch_calls == []
 
 
 async def test_should_reject_inverted_window_before_touching_the_pool() -> None:
     with pytest.raises(ValueError, match="since must be earlier"):
-        await drops.fetch_recent_codex_prompt_cache_drops(
-            since=UNTIL, until=SINCE, environment="litellm-alpha"
-        )
+        await drops.fetch_recent_codex_prompt_cache_drops(since=UNTIL, until=SINCE, environment="litellm-alpha")
 
 
 @pytest.mark.parametrize(
@@ -601,9 +613,7 @@ async def test_should_pass_optional_filters_as_null_by_default(
 ) -> None:
     conn = _Connection([])
     _patch_pool(monkeypatch, conn)
-    await drops.fetch_recent_codex_prompt_cache_drops(
-        since=SINCE, until=UNTIL, environment="litellm-alpha"
-    )
+    await drops.fetch_recent_codex_prompt_cache_drops(since=SINCE, until=UNTIL, environment="litellm-alpha")
     _query, args = conn.fetch_calls[0]
     assert args[3:6] == (None, None, None)
     assert args[6:] == (100_000, "10 seconds", drops.DEFAULT_LIMIT)
@@ -616,9 +626,7 @@ async def test_should_surface_contract_errors_instead_of_empty_success(
     conn = _Connection([_row(comparison={"availability": "bogus"})])
     _patch_pool(monkeypatch, conn)
     with pytest.raises(drops.CodexPromptCacheContractError):
-        await drops.fetch_recent_codex_prompt_cache_drops(
-            since=SINCE, until=UNTIL, environment="litellm-alpha"
-        )
+        await drops.fetch_recent_codex_prompt_cache_drops(since=SINCE, until=UNTIL, environment="litellm-alpha")
 
 
 # ---------------------------------------------------------------------------
@@ -782,6 +790,4 @@ def test_should_print_error_json_and_exit_nonzero_on_runtime_error(
     )
     out = capsys.readouterr().out
     assert code == 1
-    assert json.loads(out) == {
-        "error": "Codex prompt-cache drop queries require database 'aawm_tristore'"
-    }
+    assert json.loads(out) == {"error": "Codex prompt-cache drop queries require database 'aawm_tristore'"}

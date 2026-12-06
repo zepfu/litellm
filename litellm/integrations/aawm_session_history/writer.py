@@ -757,7 +757,12 @@ def _close_session_history_worker_resources() -> None:
                 if _state("_aawm_session_history_worker") is worker:
                     _set_state("_aawm_session_history_worker", None)
     disposition = _session_history_shutdown_disposition()
-    verbose_logger.warning(
+    log_shutdown_disposition = (
+        verbose_logger.warning
+        if disposition["spooled"] or disposition["abandoned"]
+        else verbose_logger.debug
+    )
+    log_shutdown_disposition(
         "AawmAgentIdentity: session_history shutdown disposition complete "
         "(shutdown_records_drained=%d, shutdown_records_spooled=%d, "
         "shutdown_records_abandoned=%d)",

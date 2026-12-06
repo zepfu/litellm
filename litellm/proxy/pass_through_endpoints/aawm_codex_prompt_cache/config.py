@@ -13,7 +13,6 @@ import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
 
 from .types import ComparisonUnavailableReason
 
@@ -55,16 +54,16 @@ class PromptCacheConfigResolution:
     """Strict resolution result. Never raises for bad configuration."""
 
     state: ConfigResolutionState
-    config: Optional[PromptCacheKeyConfig] = None
+    config: PromptCacheKeyConfig | None = None
     # Closed reasons only; no arbitrary diagnostic text.
-    unavailable_reason: Optional[ComparisonUnavailableReason] = None
+    unavailable_reason: ComparisonUnavailableReason | None = None
 
     @property
     def enabled(self) -> bool:
         return self.state is ConfigResolutionState.READY
 
 
-def parse_managed_key_b64(raw: Optional[str]) -> Optional[bytes]:
+def parse_managed_key_b64(raw: str | None) -> bytes | None:
     """Decode a managed Base64 key that must be exactly 32 bytes.
 
     Returns ``None`` for missing or malformed input. The caller surfaces a
@@ -84,7 +83,7 @@ def parse_managed_key_b64(raw: Optional[str]) -> Optional[bytes]:
     return decoded
 
 
-def _validate_name(raw: Optional[str]) -> Optional[str]:
+def _validate_name(raw: str | None) -> str | None:
     if raw is None:
         return None
     candidate = raw.strip()
@@ -94,7 +93,7 @@ def _validate_name(raw: Optional[str]) -> Optional[str]:
 
 
 def load_prompt_cache_config(
-    environ: Optional[dict[str, str]] = None,
+    environ: dict[str, str] | None = None,
 ) -> PromptCacheConfigResolution:
     """Resolve D1-802 configuration strictly from environment variables.
 

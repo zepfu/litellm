@@ -15,8 +15,9 @@ extraction needs.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, NoReturn, Optional
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any, NoReturn
 
 from litellm.integrations.aawm_session_history.sql import (
     CODEX_PROMPT_CACHE_METADATA_KEY,
@@ -87,7 +88,7 @@ COMPARISON_UNAVAILABLE_REASON_VALUES = frozenset(
         "key_unavailable",
     }
 )
-_COMPARISON_REASON_BY_AVAILABILITY: Dict[str, frozenset] = {
+_COMPARISON_REASON_BY_AVAILABILITY: dict[str, frozenset] = {
     "available": frozenset(),
     "missing": frozenset({"no_baseline", "predecessor_fenced"}),
     "ambiguous": frozenset({"overlapping_candidates"}),
@@ -119,7 +120,7 @@ SETTINGS_CHANGED_VALUES = frozenset(
 # Ordered exactly like ``SETTING_DOMAINS`` in the fingerprint ``types.py`` and
 # the read-side comparison projector, so a canonical equal-replay comparison
 # sorts identically on every side.
-_SETTINGS_CHANGED_ORDER: Dict[str, int] = {
+_SETTINGS_CHANGED_ORDER: dict[str, int] = {
     name: index
     for index, name in enumerate(
         (
@@ -184,6 +185,7 @@ _ATTEMPT_KEYS = frozenset(
         "account_hash",
         "model",
         "is_follow_up",
+        "turn_state_stages",
         "upstream_request_id",
         "upstream_request_id_source",
         "provider_response_id",
@@ -196,6 +198,7 @@ _ATTEMPT_KEYS = frozenset(
     }
 )
 _USAGE_KEYS = frozenset({"state", "value", "source"})
+_TURN_STATE_STAGE_KEYS = frozenset({"received", "verified", "final_header_present", "forwarded"})
 _REFERENCE_KEYS = frozenset({"litellm_call_id", "ordinal"})
 _COMPARISON_KEYS = frozenset(
     {
@@ -216,7 +219,7 @@ def _fail(field: str, detail: str) -> NoReturn:
     raise CodexPromptCacheWriteError(f"{field}: {detail}")
 
 
-def _utc_timestamp(value: Any, *, field: str) -> Optional[str]:
+def _utc_timestamp(value: Any, *, field: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not _RFC3339_UTC_RE.match(value):
@@ -228,13 +231,13 @@ def _utc_timestamp(value: Any, *, field: str) -> Optional[str]:
         # Python 3.9 ``fromisoformat`` does not accept a trailing ``Z``.
         datetime.fromisoformat(
             value.replace("Z", "+00:00")  # noqa: FURB162 -- Python 3.9
-        ).astimezone(timezone.utc)
+        ).astimezone(UTC)
     except ValueError:
         _fail(field, "not a valid calendar timestamp")
     return value
 
 
-def _bounded_text(value: Any, *, field: str, max_length: int = 256) -> Optional[str]:
+def _bounded_text(value: Any, *, field: str, max_length: int = 256) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value or len(value) > max_length:
@@ -245,14 +248,14 @@ def _bounded_text(value: Any, *, field: str, max_length: int = 256) -> Optional[
     return value
 
 
-def _bounded_id(value: Any, *, field: str) -> Optional[str]:
+def _bounded_id(value: Any, *, field: str) -> str | None:
     text = _bounded_text(value, field=field, max_length=128)
     if text is not None and not _SAFE_ID_RE.match(text):
         _fail(field, "unexpected identifier shape")
     return text
 
 
-def _exact_int(value: Any, *, field: str) -> Optional[int]:
+def _exact_int(value: Any, *, field: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool):
@@ -264,14 +267,14 @@ def _exact_int(value: Any, *, field: str) -> Optional[int]:
     _fail(field, "expected exact integer")
 
 
-def _non_negative_int(value: Any, *, field: str) -> Optional[int]:
+def _non_negative_int(value: Any, *, field: str) -> int | None:
     parsed = _exact_int(value, field=field)
     if parsed is not None and parsed < 0:
         _fail(field, "expected non-negative integer")
     return parsed
 
 
-def _closed_enum(value: Any, *, field: str, allowed: frozenset) -> Optional[str]:
+def _closed_enum(value: Any, *, field: str, allowed: frozenset) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or value not in allowed:
@@ -297,7 +300,7 @@ def _exact_keys(value: Any, *, field: str, keys: frozenset, required: frozenset)
         _fail(field, f"missing required keys: {sorted(missing)}")
 
 
-def _usage(value: Any, *, field: str) -> Dict[str, Any]:
+def _usage(value: Any, *, field: str) -> dict[str, Any]:
     _exact_keys(value, field=field, keys=_USAGE_KEYS, required=_USAGE_KEYS)
     assert isinstance(value, Mapping)
     state = _closed_enum(value["state"], field=f"{field}.state", allowed=USAGE_STATE_VALUES)
@@ -327,7 +330,27 @@ def _usage(value: Any, *, field: str) -> Dict[str, Any]:
     return {"state": state, "value": None, "source": source}
 
 
-def _attempt_reference(value: Any, *, field: str) -> Optional[Dict[str, Any]]:
+def _turn_state_stages(value: Any, *, field: str) -> dict[str, bool] | None:
+    if value is None:
+        return None
+    _exact_keys(
+        value,
+        field=field,
+        keys=_TURN_STATE_STAGE_KEYS,
+        required=_TURN_STATE_STAGE_KEYS,
+    )
+    assert isinstance(value, Mapping)
+    stages = {name: _bool(value[name], field=f"{field}.{name}") for name in _TURN_STATE_STAGE_KEYS}
+    if stages["verified"] and not stages["received"]:
+        _fail(field, "verified requires receipt")
+    if stages["final_header_present"] and not stages["verified"]:
+        _fail(field, "final header requires verification")
+    if stages["forwarded"] and not stages["final_header_present"]:
+        _fail(field, "forwarding requires the final header")
+    return stages
+
+
+def _attempt_reference(value: Any, *, field: str) -> dict[str, Any] | None:
     if value is None:
         return None
     _exact_keys(value, field=field, keys=_REFERENCE_KEYS, required=_REFERENCE_KEYS)
@@ -353,7 +376,7 @@ def _ordinal(value: Any, *, field: str) -> int:
     return ordinal
 
 
-def _comparison(value: Any) -> Optional[Dict[str, Any]]:
+def _comparison(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
     _exact_keys(value, field="comparison", keys=_COMPARISON_KEYS, required=_COMPARISON_KEYS)
@@ -376,7 +399,7 @@ def _comparison(value: Any) -> Optional[Dict[str, Any]]:
         value["current_item_type"], field="comparison.current_item_type", allowed=ITEM_TYPE_VALUES
     )
     raw_settings = value["settings_changed"]
-    settings_changed: List[str] = []
+    settings_changed: list[str] = []
     if raw_settings is not None:
         if not isinstance(raw_settings, list):
             _fail("comparison.settings_changed", "expected array")
@@ -434,9 +457,14 @@ def _comparison(value: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def _attempt(value: Any, *, ordinal: int, call_id: str) -> Dict[str, Any]:
+def _attempt(value: Any, *, ordinal: int, call_id: str) -> dict[str, Any]:
     field = f"attempts[{ordinal}]"
-    _exact_keys(value, field=field, keys=_ATTEMPT_KEYS, required=_ATTEMPT_KEYS)
+    _exact_keys(
+        value,
+        field=field,
+        keys=_ATTEMPT_KEYS,
+        required=_ATTEMPT_KEYS - {"turn_state_stages"},
+    )
     assert isinstance(value, Mapping)
     attempt_call_id = _bounded_id(value["litellm_call_id"], field=f"{field}.litellm_call_id")
     if attempt_call_id != call_id:
@@ -463,6 +491,10 @@ def _attempt(value: Any, *, ordinal: int, call_id: str) -> Dict[str, Any]:
     account_hash = _bounded_id(value["account_hash"], field=f"{field}.account_hash")
     model = _bounded_text(value["model"], field=f"{field}.model", max_length=128)
     is_follow_up = _bool(value["is_follow_up"], field=f"{field}.is_follow_up")
+    turn_state_stages = _turn_state_stages(
+        value.get("turn_state_stages"),
+        field=f"{field}.turn_state_stages",
+    )
     upstream_request_id = _bounded_id(value["upstream_request_id"], field=f"{field}.upstream_request_id")
     upstream_request_id_source_raw = value["upstream_request_id_source"]
     upstream_request_id_source = _closed_enum(
@@ -491,9 +523,10 @@ def _attempt(value: Any, *, ordinal: int, call_id: str) -> Dict[str, Any]:
     )
     comparison = _comparison(value["comparison"])
     promotion_ticket = value["promotion_ticket"]
-    if promotion_ticket is not None:
-        if not isinstance(promotion_ticket, str) or not _PROMOTION_TICKET_RE.match(promotion_ticket):
-            _fail(f"{field}.promotion_ticket", "expected bounded opaque ticket")
+    if promotion_ticket is not None and (
+        not isinstance(promotion_ticket, str) or not _PROMOTION_TICKET_RE.match(promotion_ticket)
+    ):
+        _fail(f"{field}.promotion_ticket", "expected bounded opaque ticket")
     return {
         "ordinal": ordinal,
         "litellm_call_id": attempt_call_id,
@@ -506,6 +539,7 @@ def _attempt(value: Any, *, ordinal: int, call_id: str) -> Dict[str, Any]:
         "account_hash": account_hash,
         "model": model,
         "is_follow_up": is_follow_up,
+        "turn_state_stages": turn_state_stages,
         "upstream_request_id": upstream_request_id,
         "upstream_request_id_source": upstream_request_id_source,
         "provider_response_id": provider_response_id,
@@ -521,7 +555,7 @@ def _attempt(value: Any, *, ordinal: int, call_id: str) -> Dict[str, Any]:
 _NEVER_DISPATCHED = frozenset({"synthetic", "pre_send_aborted"})
 
 
-def validate_codex_prompt_cache_v1_for_write(value: Any, *, call_id: str) -> Optional[Dict[str, Any]]:
+def validate_codex_prompt_cache_v1_for_write(value: Any, *, call_id: str) -> dict[str, Any] | None:
     """Validate an incoming namespace against the frozen v1 contract.
 
     Returns ``None`` when ``value`` is ``None`` (no namespace on this record).
@@ -558,14 +592,14 @@ def validate_codex_prompt_cache_v1_for_write(value: Any, *, call_id: str) -> Opt
     if not isinstance(raw_attempts, Mapping) or not raw_attempts:
         _fail("codex_prompt_cache_v1.attempts", "expected non-empty object")
     assert isinstance(raw_attempts, Mapping)
-    attempts: Dict[str, Dict[str, Any]] = {}
+    attempts: dict[str, dict[str, Any]] = {}
     for raw_key, raw_attempt in raw_attempts.items():
         if not isinstance(raw_key, str) or not _ORDINAL_KEY_RE.match(raw_key):
             _fail("codex_prompt_cache_v1.attempts", "expected positive integer string keys")
         ordinal = int(raw_key)
         attempts[raw_key] = _attempt(raw_attempt, ordinal=ordinal, call_id=call_id)
     raw_conflicts = value.get("conflicts")
-    conflicts: Dict[str, bool] = {}
+    conflicts: dict[str, bool] = {}
     if raw_conflicts is not None:
         if not isinstance(raw_conflicts, Mapping):
             _fail("codex_prompt_cache_v1.conflicts", "expected object")
@@ -591,7 +625,7 @@ def validate_codex_prompt_cache_v1_for_write(value: Any, *, call_id: str) -> Opt
     }
 
 
-def sanitized_codex_prompt_cache_metadata(record: Dict[str, Any]) -> Any:
+def sanitized_codex_prompt_cache_metadata(record: dict[str, Any]) -> Any:
     """Return record metadata with a malformed D1 namespace removed.
 
     Ordinary persistence continues with every other metadata key intact. The
@@ -619,7 +653,7 @@ def sanitized_codex_prompt_cache_metadata(record: Dict[str, Any]) -> Any:
 
 def extract_codex_prompt_cache_receipts(
     namespaces_by_call_id: Mapping[str, Any],
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Project in-transaction final readback into postcommit receipts.
 
     A receipt exists only for an unconflicted, sealed, completed attempt that
@@ -627,7 +661,7 @@ def extract_codex_prompt_cache_receipts(
     transaction after all same-batch merges, so a contradiction introduced by a
     later row in the same batch suppresses the receipt before the commit.
     """
-    receipts: List[Dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
     seen: set = set()
     for call_id, namespace in namespaces_by_call_id.items():
         if not isinstance(namespace, Mapping):

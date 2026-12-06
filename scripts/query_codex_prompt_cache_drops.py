@@ -52,11 +52,7 @@ def _load_repo_dotenv() -> None:
         if not key or key in os.environ:
             continue
         cleaned_value = value.strip()
-        if (
-            len(cleaned_value) >= 2
-            and cleaned_value[0] == cleaned_value[-1]
-            and cleaned_value[0] in {'"', "'"}
-        ):
+        if len(cleaned_value) >= 2 and cleaned_value[0] == cleaned_value[-1] and cleaned_value[0] in {'"', "'"}:
             cleaned_value = cleaned_value[1:-1]
         os.environ[key] = cleaned_value
 
@@ -117,10 +113,7 @@ def _render_table(result: dict[str, Any]) -> str:
         ("classification", "classification"),
     )
     display_rows: list[tuple[str, ...]] = [
-        tuple(
-            _share_text(row) if key == "cached_share" else _table_cell(row.get(key))
-            for _, key in columns
-        )
+        tuple(_share_text(row) if key == "cached_share" else _table_cell(row.get(key)) for _, key in columns)
         for row in result["matches"]
     ]
     widths = [

@@ -7,9 +7,10 @@ canonicalized content, credential, or turn-state value may enter these types.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Mapping, Optional
+from typing import Any, TypeVar
 
 #: Persisted under ``session_history.metadata``.
 PROMPT_CACHE_METADATA_KEY = "codex_prompt_cache_v1"
@@ -73,9 +74,7 @@ class FingerprintDomain(str, Enum):
 #: Domains reported individually in ``settings_changed``. Ordered input items
 #: are reported through ``relation``/``first_changed_index`` instead.
 SETTING_DOMAINS: tuple[FingerprintDomain, ...] = tuple(
-    domain
-    for domain in FingerprintDomain
-    if domain is not FingerprintDomain.ITEMS
+    domain for domain in FingerprintDomain if domain is not FingerprintDomain.ITEMS
 )
 
 
@@ -110,9 +109,7 @@ class ComparisonUnavailableReason(str, Enum):
     KEY_UNAVAILABLE = "key_unavailable"
 
 
-COMPARISON_UNAVAILABLE_REASONS: frozenset[str] = frozenset(
-    reason.value for reason in ComparisonUnavailableReason
-)
+COMPARISON_UNAVAILABLE_REASONS: frozenset[str] = frozenset(reason.value for reason in ComparisonUnavailableReason)
 
 
 class ComparisonRelation(str, Enum):
@@ -204,36 +201,26 @@ class PromptComparison:
     """Safe, persistable comparison metadata."""
 
     availability: ComparisonAvailability
-    unavailable_reason: Optional[ComparisonUnavailableReason]
-    matched_prior_item_count: Optional[int]
-    relation: Optional[ComparisonRelation]
-    append_only: Optional[bool]
-    first_changed_index: Optional[int]
-    prior_item_type: Optional[InputItemType]
-    current_item_type: Optional[InputItemType]
+    unavailable_reason: ComparisonUnavailableReason | None
+    matched_prior_item_count: int | None
+    relation: ComparisonRelation | None
+    append_only: bool | None
+    first_changed_index: int | None
+    prior_item_type: InputItemType | None
+    current_item_type: InputItemType | None
     settings_changed: tuple[FingerprintDomain, ...]
 
     def to_safe_dict(self) -> dict[str, Any]:
         """Serialize only allowlisted safe metadata."""
         return {
             "availability": self.availability.value,
-            "unavailable_reason": (
-                self.unavailable_reason.value
-                if self.unavailable_reason is not None
-                else None
-            ),
+            "unavailable_reason": (self.unavailable_reason.value if self.unavailable_reason is not None else None),
             "matched_prior_item_count": self.matched_prior_item_count,
             "relation": self.relation.value if self.relation is not None else None,
             "append_only": self.append_only,
             "first_changed_index": self.first_changed_index,
-            "prior_item_type": (
-                self.prior_item_type.value if self.prior_item_type is not None else None
-            ),
-            "current_item_type": (
-                self.current_item_type.value
-                if self.current_item_type is not None
-                else None
-            ),
+            "prior_item_type": (self.prior_item_type.value if self.prior_item_type is not None else None),
+            "current_item_type": (self.current_item_type.value if self.current_item_type is not None else None),
             "settings_changed": [domain.value for domain in self.settings_changed],
         }
 
@@ -272,17 +259,13 @@ def comparison_from_safe_dict(value: Any) -> PromptComparison:
     if set(value) != expected_keys:
         raise ComparisonValidationError("comparison has unexpected keys")
 
-    availability = _enum_from_value(
-        ComparisonAvailability, value["availability"], "availability"
-    )
+    availability = _enum_from_value(ComparisonAvailability, value["availability"], "availability")
     raw_reason = value["unavailable_reason"]
-    reason: Optional[ComparisonUnavailableReason] = None
+    reason: ComparisonUnavailableReason | None = None
     if raw_reason is not None:
-        reason = _enum_from_value(
-            ComparisonUnavailableReason, raw_reason, "unavailable_reason"
-        )
+        reason = _enum_from_value(ComparisonUnavailableReason, raw_reason, "unavailable_reason")
 
-    def optional_enum(raw: Any, enum: type[_TypedEnum], label: str) -> Optional[Any]:
+    def optional_enum(raw: Any, enum: type[_EnumT], label: str) -> _EnumT | None:
         if raw is None:
             return None
         return _enum_from_value(enum, raw, label)
@@ -294,9 +277,7 @@ def comparison_from_safe_dict(value: Any) -> PromptComparison:
         raise ComparisonValidationError("append_only must be a boolean or null")
     first_index = _optional_non_negative_int(value["first_changed_index"], "first index")
     prior_type = optional_enum(value["prior_item_type"], InputItemType, "prior_item_type")
-    current_type = optional_enum(
-        value["current_item_type"], InputItemType, "current_item_type"
-    )
+    current_type = optional_enum(value["current_item_type"], InputItemType, "current_item_type")
     raw_domains = value["settings_changed"]
     if not isinstance(raw_domains, list):
         raise ComparisonValidationError("settings_changed must be a list")
@@ -331,18 +312,17 @@ def comparison_from_safe_dict(value: Any) -> PromptComparison:
     return comparison
 
 
-class _TypedEnum(str, Enum):
-    pass
+_EnumT = TypeVar("_EnumT", bound=Enum)
 
 
-def _enum_from_value(enum_type: type[_TypedEnum], raw: Any, label: str) -> _TypedEnum:
+def _enum_from_value(enum_type: type[_EnumT], raw: Any, label: str) -> _EnumT:
     try:
         return enum_type(raw)
     except ValueError as exc:
         raise ComparisonValidationError(f"{label} is not a recognized value") from exc
 
 
-def _optional_non_negative_int(raw: Any, label: str) -> Optional[int]:
+def _optional_non_negative_int(raw: Any, label: str) -> int | None:
     if raw is None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
@@ -355,9 +335,7 @@ _REASON_BY_AVAILABILITY: dict[ComparisonAvailability, frozenset[ComparisonUnavai
     ComparisonAvailability.MISSING: frozenset(
         {ComparisonUnavailableReason.NO_BASELINE, ComparisonUnavailableReason.PREDECESSOR_FENCED}
     ),
-    ComparisonAvailability.AMBIGUOUS: frozenset(
-        {ComparisonUnavailableReason.OVERLAPPING_CANDIDATES}
-    ),
+    ComparisonAvailability.AMBIGUOUS: frozenset({ComparisonUnavailableReason.OVERLAPPING_CANDIDATES}),
     ComparisonAvailability.INCOMPATIBLE: frozenset(
         {
             ComparisonUnavailableReason.KEY_EPOCH_MISMATCH,
@@ -387,9 +365,7 @@ def _validate_comparison_semantics(comparison: PromptComparison) -> None:
             raise ComparisonValidationError("available comparison requires relation")
     else:
         if comparison.unavailable_reason not in allowed:
-            raise ComparisonValidationError(
-                "unavailable_reason does not belong to the availability"
-            )
+            raise ComparisonValidationError("unavailable_reason does not belong to the availability")
         if (
             comparison.matched_prior_item_count is not None
             or comparison.relation is not None
@@ -399,28 +375,19 @@ def _validate_comparison_semantics(comparison: PromptComparison) -> None:
             or comparison.current_item_type is not None
             or comparison.settings_changed
         ):
-            raise ComparisonValidationError(
-                "non-available comparison cannot carry comparison results"
-            )
-    if (
-        comparison.relation is ComparisonRelation.CHANGED
-        and comparison.first_changed_index is None
-    ):
+            raise ComparisonValidationError("non-available comparison cannot carry comparison results")
+    if comparison.relation is ComparisonRelation.CHANGED and comparison.first_changed_index is None:
         raise ComparisonValidationError("changed comparison requires a first-change index")
     if comparison.first_changed_index is not None and (
         comparison.prior_item_type is None or comparison.current_item_type is None
     ):
-        raise ComparisonValidationError(
-            "first_changed_index requires both prior and current item types"
-        )
+        raise ComparisonValidationError("first_changed_index requires both prior and current item types")
     if comparison.relation is not ComparisonRelation.CHANGED and (
         comparison.first_changed_index is not None
         or comparison.prior_item_type is not None
         or comparison.current_item_type is not None
     ):
-        raise ComparisonValidationError(
-            "only a changed comparison carries a first-change position"
-        )
+        raise ComparisonValidationError("only a changed comparison carries a first-change position")
     if (
         comparison.relation is ComparisonRelation.CHANGED
         and comparison.first_changed_index is not None

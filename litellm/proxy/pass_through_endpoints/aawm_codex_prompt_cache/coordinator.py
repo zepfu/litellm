@@ -12,7 +12,7 @@ import hashlib
 import hmac
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional, Protocol
+from typing import Protocol
 
 from .config import PromptCacheKeyConfig
 from .types import (
@@ -47,21 +47,21 @@ class BaselineClaim:
     """Result of admitting one logical request into the shared store."""
 
     state: ClaimState
-    baseline: Optional[PromptSnapshot] = None
-    baseline_generation: Optional[str] = None
-    predecessor_litellm_call_id: Optional[str] = None
-    predecessor_ordinal: Optional[int] = None
-    comparison: Optional[PromptComparison] = None
-    unavailable_reason: Optional[ComparisonUnavailableReason] = None
+    baseline: PromptSnapshot | None = None
+    baseline_generation: str | None = None
+    predecessor_litellm_call_id: str | None = None
+    predecessor_ordinal: int | None = None
+    comparison: PromptComparison | None = None
+    unavailable_reason: ComparisonUnavailableReason | None = None
 
 
 @dataclass(frozen=True)
 class BaselineContinuity:
     """Frozen cross-request continuity facts carried by the logical context."""
 
-    predecessor_reference: Optional[str]
-    baseline_generation: Optional[str]
-    key_epoch: Optional[str]
+    predecessor_reference: str | None
+    baseline_generation: str | None
+    key_epoch: str | None
     comparison: PromptComparison
 
 
@@ -70,7 +70,7 @@ class PromotionResult:
     """Outcome of one promotion attempt; never raises into transport."""
 
     state: PromotionState
-    unavailable_reason: Optional[ComparisonUnavailableReason] = None
+    unavailable_reason: ComparisonUnavailableReason | None = None
 
 
 class PromptCacheBaselineCoordinator(Protocol):
@@ -83,7 +83,7 @@ class PromptCacheBaselineCoordinator(Protocol):
         *,
         litellm_call_id: str,
         ordinal: int,
-        logical_request_id: Optional[str] = None,
+        logical_request_id: str | None = None,
     ) -> BaselineClaim:
         """Atomically reserve the candidate slot and return the live baseline."""
         ...
@@ -98,9 +98,7 @@ class PromptCacheBaselineCoordinator(Protocol):
         ...
 
 
-def build_redis_key_prefix(
-    key_config: PromptCacheKeyConfig, scope: SessionScope
-) -> str:
+def build_redis_key_prefix(key_config: PromptCacheKeyConfig, scope: SessionScope) -> str:
     """Build the pure D1 key prefix for one session scope.
 
     The prefix ends with a keyed scope digest, so Lua and Redis keys never
@@ -109,18 +107,11 @@ def build_redis_key_prefix(
     """
     digest = hmac.new(
         key_config.key,
-        b"litellm/aawm/codex-prompt-cache/v1/redis-scope"
-        + b"\x00"
-        + _canonical_scope(scope).encode("utf-8"),
+        b"litellm/aawm/codex-prompt-cache/v1/redis-scope" + b"\x00" + _canonical_scope(scope).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    return (
-        f"aawm:codex-prompt-cache:{key_config.namespace}:{key_config.environment}:"
-        + digest
-    )
+    return f"aawm:codex-prompt-cache:{key_config.namespace}:{key_config.environment}:" + digest
 
 
 def _canonical_scope(scope: SessionScope) -> str:
-    return (
-        f"{scope.environment}\x00{scope.tenant}\x00{scope.principal}\x00{scope.session_id}"
-    )
+    return f"{scope.environment}\x00{scope.tenant}\x00{scope.principal}\x00{scope.session_id}"

@@ -27,9 +27,9 @@ from litellm.integrations.aawm_session_history.writer import (
     _get_aawm_session_history_pool,
 )
 from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
+    PROVIDER_DIAGNOSTIC_VALUES,
     ComparisonRelation,
     ComparisonValidationError,
-    PROVIDER_DIAGNOSTIC_VALUES,
     comparison_from_safe_dict,
 )
 
@@ -54,18 +54,14 @@ TERMINAL_OUTCOME_VALUES = frozenset(
         "dispatch_exception",
     }
 )
-ATTEMPT_STATE_VALUES = frozenset(
-    {"reserved_not_dispatched", "synthetic", "pre_send_aborted", "dispatched", "sealed"}
-)
+ATTEMPT_STATE_VALUES = frozenset({"reserved_not_dispatched", "synthetic", "pre_send_aborted", "dispatched", "sealed"})
 
 CLASSIFICATION_CHANGED = "changed"
 CLASSIFICATION_UNCHANGED_UNEXPLAINED = "unchanged_unexplained"
 CLASSIFICATION_UNAVAILABLE = "unavailable"
 CLASSIFICATION_UNSUPPORTED_PRE_VERSION = "unsupported_pre_version"
 
-_RFC3339_UTC_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$"
-)
+_RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
 _ORDINAL_KEY_RE = re.compile(r"^[1-9]\d{0,9}$")
 
@@ -168,13 +164,31 @@ def _usage(value: Any, *, field: str) -> dict[str, Any] | None:
         return {
             "state": "reported",
             "value": tokens,
-            "source": _bounded_text(
-                value.get("source"), field=f"{field}.source", max_length=128
-            ),
+            "source": _bounded_text(value.get("source"), field=f"{field}.source", max_length=128),
         }
     if raw_value is not None:
         raise CodexPromptCacheContractError(f"{field}.value: must be null when {state}")
     return {"state": state, "value": None, "source": None}
+
+
+def _turn_state_stages(value: Any, *, field: str) -> dict[str, bool] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {
+        "received",
+        "verified",
+        "final_header_present",
+        "forwarded",
+    }:
+        raise CodexPromptCacheContractError(f"{field}: unexpected stage shape")
+    stages = {name: _bool(value[name], field=f"{field}.{name}") for name in value}
+    if stages["verified"] and not stages["received"]:
+        raise CodexPromptCacheContractError(f"{field}: verified requires receipt")
+    if stages["final_header_present"] and not stages["verified"]:
+        raise CodexPromptCacheContractError(f"{field}: final header requires verification")
+    if stages["forwarded"] and not stages["final_header_present"]:
+        raise CodexPromptCacheContractError(f"{field}: forwarding requires the final header")
+    return stages
 
 
 def _attempt_reference(value: Any, *, field: str) -> dict[str, Any] | None:
@@ -204,37 +218,23 @@ def _comparison(value: Any) -> dict[str, Any] | None:
         raise CodexPromptCacheContractError(f"comparison: {exc}") from exc
 
 
-
-
 def _attempt(value: Any, *, ordinal: int, call_id: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise CodexPromptCacheContractError(f"attempts[{ordinal}]: expected object")
-    attempt_call_id = _bounded_id(
-        value.get("litellm_call_id"), field=f"attempts[{ordinal}].litellm_call_id"
-    )
+    attempt_call_id = _bounded_id(value.get("litellm_call_id"), field=f"attempts[{ordinal}].litellm_call_id")
     if attempt_call_id != call_id:
-        raise CodexPromptCacheContractError(
-            f"attempts[{ordinal}].litellm_call_id: does not match owning row"
-        )
+        raise CodexPromptCacheContractError(f"attempts[{ordinal}].litellm_call_id: does not match owning row")
     attempt_ordinal = _ordinal_key(value.get("ordinal"), field=f"attempts[{ordinal}].ordinal")
     if attempt_ordinal != ordinal:
-        raise CodexPromptCacheContractError(
-            f"attempts[{ordinal}].ordinal: does not match its map key"
-        )
+        raise CodexPromptCacheContractError(f"attempts[{ordinal}].ordinal: does not match its map key")
     provider_diagnostic = value.get("provider_diagnostic")
     if provider_diagnostic is not None and provider_diagnostic not in PROVIDER_DIAGNOSTIC_VALUES:
-        raise CodexPromptCacheContractError(
-            f"attempts[{ordinal}].provider_diagnostic: outside closed enum"
-        )
+        raise CodexPromptCacheContractError(f"attempts[{ordinal}].provider_diagnostic: outside closed enum")
     return {
         "ordinal": ordinal,
         "litellm_call_id": call_id,
-        "retry_parent": _attempt_reference(
-            value.get("retry_parent"), field=f"attempts[{ordinal}].retry_parent"
-        ),
-        "state": _closed_enum(
-            value.get("state"), field=f"attempts[{ordinal}].state", allowed=ATTEMPT_STATE_VALUES
-        ),
+        "retry_parent": _attempt_reference(value.get("retry_parent"), field=f"attempts[{ordinal}].retry_parent"),
+        "state": _closed_enum(value.get("state"), field=f"attempts[{ordinal}].state", allowed=ATTEMPT_STATE_VALUES),
         "terminal_outcome": _closed_enum(
             value.get("terminal_outcome"),
             field=f"attempts[{ordinal}].terminal_outcome",
@@ -249,11 +249,13 @@ def _attempt(value: Any, *, ordinal: int, call_id: str) -> dict[str, Any]:
         "account_label": _bounded_text(
             value.get("account_label"), field=f"attempts[{ordinal}].account_label", max_length=128
         ),
-        "account_hash": _bounded_id(
-            value.get("account_hash"), field=f"attempts[{ordinal}].account_hash"
-        ),
+        "account_hash": _bounded_id(value.get("account_hash"), field=f"attempts[{ordinal}].account_hash"),
         "model": _bounded_text(value.get("model"), field=f"attempts[{ordinal}].model", max_length=128),
         "is_follow_up": _bool(value.get("is_follow_up"), field=f"attempts[{ordinal}].is_follow_up"),
+        "turn_state_stages": _turn_state_stages(
+            value.get("turn_state_stages"),
+            field=f"attempts[{ordinal}].turn_state_stages",
+        ),
         "upstream_request_id": _bounded_id(
             value.get("upstream_request_id"), field=f"attempts[{ordinal}].upstream_request_id"
         ),
@@ -270,9 +272,7 @@ def _attempt(value: Any, *, ordinal: int, call_id: str) -> dict[str, Any]:
             field=f"attempts[{ordinal}].native_terminal_observed_at_utc",
         ),
         "input_tokens": _usage(value.get("input_tokens"), field=f"attempts[{ordinal}].input_tokens"),
-        "cached_tokens": _usage(
-            value.get("cached_tokens"), field=f"attempts[{ordinal}].cached_tokens"
-        ),
+        "cached_tokens": _usage(value.get("cached_tokens"), field=f"attempts[{ordinal}].cached_tokens"),
         "provider_diagnostic": provider_diagnostic,
         "comparison": _comparison(value.get("comparison")),
     }
@@ -307,12 +307,8 @@ def validate_codex_prompt_cache_v1(value: Any, *, call_id: str) -> dict[str, Any
         raise CodexPromptCacheContractError("codex_prompt_cache_v1: expected object")
     version = _exact_int(value.get("version"), field="codex_prompt_cache_v1.version")
     if version != CODEX_PROMPT_CACHE_SUPPORTED_VERSION:
-        raise CodexPromptCacheContractError(
-            "codex_prompt_cache_v1.version: unsupported (expected 1)"
-        )
-    logical_request_id = _bounded_id(
-        value.get("logical_request_id"), field="codex_prompt_cache_v1.logical_request_id"
-    )
+        raise CodexPromptCacheContractError("codex_prompt_cache_v1.version: unsupported (expected 1)")
+    logical_request_id = _bounded_id(value.get("logical_request_id"), field="codex_prompt_cache_v1.logical_request_id")
     if logical_request_id is None:
         raise CodexPromptCacheContractError("codex_prompt_cache_v1.logical_request_id: required")
     raw_attempts = value.get("attempts")
@@ -325,9 +321,7 @@ def validate_codex_prompt_cache_v1(value: Any, *, call_id: str) -> dict[str, Any
         if isinstance(raw_attempt, Mapping):
             forbidden = _FORBIDDEN_ATTEMPT_KEYS.intersection(raw_attempt.keys())
             if forbidden:
-                raise CodexPromptCacheContractError(
-                    f"attempts[{raw_key}]: forbidden keys present: {sorted(forbidden)}"
-                )
+                raise CodexPromptCacheContractError(f"attempts[{raw_key}]: forbidden keys present: {sorted(forbidden)}")
         ordinal = int(raw_key)
         attempts[ordinal] = _attempt(raw_attempt, ordinal=ordinal, call_id=call_id)
     raw_conflicts = value.get("conflicts")
@@ -339,9 +333,7 @@ def validate_codex_prompt_cache_v1(value: Any, *, call_id: str) -> dict[str, Any
             if not isinstance(raw_key, str) or not _ORDINAL_KEY_RE.match(raw_key):
                 raise CodexPromptCacheContractError("conflicts key: expected positive integer string")
             conflicts[int(raw_key)] = _bool(raw_flag, field=f"conflicts[{raw_key}]")
-    environment = _bounded_text(
-        value.get("environment"), field="codex_prompt_cache_v1.environment", max_length=64
-    )
+    environment = _bounded_text(value.get("environment"), field="codex_prompt_cache_v1.environment", max_length=64)
     canonical_session_id = _bounded_id(
         value.get("canonical_session_id"), field="codex_prompt_cache_v1.canonical_session_id"
     )
@@ -354,9 +346,7 @@ def validate_codex_prompt_cache_v1(value: Any, *, call_id: str) -> dict[str, Any
         ),
         "canonical_session_id": canonical_session_id,
         "environment": environment,
-        "predecessor": _attempt_reference(
-            value.get("predecessor"), field="codex_prompt_cache_v1.predecessor"
-        ),
+        "predecessor": _attempt_reference(value.get("predecessor"), field="codex_prompt_cache_v1.predecessor"),
         "attempts": attempts,
         "conflicts": conflicts,
     }
@@ -415,6 +405,7 @@ WITH current_attempts AS (
         attempt_entry ->> 'account_label' AS account_label,
         attempt_entry ->> 'account_hash' AS account_hash,
         attempt_entry ->> 'model' AS sent_model,
+        attempt_entry -> 'turn_state_stages' AS turn_state_stages,
         attempt_entry ->> 'upstream_request_id' AS upstream_request_id,
         attempt_entry ->> 'upstream_request_id_source' AS upstream_request_id_source,
         attempt_entry ->> 'provider_response_id' AS attempt_provider_response_id,
@@ -523,6 +514,7 @@ SELECT
     account_label,
     account_hash,
     sent_model,
+    turn_state_stages,
     upstream_request_id,
     upstream_request_id_source,
     attempt_provider_response_id,
@@ -630,8 +622,8 @@ def _format_utc(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _reported_value(usage: dict[str, Any]) -> int | None:
-    return usage["value"] if usage["state"] == "reported" else None
+def _reported_value(usage: dict[str, Any] | None) -> int | None:
+    return usage["value"] if usage is not None and usage["state"] == "reported" else None
 
 
 def classify_drop(
@@ -671,27 +663,19 @@ def _assert_row_consistent(record: Any) -> None:
     if record["attempt_conflict"] is True:
         raise CodexPromptCacheContractError("current.attempt_conflict: conflicted attempts cannot match")
     if record["predecessor_attempt_conflict"] is True:
-        raise CodexPromptCacheContractError(
-            "predecessor.attempt_conflict: conflicted attempts cannot match"
-        )
+        raise CodexPromptCacheContractError("predecessor.attempt_conflict: conflicted attempts cannot match")
 
 
 def _validated_scalars(record: Any) -> dict[str, Any]:
     """Validate every allowlisted scalar once; the projection reads only these."""
     return {
-        "environment": _bounded_text(
-            record["litellm_environment"], field="row.litellm_environment", max_length=64
-        ),
-        "dispatched_at": _utc_timestamp(
-            record["dispatched_at_utc"], field="current.dispatched_at_utc"
-        ),
+        "environment": _bounded_text(record["litellm_environment"], field="row.litellm_environment", max_length=64),
+        "dispatched_at": _utc_timestamp(record["dispatched_at_utc"], field="current.dispatched_at_utc"),
         "native_terminal_observed_at": _utc_timestamp(
             record["native_terminal_observed_at_utc"],
             field="current.native_terminal_observed_at_utc",
         ),
-        "state": _closed_enum(
-            record["attempt_state"], field="current.state", allowed=ATTEMPT_STATE_VALUES
-        ),
+        "state": _closed_enum(record["attempt_state"], field="current.state", allowed=ATTEMPT_STATE_VALUES),
         "terminal_outcome": _closed_enum(
             record["terminal_outcome"],
             field="current.terminal_outcome",
@@ -712,21 +696,13 @@ def _validated_scalars(record: Any) -> dict[str, Any]:
             field="current.upstream_request_id_source",
             max_length=64,
         ),
-        "account_label": _bounded_text(
-            record["account_label"], field="current.account_label", max_length=128
-        ),
+        "account_label": _bounded_text(record["account_label"], field="current.account_label", max_length=128),
         "account_hash": _bounded_id(record["account_hash"], field="current.account_hash"),
         "model": _bounded_text(record["sent_model"], field="current.model", max_length=128),
         "session_id": _bounded_id(record["session_id"], field="row.session_id"),
-        "canonical_session_id": _bounded_id(
-            record["canonical_session_id"], field="current.canonical_session_id"
-        ),
-        "logical_request_id": _bounded_id(
-            record["logical_request_id"], field="current.logical_request_id"
-        ),
-        "upstream_request_id": _bounded_id(
-            record["upstream_request_id"], field="current.upstream_request_id"
-        ),
+        "canonical_session_id": _bounded_id(record["canonical_session_id"], field="current.canonical_session_id"),
+        "logical_request_id": _bounded_id(record["logical_request_id"], field="current.logical_request_id"),
+        "upstream_request_id": _bounded_id(record["upstream_request_id"], field="current.upstream_request_id"),
         "provider_response_id": _bounded_id(
             record["attempt_provider_response_id"], field="current.provider_response_id"
         ),
@@ -757,12 +733,8 @@ def _project_row(record: Any) -> dict[str, Any] | None:
     current_input = _usage(record["input_tokens"], field="current.input_tokens")
     current_cached = _usage(record["cached_tokens"], field="current.cached_tokens")
     predecessor_input = _usage(record["predecessor_input_tokens"], field="predecessor.input_tokens")
-    predecessor_cached = _usage(
-        record["predecessor_cached_tokens"], field="predecessor.cached_tokens"
-    )
-    followup_started_at = _utc_timestamp(
-        record["followup_started_at_utc"], field="current.followup_started_at_utc"
-    )
+    predecessor_cached = _usage(record["predecessor_cached_tokens"], field="predecessor.cached_tokens")
+    followup_started_at = _utc_timestamp(record["followup_started_at_utc"], field="current.followup_started_at_utc")
     predecessor_terminal_at = _utc_timestamp(
         record["predecessor_native_terminal_observed_at_utc"],
         field="predecessor.native_terminal_observed_at_utc",
@@ -795,9 +767,7 @@ def _project_row(record: Any) -> dict[str, Any] | None:
         predecessor_ref["litellm_call_id"] != record["predecessor_call_id"]
         or predecessor_ref["ordinal"] != record["predecessor_ordinal"]
     ):
-        raise CodexPromptCacheContractError(
-            "predecessor: joined row does not match the recorded reference"
-        )
+        raise CodexPromptCacheContractError("predecessor: joined row does not match the recorded reference")
     current_input_value = _reported_value(current_input)
     current_cached_value = _reported_value(current_cached)
     prior_input_value = _reported_value(predecessor_input)
@@ -826,6 +796,10 @@ def _project_row(record: Any) -> dict[str, Any] | None:
         "cached_tokens": current_cached_value,
         "cached_share": _share(current_cached_value, current_input_value),
         "provider_diagnostic": provider_diagnostic,
+        "turn_state_stages": _turn_state_stages(
+            record["turn_state_stages"],
+            field="current.turn_state_stages",
+        ),
         "comparison": comparison,
         "retry_parent": _attempt_reference(record["retry_parent"], field="current.retry_parent"),
         "litellm_cache_label": {
@@ -847,15 +821,11 @@ def _project_row(record: Any) -> dict[str, Any] | None:
         },
         "gap_seconds": gap_seconds,
         "attempt_conflict": record["attempt_conflict"] is True,
-        "classification": classify_drop(
-            comparison=comparison, provider_diagnostic=provider_diagnostic
-        ),
+        "classification": classify_drop(comparison=comparison, provider_diagnostic=provider_diagnostic),
     }
 
 
-def _exclusion(
-    record: Any, *, reason: str, failures: list[str] | None = None
-) -> dict[str, Any]:
+def _exclusion(record: Any, *, reason: str, failures: list[str] | None = None) -> dict[str, Any]:
     """Build one explicit exclusion entry; never include raw metadata."""
     return {
         "reason": reason,
@@ -893,9 +863,7 @@ def _project_fetched_rows(
         projected = _project_row(record)
         if projected is None:
             failures = _row_predicate_failures(record)
-            exclusions.append(
-                _exclusion(record, reason="predicate_not_met", failures=failures)
-            )
+            exclusions.append(_exclusion(record, reason="predicate_not_met", failures=failures))
             continue
         matches.append(projected)
     return matches, exclusions
@@ -907,9 +875,7 @@ def _row_predicate_failures(record: Any) -> list[str]:
         current_cached = _usage(record["cached_tokens"], field="current.cached_tokens")
         predecessor_input = _usage(record["predecessor_input_tokens"], field="predecessor.input_tokens")
         predecessor_cached = _usage(record["predecessor_cached_tokens"], field="predecessor.cached_tokens")
-        followup_started_at = _utc_timestamp(
-            record["followup_started_at_utc"], field="current.followup_started_at_utc"
-        )
+        followup_started_at = _utc_timestamp(record["followup_started_at_utc"], field="current.followup_started_at_utc")
         predecessor_terminal_at = _utc_timestamp(
             record["predecessor_native_terminal_observed_at_utc"],
             field="predecessor.native_terminal_observed_at_utc",
@@ -947,9 +913,7 @@ async def _fetch_rows_with_timeout(
         # edit. ``set_config(..., true)`` scopes the timeout to this
         # transaction so the statement stays a single bound SELECT.
         await conn.execute("SET TRANSACTION READ ONLY")
-        await conn.execute(
-            "SELECT set_config('statement_timeout', $1::text, true)", f"{timeout_ms}ms"
-        )
+        await conn.execute("SELECT set_config('statement_timeout', $1::text, true)", f"{timeout_ms}ms")
         rows = await conn.fetch(
             CODEX_PROMPT_CACHE_RECENT_DROPS_SQL,
             since,

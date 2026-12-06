@@ -14,8 +14,9 @@ import hmac
 import json
 import math
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -71,20 +72,13 @@ _EXTRACTED_BODY_KEYS = frozenset(
     }
 )
 
-_ITEM_TYPE_CODES: dict[InputItemType, int] = {
-    item_type: index + 1 for index, item_type in enumerate(InputItemType)
-}
+_ITEM_TYPE_CODES: dict[InputItemType, int] = {item_type: index + 1 for index, item_type in enumerate(InputItemType)}
 _ITEM_TYPE_BY_CODE = {code: item_type for item_type, code in _ITEM_TYPE_CODES.items()}
 
 
 def _frame(label: bytes, payload: bytes) -> bytes:
     """Length-frame one label and payload (2-byte label, 4-byte payload)."""
-    return (
-        len(label).to_bytes(2, "big")
-        + label
-        + len(payload).to_bytes(4, "big")
-        + payload
-    )
+    return len(label).to_bytes(2, "big") + label + len(payload).to_bytes(4, "big") + payload
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -133,16 +127,10 @@ def _extract_domain_value(body: Mapping[str, Any], domain: FingerprintDomain) ->
     if domain is FingerprintDomain.CACHE_SETTINGS:
         return {key: _typed(body.get(key, _MISSING)) for key in _CACHE_SETTING_KEYS}
     if domain is FingerprintDomain.RESIDUAL_ENVELOPE:
-        return {
-            key: _typed(value)
-            for key, value in body.items()
-            if key not in _EXTRACTED_BODY_KEYS
-        }
+        return {key: _typed(value) for key, value in body.items() if key not in _EXTRACTED_BODY_KEYS}
     if domain is FingerprintDomain.PREPARED_BODY:
         return dict(body)
-    raise SnapshotBuildError(
-        ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "unknown domain"
-    )
+    raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "unknown domain")
 
 
 def _scope_dict(scope: SessionScope) -> dict[str, str]:
@@ -180,8 +168,8 @@ def derive_hmac_key(config: PromptCacheKeyConfig, scope: SessionScope) -> bytes:
 class SnapshotBuildResult:
     """Outcome of fingerprinting one prepared body."""
 
-    snapshot: Optional[PromptSnapshot]
-    unavailable_reason: Optional[ComparisonUnavailableReason]
+    snapshot: PromptSnapshot | None
+    unavailable_reason: ComparisonUnavailableReason | None
 
 
 def _hmac(mac_key: bytes, label: bytes, payload: bytes) -> bytes:
@@ -233,9 +221,7 @@ def build_snapshot(
                 "capture time must be finite numeric",
             )
         mac_key = derive_hmac_key(key_config, scope)
-        item_fingerprints = tuple(
-            _hmac(mac_key, _ITEM_TAG, _canonical_json(item)) for item in input_items
-        )
+        item_fingerprints = tuple(_hmac(mac_key, _ITEM_TAG, _canonical_json(item)) for item in input_items)
         item_types = tuple(classify_input_item_type(item) for item in input_items)
         settings = tuple(
             (
@@ -299,9 +285,7 @@ def encode_snapshot(snapshot: PromptSnapshot) -> bytes:
         parts.append(
             _frame(
                 _ITEM_TAG,
-                struct.pack(">I", index)
-                + fingerprint
-                + bytes([_ITEM_TYPE_CODES[snapshot.item_types[index]]]),
+                struct.pack(">I", index) + fingerprint + bytes([_ITEM_TYPE_CODES[snapshot.item_types[index]]]),
             )
         )
     encoded = _SNAPSHOT_MAGIC + b"".join(parts)
@@ -317,57 +301,40 @@ def _decode_header(payload: bytes) -> tuple[float, str, SessionScope]:
     try:
         header = json.loads(payload.decode("utf-8"))
     except Exception as exc:
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid header"
-        ) from exc
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid header") from exc
     if not isinstance(header, dict) or set(header) != {
         "encoding_version",
         "key_epoch",
         "captured_at_epoch",
         "scope",
     }:
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid header"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid header")
     encoding_version = header["encoding_version"]
     key_epoch = header["key_epoch"]
     captured_at_epoch = header["captured_at_epoch"]
     scope_value = header["scope"]
-    if (
-        isinstance(encoding_version, bool)
-        or encoding_version != ENCODING_VERSION
-    ):
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.ENCODING_MISMATCH, "incompatible encoding"
-        )
+    if isinstance(encoding_version, bool) or encoding_version != ENCODING_VERSION:
+        raise SnapshotBuildError(ComparisonUnavailableReason.ENCODING_MISMATCH, "incompatible encoding")
     if not isinstance(key_epoch, str) or not key_epoch:
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid key epoch"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid key epoch")
     if (
         isinstance(captured_at_epoch, bool)
         or not isinstance(captured_at_epoch, (int, float))
         or not math.isfinite(captured_at_epoch)
     ):
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid capture time"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid capture time")
     if not isinstance(scope_value, dict) or set(scope_value) != {
         "environment",
         "tenant",
         "principal",
         "session_id",
     }:
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid scope"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid scope")
     if any(
         not isinstance(scope_value[field], str) or not scope_value[field]
         for field in ("environment", "tenant", "principal", "session_id")
     ):
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid scope"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid scope")
     scope = SessionScope(
         environment=scope_value["environment"],
         tenant=scope_value["tenant"],
@@ -380,9 +347,7 @@ def _decode_header(payload: bytes) -> tuple[float, str, SessionScope]:
 def _decode_frames(raw: bytes) -> list[tuple[bytes, bytes]]:
     """Split the encoded snapshot into strictly validated ``(label, payload)`` frames."""
     if not raw.startswith(_SNAPSHOT_MAGIC):
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.ENCODING_MISMATCH, "unknown snapshot encoding"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.ENCODING_MISMATCH, "unknown snapshot encoding")
     offset = len(_SNAPSHOT_MAGIC)
     frames: list[tuple[bytes, bytes]] = []
     while offset < len(raw):
@@ -422,16 +387,12 @@ def _decode_item_frames(
 ) -> tuple[tuple[bytes, ...], tuple[InputItemType, ...]]:
     """Decode sequential item frames into fingerprint and type tuples."""
     if len(item_frames) > MAX_INPUT_ITEMS:
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "too many items"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "too many items")
     item_fingerprints: list[bytes] = []
     item_types: list[InputItemType] = []
     for expected_index, (_, payload) in enumerate(item_frames):
         if len(payload) != 4 + _DIGEST_BYTES + 1:
-            raise SnapshotBuildError(
-                ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid item frame"
-            )
+            raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid item frame")
         index = int.from_bytes(payload[:4], "big")
         if index != expected_index:
             raise SnapshotBuildError(
@@ -463,9 +424,7 @@ def decode_snapshot(encoded: bytes) -> PromptSnapshot:
         )
     raw = bytes(encoded)
     if len(raw) > MAX_SNAPSHOT_BYTES:
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "snapshot too large"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "snapshot too large")
     frames = _decode_frames(raw)
     header_frames = [payload for label, payload in frames if label == b"h"]
     if len(header_frames) != 1:
@@ -477,11 +436,7 @@ def decode_snapshot(encoded: bytes) -> PromptSnapshot:
 
     settings: dict[FingerprintDomain, bytes] = {}
     for domain in SETTING_DOMAINS:
-        matches = [
-            payload
-            for label, payload in frames
-            if label == _DOMAIN_TAGS[domain]
-        ]
+        matches = [payload for label, payload in frames if label == _DOMAIN_TAGS[domain]]
         if len(matches) != 1 or len(matches[0]) != _DIGEST_BYTES:
             raise SnapshotBuildError(
                 ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE,
@@ -495,9 +450,7 @@ def decode_snapshot(encoded: bytes) -> PromptSnapshot:
     known_labels = {b"h", _ITEM_TAG, *(_DOMAIN_TAGS[d] for d in SETTING_DOMAINS)}
     unknown = [label for label, _ in frames if label not in known_labels]
     if unknown:
-        raise SnapshotBuildError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "unknown frame label"
-        )
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "unknown frame label")
     return PromptSnapshot(
         scope=scope,
         item_fingerprints=tuple(item_fingerprints),

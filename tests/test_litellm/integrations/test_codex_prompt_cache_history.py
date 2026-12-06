@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,8 +13,8 @@ from litellm.integrations import aawm_agent_identity
 from litellm.integrations.aawm_session_history import codex_prompt_cache as d1
 from litellm.integrations.aawm_session_history.record import (
     _build_session_history_db_payload,
-    _persist_session_history_records_with_receipts,
     _persist_session_history_record_with_receipts,
+    _persist_session_history_records_with_receipts,
 )
 from tests.test_litellm.integrations.test_aawm_agent_identity import _FakePool
 
@@ -22,7 +22,7 @@ CALL_ID = "call-d1-0001"
 T0 = "2026-12-06T12:00:00Z"
 
 
-def _usage(state: str = "absent") -> Dict[str, Any]:
+def _usage(state: str = "absent") -> dict[str, Any]:
     if state == "reported":
         return {
             "state": "reported",
@@ -32,7 +32,7 @@ def _usage(state: str = "absent") -> Dict[str, Any]:
     return {"state": state, "value": None, "source": None}
 
 
-def _comparison_unavailable() -> Dict[str, Any]:
+def _comparison_unavailable() -> dict[str, Any]:
     return {
         "availability": "missing",
         "unavailable_reason": "no_baseline",
@@ -50,8 +50,8 @@ def _attempt(
     ordinal: int = 1,
     *,
     call_id: str = CALL_ID,
-    ticket: Optional[str] = None,
-) -> Dict[str, Any]:
+    ticket: str | None = None,
+) -> dict[str, Any]:
     return {
         "ordinal": ordinal,
         "litellm_call_id": call_id,
@@ -64,6 +64,12 @@ def _attempt(
         "account_hash": "h",
         "model": "gpt-6",
         "is_follow_up": False,
+        "turn_state_stages": {
+            "received": True,
+            "verified": True,
+            "final_header_present": True,
+            "forwarded": True,
+        },
         "upstream_request_id": "req-1",
         "upstream_request_id_source": "x-request-id",
         "provider_response_id": "resp-1",
@@ -76,7 +82,7 @@ def _attempt(
     }
 
 
-def _namespace(attempt: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _namespace(attempt: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "version": 1,
         "logical_request_id": "lr-1",
@@ -91,10 +97,10 @@ def _namespace(attempt: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 class _StubConn:
     """Asyncpg-shaped connection double recording SQL and bind positions."""
 
-    def __init__(self, rows: Optional[List[Any]] = None):
+    def __init__(self, rows: list[Any] | None = None):
         self.rows = list(rows or [])
-        self.executed: List[Any] = []
-        self.fetched: List[Any] = []
+        self.executed: list[Any] = []
+        self.fetched: list[Any] = []
 
     async def execute(self, sql, *args):
         self.executed.append(("execute", sql, args))
@@ -123,7 +129,7 @@ def _patch_pool(monkeypatch, conn) -> None:
     monkeypatch.setattr(aawm_agent_identity, "_persist_codex_review_decisions", AsyncMock())
 
 
-def _base_record(call_id: str = CALL_ID, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _base_record(call_id: str = CALL_ID, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "litellm_call_id": call_id,
         "session_id": "session-1",
@@ -302,7 +308,7 @@ def test_validator_rejects_bad_usage(bad: Any) -> None:
 
 
 def test_validator_rejects_bad_comparison() -> None:
-    cases: List[Dict[str, Any]] = []
+    cases: list[dict[str, Any]] = []
     # ``reason`` is not a v1 key; the reader uses ``unavailable_reason``.
     cases.append({**_comparison_unavailable(), "reason": "no_baseline"})
     # Available comparisons cannot carry a reason.
@@ -395,16 +401,16 @@ def test_payload_builder_preserves_a_valid_d1_namespace() -> None:
 # --- receipt extraction ----------------------------------------------------
 
 
-def _readback_namespace(**attempt_overrides: Any) -> Dict[str, Any]:
+def _readback_namespace(**attempt_overrides: Any) -> dict[str, Any]:
     attempt = {**_attempt(ticket="awmpt1.t"), **attempt_overrides}
     return _namespace(attempt)
 
 
 def test_receipts_only_from_unconflicted_sealed_completed_attempts_with_a_ticket() -> None:
     assert d1.extract_codex_prompt_cache_receipts({CALL_ID: _readback_namespace()}) == [
-        {"litellm_call_id": CALL_ID, "ordinal": "1", "promotion_ticket": "awmpt1.t"}
+        {"litellm_call_id": CALL_ID, "ordinal": 1, "promotion_ticket": "awmpt1.t"}
     ]
-    suppressed: List[Dict[str, Any]] = [
+    suppressed: list[dict[str, Any]] = [
         _readback_namespace(state="dispatched"),
         _readback_namespace(terminal_outcome="failed"),
         {**_readback_namespace(), "conflicts": {"1": True}},
@@ -421,7 +427,7 @@ def test_receipts_skip_malformed_readback_rows() -> None:
 # --- in-transaction readback (mocked connection) ---------------------------
 
 
-def _d1_record(call_id: str = CALL_ID, *, ticket: Optional[str] = "awmpt1.t") -> Dict[str, Any]:
+def _d1_record(call_id: str = CALL_ID, *, ticket: str | None = "awmpt1.t") -> dict[str, Any]:
     return _base_record(
         call_id,
         metadata={d1.CODEX_PROMPT_CACHE_METADATA_KEY: _namespace(_attempt(call_id=call_id, ticket=ticket))},
@@ -437,7 +443,7 @@ async def test_single_record_readback_runs_inside_transaction_and_returns_receip
 
     receipts = await _persist_session_history_record_with_receipts(_d1_record())
 
-    assert receipts == [{"litellm_call_id": CALL_ID, "ordinal": "1", "promotion_ticket": "awmpt1.t"}]
+    assert receipts == [{"litellm_call_id": CALL_ID, "ordinal": 1, "promotion_ticket": "awmpt1.t"}]
     assert len(conn.fetched) == 1
     assert "metadata -> 'codex_prompt_cache_v1'" in conn.fetched[0][0]
     assert conn.fetched[0][1] == ([CALL_ID],)
@@ -467,7 +473,7 @@ async def test_readback_parses_the_text_jsonb_returned_by_the_production_pool(
 
     receipts = await _persist_session_history_record_with_receipts(_d1_record())
 
-    assert receipts == [{"litellm_call_id": CALL_ID, "ordinal": "1", "promotion_ticket": "awmpt1.t"}]
+    assert receipts == [{"litellm_call_id": CALL_ID, "ordinal": 1, "promotion_ticket": "awmpt1.t"}]
 
 
 @pytest.mark.asyncio
@@ -490,8 +496,8 @@ async def test_batch_readback_runs_after_executemany_and_covers_every_d1_row(
     )
 
     assert receipts == [
-        {"litellm_call_id": "call-d1-0001", "ordinal": "1", "promotion_ticket": "awmpt1.t"},
-        {"litellm_call_id": "call-d1-0002", "ordinal": "1", "promotion_ticket": "awmpt1.u"},
+        {"litellm_call_id": "call-d1-0001", "ordinal": 1, "promotion_ticket": "awmpt1.t"},
+        {"litellm_call_id": "call-d1-0002", "ordinal": 1, "promotion_ticket": "awmpt1.u"},
     ]
     assert len(conn.fetched) == 1
     assert conn.fetched[0][1] == (["call-d1-0001", "call-d1-0002"],)
@@ -577,13 +583,13 @@ async def pg_conn():
         await conn.close()
 
 
-def _pg_payload(call_id: str, namespace: Dict[str, Any], **extra) -> List[Any]:
+def _pg_payload(call_id: str, namespace: dict[str, Any], **extra) -> list[Any]:
     record = _base_record(call_id, metadata={d1.CODEX_PROMPT_CACHE_METADATA_KEY: namespace})
     record.update(extra)
     return list(_build_session_history_db_payload(record))
 
 
-async def _pg_insert(conn, call_id: str, namespace: Dict[str, Any]) -> None:
+async def _pg_insert(conn, call_id: str, namespace: dict[str, Any]) -> None:
     await conn.execute(
         aawm_agent_identity._AAWM_SESSION_HISTORY_INSERT_SQL,
         *_pg_payload(call_id, namespace),
@@ -597,7 +603,7 @@ async def _pg_d1(conn, call_id: str) -> Any:
     )
 
 
-def _ticketed(*, call_id: str = CALL_ID, ordinal: int = 1, ticket: str = "awmpt1.t") -> Dict[str, Any]:
+def _ticketed(*, call_id: str = CALL_ID, ordinal: int = 1, ticket: str = "awmpt1.t") -> dict[str, Any]:
     return _namespace(_attempt(ordinal, call_id=call_id, ticket=ticket))
 
 
@@ -729,7 +735,7 @@ async def test_pg_rollback_leaves_no_row_and_yields_no_receipt(pg_conn) -> None:
         _readback_codex_prompt_cache_receipts,
     )
 
-    receipts: List[Dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
     try:
         async with pg_conn.transaction():
             await _pg_insert(pg_conn, CALL_ID, _ticketed())

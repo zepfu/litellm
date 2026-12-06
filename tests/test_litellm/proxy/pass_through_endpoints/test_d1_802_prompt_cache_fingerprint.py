@@ -67,9 +67,7 @@ def _body(items: list[Any], **settings: Any) -> dict[str, Any]:
 
 
 def _build(body: dict[str, Any], *, scope: SessionScope = _SCOPE, at: float = 1_800_000_000.0):
-    result = build_snapshot(
-        body, scope=scope, key_config=_CONFIG, captured_at_epoch=at
-    )
+    result = build_snapshot(body, scope=scope, key_config=_CONFIG, captured_at_epoch=at)
     assert result.snapshot is not None, result.unavailable_reason
     return result.snapshot
 
@@ -79,9 +77,7 @@ def _setting(snapshot, domain: FingerprintDomain) -> bytes:
 
 
 def test_append_only_reuse_is_deterministic_and_scope_bound() -> None:
-    prior_body = _body(
-        [{"type": "message", "role": "user", "content": "summarize the plan"}]
-    )
+    prior_body = _body([{"type": "message", "role": "user", "content": "summarize the plan"}])
     current_body = _body(
         [
             {"type": "message", "role": "user", "content": "summarize the plan"},
@@ -107,9 +103,7 @@ def test_append_only_reuse_is_deterministic_and_scope_bound() -> None:
     assert build_comparison(prior, rebuilt_prior).settings_changed == ()
     # Scope binding: the same body under another session must not match.
     other_scope = dataclasses.replace(_SCOPE, session_id="session-2")
-    assert _build(prior_body, scope=other_scope).item_fingerprints != (
-        prior.item_fingerprints
-    )
+    assert _build(prior_body, scope=other_scope).item_fingerprints != (prior.item_fingerprints)
 
 
 def test_early_item_change_reports_zero_based_index_and_closed_types() -> None:
@@ -220,12 +214,8 @@ def test_tool_definition_and_settings_changes_are_separate_domains() -> None:
         FingerprintDomain.TOOLS,
         FingerprintDomain.PREPARED_BODY,
     )
-    assert _setting(prior, FingerprintDomain.TOOLS) != _setting(
-        tool_changed, FingerprintDomain.TOOLS
-    )
-    assert _setting(prior, FingerprintDomain.MODEL) == _setting(
-        tool_changed, FingerprintDomain.MODEL
-    )
+    assert _setting(prior, FingerprintDomain.TOOLS) != _setting(tool_changed, FingerprintDomain.TOOLS)
+    assert _setting(prior, FingerprintDomain.MODEL) == _setting(tool_changed, FingerprintDomain.MODEL)
     assert settings_comparison.settings_changed == (
         FingerprintDomain.REASONING_EFFORT,
         FingerprintDomain.PREPARED_BODY,
@@ -242,9 +232,7 @@ def test_missing_versus_null_and_empty_are_distinct_fingerprints() -> None:
     assert _setting(missing, service) != _setting(null, service)
     assert _setting(missing, service) != _setting(empty_text, service)
     assert _setting(null, service) != _setting(empty_text, service)
-    assert _setting(missing, FingerprintDomain.TOOLS) != _setting(
-        empty_list, FingerprintDomain.TOOLS
-    )
+    assert _setting(missing, FingerprintDomain.TOOLS) != _setting(empty_list, FingerprintDomain.TOOLS)
 
 
 def test_cold_states_are_explicit_and_carry_no_comparison_results() -> None:
@@ -296,9 +284,7 @@ def test_cold_states_are_explicit_and_carry_no_comparison_results() -> None:
 def test_item_bound_and_malformed_input_yield_closed_unavailable() -> None:
     over_limit = _body([{"type": "message", "content": "x"}] * (MAX_INPUT_ITEMS + 1))
     assert (
-        build_snapshot(
-            over_limit, scope=_SCOPE, key_config=_CONFIG, captured_at_epoch=0.0
-        ).unavailable_reason
+        build_snapshot(over_limit, scope=_SCOPE, key_config=_CONFIG, captured_at_epoch=0.0).unavailable_reason
         is ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE
     )
     not_a_list = build_snapshot(
@@ -391,9 +377,7 @@ def test_snapshot_round_trip_and_tamper_rejection() -> None:
 
 
 def test_config_is_disabled_by_default_and_key_parsing_is_strict() -> None:
-    assert (
-        load_prompt_cache_config({}).state is ConfigResolutionState.DISABLED
-    )
+    assert load_prompt_cache_config({}).state is ConfigResolutionState.DISABLED
     ready = load_prompt_cache_config(
         {
             "AAWM_CODEX_PROMPT_CACHE_ENABLED": "true",
@@ -419,16 +403,12 @@ def test_config_is_disabled_by_default_and_key_parsing_is_strict() -> None:
         assert resolution.config is None
     assert parse_managed_key_b64(None) is None
     assert parse_managed_key_b64(_KEY_B64) == _KEY
-    malformed_enable = load_prompt_cache_config(
-        {"AAWM_CODEX_PROMPT_CACHE_ENABLED": "yes-please"}
-    )
+    malformed_enable = load_prompt_cache_config({"AAWM_CODEX_PROMPT_CACHE_ENABLED": "yes-please"})
     assert malformed_enable.state is ConfigResolutionState.DISABLED
 
 
 def test_promotion_ticket_is_opaque_tamper_evident_and_key_bound() -> None:
-    binding = PromotionTicketBinding(
-        litellm_call_id="call-1", ordinal=2, generation="gen-7", key_id="d1-test-key"
-    )
+    binding = PromotionTicketBinding(litellm_call_id="call-1", ordinal=2, generation="gen-7", key_id="d1-test-key")
     other_key = PromptCacheKeyConfig(
         key=bytes(reversed(range(32))),
         key_id="d1-test-key",
@@ -443,9 +423,7 @@ def test_promotion_ticket_is_opaque_tamper_evident_and_key_bound() -> None:
     # Tamper the base64 payload (the plaintext call id only exists inside it).
     payload_text, _, sig_text = ticket[len("awmpt1.") :].partition(".")
     payload = base64.urlsafe_b64decode(payload_text + "=" * (-len(payload_text) % 4))
-    forged_payload = base64.urlsafe_b64encode(
-        payload.replace(b"call-1", b"call-9")
-    ).decode("ascii").rstrip("=")
+    forged_payload = base64.urlsafe_b64encode(payload.replace(b"call-1", b"call-9")).decode("ascii").rstrip("=")
     forged = "awmpt1." + forged_payload + "." + sig_text
     assert forged != ticket
     for tampered in (
@@ -457,14 +435,8 @@ def test_promotion_ticket_is_opaque_tamper_evident_and_key_bound() -> None:
     with pytest.raises(TicketError):
         parse_promotion_ticket(ticket, key_config=other_key)
     with pytest.raises(TicketError):
-        issue_promotion_ticket(
-            dataclasses.replace(binding, key_id="other-key"), key_config=_CONFIG
-        )
-    decoded_payload = json.loads(
-        base64.urlsafe_b64decode(
-            ticket[len("awmpt1.") :].split(".")[0] + "==="
-        )
-    )
+        issue_promotion_ticket(dataclasses.replace(binding, key_id="other-key"), key_config=_CONFIG)
+    decoded_payload = json.loads(base64.urlsafe_b64decode(ticket[len("awmpt1.") :].split(".")[0] + "==="))
     assert decoded_payload == {
         "v": 1,
         "call": "call-1",
@@ -507,9 +479,7 @@ def test_comparison_validator_rejects_inconsistent_or_leaky_objects() -> None:
 
 def test_redis_key_prefix_is_keyed_and_non_reversible() -> None:
     prefix = build_redis_key_prefix(_CONFIG, _SCOPE)
-    other_scope_prefix = build_redis_key_prefix(
-        _CONFIG, dataclasses.replace(_SCOPE, session_id="session-2")
-    )
+    other_scope_prefix = build_redis_key_prefix(_CONFIG, dataclasses.replace(_SCOPE, session_id="session-2"))
     assert prefix.startswith("aawm:codex-prompt-cache:d1-802:alpha:")
     assert prefix == build_redis_key_prefix(_CONFIG, _SCOPE)
     assert prefix != other_scope_prefix
@@ -520,13 +490,7 @@ def test_comparison_performs_no_provider_or_network_access() -> None:
     prior = _build(_body([]))
     current = _build(_body([]))
     # The pure contract must not import any provider/HTTP/Redis client at all.
-    package_dir = (
-        Path(__file__).parents[2]
-        / "litellm"
-        / "proxy"
-        / "pass_through_endpoints"
-        / "aawm_codex_prompt_cache"
-    )
+    package_dir = Path(__file__).parents[2] / "litellm" / "proxy" / "pass_through_endpoints" / "aawm_codex_prompt_cache"
     forbidden_imports: set[str] = set()
     for source_path in package_dir.glob("*.py"):
         tree = ast.parse(source_path.read_text())
@@ -537,9 +501,7 @@ def test_comparison_performs_no_provider_or_network_access() -> None:
                 forbidden_imports.add(node.module.split(".")[0])
     comparison = build_comparison(prior, current)
     assert comparison.relation is ComparisonRelation.IDENTICAL
-    assert forbidden_imports.isdisjoint(
-        {"httpx", "aiohttp", "redis", "openai", "anthropic", "asyncpg", "prisma"}
-    )
+    assert forbidden_imports.isdisjoint({"httpx", "aiohttp", "redis", "openai", "anthropic", "asyncpg", "prisma"})
 
 
 def test_classifier_and_cold_state_enums_are_closed() -> None:

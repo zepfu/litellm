@@ -58,6 +58,14 @@ def transport_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     stub.get_prompt_cache_attempt = get_prompt_cache_attempt  # type: ignore[attr-defined]
     stub.get_logical_prompt_cache_context = get_logical_prompt_cache_context  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, _TRANSPORT_MODULE_NAME, stub)
+    from litellm.proxy.pass_through_endpoints import aawm_adapter_runtime
+
+    monkeypatch.setattr(
+        aawm_adapter_runtime,
+        "codex_prompt_cache_transport",
+        stub,
+        raising=False,
+    )
     return {"attempts": attempts, "namespace": namespace}
 
 
@@ -82,7 +90,11 @@ def _context(**overrides: Any) -> dict[str, Any]:
         "prepared_model": "gpt-6.2-sol",
         "model": "gpt-6.2-sol",
         "is_follow_up": False,
-        "turn_state": {"received": False, "verified": False, "final_header_present": False},
+        "turn_state": {
+            "received": "received",
+            "verified": "verified",
+            "final_header_present": True,
+        },
         "dispatch_state": "dispatched",
         "dispatched_at_utc": "2026-12-06T12:00:01Z",
         "transport_outcome": "response_returned",
@@ -209,7 +221,11 @@ def test_seal_is_idempotent_first_terminal_wins_and_fails_closed_without_session
     request2 = _request()
     assert native.seal_prompt_cache_attempt(request=request2, ordinal=1, terminal_outcome="completed") is None
     metadata: dict[str, Any] = {}
-    native.publish_prompt_cache_attempts(request=request2, metadata=metadata)
+    native.publish_prompt_cache_attempts(
+        request=request2,
+        metadata=metadata,
+        litellm_call_id="call-row-1",
+    )
     assert metadata == {}
 
 
@@ -345,6 +361,7 @@ def test_pending_header_and_body_evidence_merge_at_seal_and_publish_closed_envel
         "account_hash",
         "model",
         "is_follow_up",
+        "turn_state_stages",
         "upstream_request_id",
         "upstream_request_id_source",
         "provider_response_id",
@@ -358,7 +375,11 @@ def test_pending_header_and_body_evidence_merge_at_seal_and_publish_closed_envel
     assert "sekrit" not in repr(entry)
 
     metadata: dict[str, Any] = {}
-    native.publish_prompt_cache_attempts(request=request, metadata=metadata)
+    native.publish_prompt_cache_attempts(
+        request=request,
+        metadata=metadata,
+        litellm_call_id="call-row-1",
+    )
     namespace = metadata["codex_prompt_cache_v1"]
     assert set(namespace) == {
         "version",
@@ -381,6 +402,40 @@ def test_pending_header_and_body_evidence_merge_at_seal_and_publish_closed_envel
     )
     assert native.seal_prompt_cache_attempt(request=request, ordinal=1, terminal_outcome="failed") is entry
     assert native.take_native_response_projection(request=request, ordinal=1) is None
+
+
+def test_publish_keeps_only_attempts_owned_by_the_current_history_row(
+    transport_stub: dict[str, Any],
+) -> None:
+    request = _request()
+    transport_stub["attempts"][1] = _context()
+    transport_stub["attempts"][2] = _context(
+        history_litellm_call_id="call-row-2",
+        ordinal=2,
+    )
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=1,
+            terminal_outcome="completed",
+        )
+        is not None
+    )
+    second = native.seal_prompt_cache_attempt(
+        request=request,
+        ordinal=2,
+        terminal_outcome="completed",
+    )
+    assert second is not None
+
+    metadata: dict[str, Any] = {}
+    native.publish_prompt_cache_attempts(
+        request=request,
+        metadata=metadata,
+        litellm_call_id="call-row-2",
+    )
+
+    assert metadata["codex_prompt_cache_v1"]["attempts"] == {"2": second}
 
 
 def test_diagnostic_emits_only_the_shared_closed_vocabulary() -> None:
@@ -434,6 +489,43 @@ def test_wire_trace_captures_native_terminal_once_before_rewrite(
     assert trace._native_response_projection.upstream_request_id == "oai_7"
 
 
+@pytest.mark.asyncio
+async def test_wire_disposition_seals_before_terminal_metadata_publication(
+    transport_stub: dict[str, Any],
+) -> None:
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        openai_responses_wire as wire,
+    )
+
+    request = _request()
+    transport_stub["attempts"][1] = _context()
+    request.state.aawm_openai_send_ledger_ordinal = 1
+    trace = wire.OpenAIResponsesWireTrace()
+    wire.bind_openai_responses_wire_trace_to_request(request, trace)
+    trace.observe_native_response(decoded_payload=_completed_payload(0))
+    metadata: dict[str, Any] = {}
+
+    async def publish_after_seal(disposition: Any, *_: Any) -> None:
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=1,
+            terminal_outcome=disposition.value,
+        )
+        native.publish_prompt_cache_attempts(
+            request=request,
+            metadata=metadata,
+            litellm_call_id="call-row-1",
+        )
+
+    await trace._finalize_disposition(
+        wire.OpenAIResponsesWireDisposition.COMPLETED,
+        publish_after_seal,
+    )
+
+    attempt = metadata["codex_prompt_cache_v1"]["attempts"]["1"]
+    assert attempt["terminal_outcome"] == "completed"
+
+
 def test_seal_survives_a_faulting_projector_without_failing_delivery(
     transport_stub: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -465,5 +557,9 @@ def test_seal_survives_a_faulting_transport_accessor(
     stub.get_prompt_cache_attempt = faulty  # type: ignore[attr-defined]
     assert native.seal_prompt_cache_attempt(request=request, ordinal=1, terminal_outcome="completed") is None
     metadata: dict[str, Any] = {}
-    native.publish_prompt_cache_attempts(request=request, metadata=metadata)
+    native.publish_prompt_cache_attempts(
+        request=request,
+        metadata=metadata,
+        litellm_call_id="call-row-1",
+    )
     assert metadata == {}

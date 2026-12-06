@@ -15,7 +15,7 @@ import hmac
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 from .config import PromptCacheKeyConfig
 from .types import ENCODING_VERSION, ComparisonUnavailableReason
@@ -65,27 +65,19 @@ def _ticket_mac_key(key_config: PromptCacheKeyConfig) -> bytes:
     ).digest()
 
 
-def _binding_error(
-    litellm_call_id: Any, ordinal: Any, generation: Any, key_id: Any
-) -> Optional[str]:
-    if not isinstance(litellm_call_id, str) or not _CALL_ID_PATTERN.fullmatch(
-        litellm_call_id
-    ):
+def _binding_error(litellm_call_id: Any, ordinal: Any, generation: Any, key_id: Any) -> str | None:
+    if not isinstance(litellm_call_id, str) or not _CALL_ID_PATTERN.fullmatch(litellm_call_id):
         return "invalid litellm_call_id"
     if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 1:
         return "invalid ordinal"
-    if not isinstance(generation, str) or not _GENERATION_PATTERN.fullmatch(
-        generation
-    ):
+    if not isinstance(generation, str) or not _GENERATION_PATTERN.fullmatch(generation):
         return "invalid generation"
     if not isinstance(key_id, str) or not _KEY_ID_PATTERN.fullmatch(key_id):
         return "invalid key_id"
     return None
 
 
-def issue_promotion_ticket(
-    binding: PromotionTicketBinding, *, key_config: PromptCacheKeyConfig
-) -> str:
+def issue_promotion_ticket(binding: PromotionTicketBinding, *, key_config: PromptCacheKeyConfig) -> str:
     """Issue an opaque signed ticket for one sealed attempt.
 
     The ticket is deterministic for one binding/key pair, bounded, URL-safe,
@@ -100,9 +92,7 @@ def issue_promotion_ticket(
     if error is not None:
         raise TicketError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, error)
     if binding.key_id != key_config.key_id:
-        raise TicketError(
-            ComparisonUnavailableReason.KEY_EPOCH_MISMATCH, "key_id mismatch"
-        )
+        raise TicketError(ComparisonUnavailableReason.KEY_EPOCH_MISMATCH, "key_id mismatch")
     payload = {
         "v": ENCODING_VERSION,
         "call": binding.litellm_call_id,
@@ -113,37 +103,24 @@ def issue_promotion_ticket(
     payload_bytes = _canonical_json(payload)
     sig = hmac.new(_ticket_mac_key(key_config), payload_bytes, hashlib.sha256).digest()
     encoded_sig = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-    ticket = (
-        _TICKET_MAGIC
-        + base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
-        + "."
-        + encoded_sig
-    )
+    ticket = _TICKET_MAGIC + base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=") + "." + encoded_sig
     if len(ticket) > _TICKET_MAX_CHARS:
-        raise TicketError(
-            ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "ticket too long"
-        )
+        raise TicketError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "ticket too long")
     return ticket
 
 
-def parse_promotion_ticket(
-    ticket: str, *, key_config: PromptCacheKeyConfig
-) -> PromotionTicketBinding:
+def parse_promotion_ticket(ticket: str, *, key_config: PromptCacheKeyConfig) -> PromotionTicketBinding:
     """Validate a ticket and return its binding.
 
     Rejects malformed, oversized, foreign-key, and tampered tickets with a
     closed reason. Callers treat any :class:`TicketError` as a
     non-promotable outcome.
     """
-    invalid = TicketError(
-        ComparisonUnavailableReason.KEY_EPOCH_MISMATCH, "invalid ticket"
-    )
+    invalid = TicketError(ComparisonUnavailableReason.KEY_EPOCH_MISMATCH, "invalid ticket")
     if not isinstance(ticket, str) or len(ticket) > _TICKET_MAX_CHARS:
         raise invalid
     if not ticket.startswith(_TICKET_MAGIC):
-        raise TicketError(
-            ComparisonUnavailableReason.ENCODING_MISMATCH, "unknown ticket version"
-        )
+        raise TicketError(ComparisonUnavailableReason.ENCODING_MISMATCH, "unknown ticket version")
     body = ticket[len(_TICKET_MAGIC) :]
     payload_text, _, sig_text = body.partition(".")
     if not payload_text or not sig_text or "." in sig_text:
@@ -162,18 +139,14 @@ def parse_promotion_ticket(
         "kid",
     }:
         raise invalid
-    expected_sig = hmac.new(
-        _ticket_mac_key(key_config), payload_bytes, hashlib.sha256
-    ).digest()
+    expected_sig = hmac.new(_ticket_mac_key(key_config), payload_bytes, hashlib.sha256).digest()
     if not hmac.compare_digest(sig, expected_sig):
         raise invalid
     error = _binding_error(payload["call"], payload["ord"], payload["gen"], payload["kid"])
     if error is not None:
         raise invalid
     if payload["v"] != ENCODING_VERSION or payload["kid"] != key_config.key_id:
-        raise TicketError(
-            ComparisonUnavailableReason.KEY_EPOCH_MISMATCH, "ticket key mismatch"
-        )
+        raise TicketError(ComparisonUnavailableReason.KEY_EPOCH_MISMATCH, "ticket key mismatch")
     return PromotionTicketBinding(
         litellm_call_id=payload["call"],
         ordinal=payload["ord"],

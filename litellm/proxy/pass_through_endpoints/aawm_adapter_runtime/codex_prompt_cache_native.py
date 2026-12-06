@@ -375,6 +375,9 @@ def _build_attempt(
 ) -> dict[str, Any]:
     fields = projection.to_attempt_fields() if projection is not None else _EMPTY_PROJECTION.to_attempt_fields()
     comparison = context.get("comparison")
+    raw_turn_state = context.get("turn_state")
+    turn_state = raw_turn_state if isinstance(raw_turn_state, Mapping) else {}
+    final_header_present = turn_state.get("final_header_present") is True
     return {
         "ordinal": ordinal,
         "litellm_call_id": context.get("history_litellm_call_id"),
@@ -387,9 +390,15 @@ def _build_attempt(
         "account_hash": context.get("account_hash"),
         "model": context.get("model"),
         "is_follow_up": context.get("is_follow_up") is True,
+        "turn_state_stages": {
+            "received": turn_state.get("received") == "received",
+            "verified": turn_state.get("verified") == "verified",
+            "final_header_present": final_header_present,
+            "forwarded": final_header_present and dispatched_at_utc is not None,
+        },
         **fields,
         "comparison": dict(comparison) if isinstance(comparison, Mapping) else None,
-        "promotion_ticket": None,
+        "promotion_ticket": context.get("promotion_ticket"),
     }
 
 
@@ -554,7 +563,12 @@ def _pending_projection(
     )
 
 
-def publish_prompt_cache_attempts(*, request: Request, metadata: Any) -> None:
+def publish_prompt_cache_attempts(
+    *,
+    request: Request,
+    metadata: Any,
+    litellm_call_id: str,
+) -> None:
     """Merge sealed attempts into ``metadata.codex_prompt_cache_v1``.
 
     Never raises and never mutates an existing namespace's foreign keys:
@@ -574,7 +588,14 @@ def publish_prompt_cache_attempts(*, request: Request, metadata: Any) -> None:
             # Without a resolvable logical scope the history validator would
             # reject and strip the whole namespace; fail closed instead.
             return
-        attempts = {str(ordinal): entry for ordinal, entry in sorted(store.items()) if isinstance(entry, dict)}
+        owning_call_id = _safe_id(litellm_call_id)
+        if owning_call_id is None:
+            return
+        attempts = {
+            str(ordinal): entry
+            for ordinal, entry in sorted(store.items())
+            if isinstance(entry, dict) and entry.get("litellm_call_id") == owning_call_id
+        }
         if not attempts:
             return
         namespace = metadata.get(CODEX_PROMPT_CACHE_METADATA_KEY)

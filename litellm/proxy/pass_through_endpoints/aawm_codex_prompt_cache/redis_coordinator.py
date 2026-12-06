@@ -637,10 +637,7 @@ class RedisPromptCacheCoordinator:
         """
         digest = _scope_digest(key_config, scope)
         tag = build_slot_tag(key_config)
-        capture_ms = int(
-            (observed_at_epoch if observed_at_epoch is not None else time.time())
-            * 1000
-        )
+        capture_ms = int((observed_at_epoch if observed_at_epoch is not None else time.time()) * 1000)
         result = await self._run_lua(
             _FENCE_LUA,
             [
@@ -830,10 +827,7 @@ async def promote_postcommit_receipt(receipt: Mapping[str, Any]) -> PromotionRes
     if not resolution.enabled or resolution.config is None:
         return PromotionResult(
             state=PromotionState.UNAVAILABLE,
-            unavailable_reason=(
-                resolution.unavailable_reason
-                or ComparisonUnavailableReason.STORE_UNAVAILABLE
-            ),
+            unavailable_reason=(resolution.unavailable_reason or ComparisonUnavailableReason.STORE_UNAVAILABLE),
         )
     ticket = receipt.get("promotion_ticket")
     call_id = receipt.get("litellm_call_id")

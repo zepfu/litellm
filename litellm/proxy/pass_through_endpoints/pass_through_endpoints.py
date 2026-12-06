@@ -345,13 +345,18 @@ from .aawm_adapter_runtime.codex_prompt_cache_native import (
     seal_prompt_cache_attempt,
 )
 from .aawm_adapter_runtime.codex_prompt_cache_transport import (
+    bind_prompt_cache_preparation,
     ensure_logical_prompt_cache_context,
     freeze_prompt_cache_attempt,
+    get_logical_prompt_cache_context,
     mark_prompt_cache_undispatched,
     mark_prompt_cache_request_aborted,
     observe_prompt_cache_final_send,
     record_prompt_cache_transport_outcome,
     record_prompt_cache_turn_state,
+)
+from .aawm_adapter_runtime.codex_prompt_cache_runtime import (
+    prepare_prompt_cache_attempt,
 )
 from .aawm_alias_routing.durable import get_aawm_alias_routing_state_namespace
 from .aawm_alias_routing.codex_turn_state import (
@@ -1796,7 +1801,7 @@ def _seal_current_prompt_cache_attempt(
         if not isinstance(ordinal, int) or isinstance(ordinal, bool):
             return
         seal_prompt_cache_attempt(
-            request,
+            request=request,
             ordinal=ordinal,
             terminal_outcome=terminal_outcome,
         )
@@ -11416,7 +11421,7 @@ async def pass_through_request(  # noqa: PLR0915
                             reason="synthetic",
                         )
                         seal_prompt_cache_attempt(
-                            request,
+                            request=request,
                             ordinal=reservation.ordinal,
                             terminal_outcome="synthetic",
                         )
@@ -11457,6 +11462,65 @@ async def pass_through_request(  # noqa: PLR0915
                                 or egress_credential_family
                             ),
                         )
+                    if native_managed_codex_turn_state_route:
+                        _prompt_cache_context = get_logical_prompt_cache_context(
+                            request
+                        )
+                        _prompt_cache_principal = (
+                            codex_turn_scope.caller_scope
+                            if codex_turn_scope is not None
+                            else None
+                        )
+                        _prompt_cache_tenant = next(
+                            (
+                                f"{field_name}:{field_value.strip()}"
+                                for field_name in (
+                                    "org_id",
+                                    "team_id",
+                                    "project_id",
+                                )
+                                if isinstance(
+                                    (
+                                        field_value := getattr(
+                                            user_api_key_dict,
+                                            field_name,
+                                            None,
+                                        )
+                                    ),
+                                    str,
+                                )
+                                and field_value.strip()
+                            ),
+                            _prompt_cache_principal,
+                        )
+                        if _prompt_cache_context is not None:
+                            _prompt_cache_claim = (
+                                await prepare_prompt_cache_attempt(
+                                    prepared_request=prepared_request,
+                                    litellm_call_id=litellm_call_id,
+                                    ordinal=reservation.ordinal,
+                                    logical_request_id=(
+                                        _prompt_cache_context.logical_request_id
+                                    ),
+                                    tenant_scope=_prompt_cache_tenant,
+                                    principal_scope=_prompt_cache_principal,
+                                    canonical_session_id=(
+                                        _prompt_cache_context.canonical_session_id
+                                    ),
+                                )
+                            )
+                            if _prompt_cache_claim is not None:
+                                bind_prompt_cache_preparation(
+                                    request,
+                                    reservation=reservation,
+                                    comparison=_prompt_cache_claim.comparison,
+                                    promotion_ticket=(
+                                        _prompt_cache_claim.promotion_ticket
+                                    ),
+                                    predecessor=(
+                                        _prompt_cache_claim.predecessor
+                                    ),
+                                )
                     ensure_precommit_send_active()
                     observe_prompt_cache_final_send(
                         request,
@@ -11521,7 +11585,7 @@ async def pass_through_request(  # noqa: PLR0915
                         outcome="connection_error",
                     )
                     seal_prompt_cache_attempt(
-                        request,
+                        request=request,
                         ordinal=reservation.ordinal,
                         terminal_outcome="dispatch_exception",
                     )
@@ -11982,6 +12046,12 @@ async def pass_through_request(  # noqa: PLR0915
                     disposition: OpenAIResponsesWireDisposition,
                     trace: OpenAIResponsesWireTrace,
                 ) -> None:
+                    _seal_current_prompt_cache_attempt(request, disposition.value)
+                    publish_prompt_cache_attempts(
+                        request=request,
+                        metadata=passthrough_metadata,
+                        litellm_call_id=litellm_call_id,
+                    )
                     await _finalize_native_openai_responses_owner_wire_disposition(
                         request=request,
                         disposition=disposition,
@@ -12215,7 +12285,11 @@ async def pass_through_request(  # noqa: PLR0915
                     f"{CODEX_SEND_MESSAGE_OUTPUT_GATE_ATTR}_applied",
                     True,
                 )
-            publish_prompt_cache_attempts(request=request, metadata=passthrough_metadata)
+            publish_prompt_cache_attempts(
+                request=request,
+                metadata=passthrough_metadata,
+                litellm_call_id=litellm_call_id,
+            )
             if operational_request_token is not None:
                 _operational_passthrough_request.reset(operational_request_token)
                 operational_request_token = None
@@ -12630,6 +12704,12 @@ async def pass_through_request(  # noqa: PLR0915
                     disposition: OpenAIResponsesWireDisposition,
                     trace: OpenAIResponsesWireTrace,
                 ) -> None:
+                    _seal_current_prompt_cache_attempt(request, disposition.value)
+                    publish_prompt_cache_attempts(
+                        request=request,
+                        metadata=passthrough_metadata,
+                        litellm_call_id=litellm_call_id,
+                    )
                     await _finalize_native_openai_responses_owner_wire_disposition(
                         request=request,
                         disposition=disposition,
@@ -12861,7 +12941,11 @@ async def pass_through_request(  # noqa: PLR0915
                     f"{CODEX_SEND_MESSAGE_OUTPUT_GATE_ATTR}_applied",
                     True,
                 )
-            publish_prompt_cache_attempts(request=request, metadata=passthrough_metadata)
+            publish_prompt_cache_attempts(
+                request=request,
+                metadata=passthrough_metadata,
+                litellm_call_id=litellm_call_id,
+            )
             if operational_request_token is not None:
                 _operational_passthrough_request.reset(operational_request_token)
                 operational_request_token = None
@@ -13161,7 +13245,11 @@ async def pass_through_request(  # noqa: PLR0915
                 exc_info=True,
             )
         _publish_openai_send_telemetry()
-        publish_prompt_cache_attempts(request=request, metadata=passthrough_metadata)
+        publish_prompt_cache_attempts(
+            request=request,
+            metadata=passthrough_metadata,
+            litellm_call_id=litellm_call_id,
+        )
         if is_native_openai_responses_route:
             if output_policy_rejection is not None:
                 disposition = OpenAIResponsesWireDisposition.FAILED
@@ -13189,6 +13277,15 @@ async def pass_through_request(  # noqa: PLR0915
                 final_disposition: OpenAIResponsesWireDisposition,
                 trace: OpenAIResponsesWireTrace,
             ) -> None:
+                _seal_current_prompt_cache_attempt(
+                    request,
+                    final_disposition.value,
+                )
+                publish_prompt_cache_attempts(
+                    request=request,
+                    metadata=passthrough_metadata,
+                    litellm_call_id=litellm_call_id,
+                )
                 await _finalize_native_openai_responses_owner_wire_disposition(
                     request=request,
                     disposition=final_disposition,
@@ -13288,6 +13385,11 @@ async def pass_through_request(  # noqa: PLR0915
         # entered transport; already-dispatched attempts are untouched.
         mark_prompt_cache_request_aborted(request)
         _seal_current_prompt_cache_attempt(request, "cancelled")
+        publish_prompt_cache_attempts(
+            request=request,
+            metadata=passthrough_metadata,
+            litellm_call_id=litellm_call_id,
+        )
         try:
             await _aawm_session_owner_on_upstream_result(
                 request=request,
@@ -13308,6 +13410,11 @@ async def pass_through_request(  # noqa: PLR0915
             _operational_passthrough_request.reset(operational_request_token)
         mark_prompt_cache_request_aborted(request)
         _seal_current_prompt_cache_attempt(request, "failed")
+        publish_prompt_cache_attempts(
+            request=request,
+            metadata=passthrough_metadata,
+            litellm_call_id=litellm_call_id,
+        )
         if deferred_success_holder is not None:
             await deferred_success_holder.finalize_failure()
         _publish_openai_send_telemetry()

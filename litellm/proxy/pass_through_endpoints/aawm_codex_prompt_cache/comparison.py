@@ -7,8 +7,6 @@ knowledge of provider-internal cache decisions.
 
 from __future__ import annotations
 
-from typing import Optional
-
 from .types import (
     SETTING_DOMAINS,
     ComparisonAvailability,
@@ -23,9 +21,7 @@ from .types import (
 # Whole-body domains always change when ordered items change. They are
 # reported for completeness but are not cache-affecting settings, so they
 # never by themselves make a request non-append-only.
-_NON_CACHE_SETTING_DOMAINS = frozenset(
-    {FingerprintDomain.RESIDUAL_ENVELOPE, FingerprintDomain.PREPARED_BODY}
-)
+_NON_CACHE_SETTING_DOMAINS = frozenset({FingerprintDomain.RESIDUAL_ENVELOPE, FingerprintDomain.PREPARED_BODY})
 
 
 def cold_comparison(
@@ -46,24 +42,14 @@ def cold_comparison(
     )
 
 
-def _changed_domains(
-    prior: PromptSnapshot, current: PromptSnapshot
-) -> tuple[FingerprintDomain, ...]:
+def _changed_domains(prior: PromptSnapshot, current: PromptSnapshot) -> tuple[FingerprintDomain, ...]:
     prior_settings = prior.settings_map
     current_settings = current.settings_map
-    return tuple(
-        domain
-        for domain in SETTING_DOMAINS
-        if prior_settings.get(domain) != current_settings.get(domain)
-    )
+    return tuple(domain for domain in SETTING_DOMAINS if prior_settings.get(domain) != current_settings.get(domain))
 
 
-def _cache_affecting_changed(
-    changed: tuple[FingerprintDomain, ...]
-) -> tuple[FingerprintDomain, ...]:
-    return tuple(
-        domain for domain in changed if domain not in _NON_CACHE_SETTING_DOMAINS
-    )
+def _cache_affecting_changed(changed: tuple[FingerprintDomain, ...]) -> tuple[FingerprintDomain, ...]:
+    return tuple(domain for domain in changed if domain not in _NON_CACHE_SETTING_DOMAINS)
 
 
 def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptComparison:
@@ -95,9 +81,9 @@ def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptC
     else:
         relation = ComparisonRelation.CHANGED
 
-    first_changed_index: Optional[int] = None
-    prior_item_type: Optional[InputItemType] = None
-    current_item_type: Optional[InputItemType] = None
+    first_changed_index: int | None = None
+    prior_item_type: InputItemType | None = None
+    current_item_type: InputItemType | None = None
     if relation is ComparisonRelation.CHANGED:
         first_changed_index = matched
         prior_item_type = prior.item_types[matched]
@@ -109,11 +95,7 @@ def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptC
     # same zero-based position and no cache-affecting setting changed. It is
     # ``True`` for identical and appended bodies with unchanged settings, and
     # ``False`` for changed/truncated relations or any settings change.
-    append_only = (
-        matched == prior_len
-        and current_len >= prior_len
-        and not _cache_affecting_changed(settings_changed)
-    )
+    append_only = matched == prior_len and current_len >= prior_len and not _cache_affecting_changed(settings_changed)
 
     return PromptComparison(
         availability=ComparisonAvailability.AVAILABLE,
@@ -129,10 +111,10 @@ def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptC
 
 
 def build_comparison(
-    prior: Optional[PromptSnapshot],
-    current: Optional[PromptSnapshot],
+    prior: PromptSnapshot | None,
+    current: PromptSnapshot | None,
     *,
-    prior_unavailable_reason: Optional[ComparisonUnavailableReason] = None,
+    prior_unavailable_reason: ComparisonUnavailableReason | None = None,
 ) -> PromptComparison:
     """Compare two snapshots, degrading to an explicit cold state.
 
@@ -156,10 +138,7 @@ def build_comparison(
             ComparisonAvailability.MISSING,
             ComparisonUnavailableReason.NO_BASELINE,
         )
-    if (
-        prior.encoding_version != current.encoding_version
-        or prior.key_epoch != current.key_epoch
-    ):
+    if prior.encoding_version != current.encoding_version or prior.key_epoch != current.key_epoch:
         return cold_comparison(
             ComparisonAvailability.INCOMPATIBLE,
             ComparisonUnavailableReason.KEY_EPOCH_MISMATCH,

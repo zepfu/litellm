@@ -177,6 +177,7 @@ class PromptCacheAttemptContext:
     dispatch_state: PromptCacheDispatchState
     dispatched_at_utc: str | None = None
     comparison: Mapping[str, Any] | None = None
+    promotion_ticket: str | None = None
     transport_outcome: str | None = None
 
     @property
@@ -224,6 +225,8 @@ class PromptCacheAttemptContext:
             },
             "dispatch_state": self.dispatch_state,
             "dispatched_at_utc": self.dispatched_at_utc,
+            "comparison": (dict(self.comparison) if isinstance(self.comparison, Mapping) else None),
+            "promotion_ticket": self.promotion_ticket,
             "transport_outcome": self.transport_outcome,
         }
 
@@ -245,6 +248,7 @@ class _AttemptRecord:
     dispatched_at_utc: str | None = None
     turn_state_final_header_present: bool = False
     comparison: Mapping[str, Any] | None = None
+    promotion_ticket: str | None = None
     transport_outcome: str | None = None
 
 
@@ -449,6 +453,7 @@ def _snapshot(
         dispatch_state=record.dispatch_state,
         dispatched_at_utc=record.dispatched_at_utc,
         comparison=(MappingProxyType(dict(comparison)) if comparison is not None else None),
+        promotion_ticket=record.promotion_ticket,
         transport_outcome=record.transport_outcome,
     )
 
@@ -492,6 +497,44 @@ def record_prompt_cache_turn_state(
             return
         holder.turn_state_received = received is True
         holder.turn_state_verified = verified is True
+    except Exception:  # noqa: BLE001
+        return
+
+
+def bind_prompt_cache_preparation(
+    request: Request,
+    *,
+    reservation: ProviderCallReservation,
+    comparison: Mapping[str, Any] | None,
+    promotion_ticket: str | None,
+    predecessor: PromptCacheAttemptLocator | None,
+) -> None:
+    """Bind a completed shared-store claim before transport invocation.
+
+    Only the safe comparison and opaque ticket enter request state; the
+    snapshot and prepared body remain transient. Binding is first-write-wins
+    for each physical attempt.
+    """
+    try:
+        holder = _holder(request)
+        if holder is None:
+            return
+        if predecessor is not None:
+            set_logical_prompt_cache_predecessor(
+                request,
+                predecessor=predecessor,
+            )
+        record = holder.attempts.get(reservation.ordinal)
+        if record is None or record.dispatch_state != "reserved_not_dispatched":
+            return
+        if record.comparison is None and isinstance(comparison, Mapping):
+            record.comparison = MappingProxyType(dict(comparison))
+        if record.promotion_ticket is None:
+            record.promotion_ticket = _bounded_text(
+                promotion_ticket,
+                max_length=512,
+            )
+        record.is_follow_up = holder.context.predecessor is not None
     except Exception:  # noqa: BLE001
         return
 
@@ -637,6 +680,7 @@ class PromptCacheTerminalProtocol(Protocol):
         *,
         request: Request,
         metadata: dict[str, Any],
+        litellm_call_id: str,
     ) -> None: ...
 
 
@@ -650,6 +694,7 @@ __all__ = [
     "PromptCacheTerminalProtocol",
     "TurnStateReceipt",
     "TurnStateVerification",
+    "bind_prompt_cache_preparation",
     "ensure_logical_prompt_cache_context",
     "freeze_prompt_cache_attempt",
     "get_logical_prompt_cache_context",

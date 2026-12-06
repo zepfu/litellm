@@ -109,9 +109,26 @@ class _FakeRedis:
         if script == _PROMOTE_LUA:
             return self._promote(keys, argv)
         if script == _FENCE_LUA:
-            self.strings[keys[0]] = ("1", self.now_ms + int(argv[0]))
-            self.set_calls.append((keys[0], self.now_ms + int(argv[0])))
-            return "1"
+            _cap_key, fence_key, base_key, cand_key = keys
+            capacity = int(argv[0])
+            scope_digest = str(argv[1])
+            expires_ms = int(argv[2]) + int(argv[3])
+            if expires_ms <= self.now_ms:
+                return json.dumps({"state": "expired"})
+            self.cap = {d: e for d, e in self.cap.items() if e > self.now_ms}
+            if scope_digest not in self.cap and len(self.cap) >= capacity:
+                return json.dumps({"state": "capacity"})
+            live_expiries = [expires_ms]
+            for key in (base_key, cand_key):
+                entry = self.strings.get(key)
+                if entry is not None and self._live(key) is not None:
+                    live_expiries.append(entry[1])
+            self.cap[scope_digest] = max(
+                self.cap.get(scope_digest, 0),
+                *live_expiries,
+            )
+            self._write(fence_key, "1", expires_ms)
+            return json.dumps({"state": "fenced"})
         if script == _OWNER_DIGEST_LUA:
             owner_raw = self._live(keys[0])
             if owner_raw is None:
@@ -139,13 +156,12 @@ class _FakeRedis:
         call_id, ordinal, key_epoch, encoding_version = argv[2], argv[3], argv[4], argv[5]
         capture_ms = int(argv[6])
         lifetime_ms = int(argv[7])
-        gap_fence = argv[8] == "1"
-        scope_digest = argv[9]
+        scope_digest = str(argv[8])
+        candidate_generation = str(argv[9])
+        logical_request_id = str(argv[10])
         expires_ms = capture_ms + lifetime_ms
         if expires_ms <= self.now_ms:
             return json.dumps({"state": "rejected", "reason": "snapshot_expired"})
-        if gap_fence:
-            self._write(fence_key, "1", expires_ms)
         if self._live(fence_key) is not None:
             return json.dumps({"state": "fenced", "reason": "predecessor_fenced"})
         base_raw = self._live(base_key)
@@ -155,8 +171,14 @@ class _FakeRedis:
             if not isinstance(base.get("g"), str):
                 return json.dumps({"state": "rejected", "reason": "baseline_unreadable"})
             base_generation = base["g"]
-        if self._live(cand_key) is not None and self._live(owner_key) is None:
-            return json.dumps({"state": "ambiguous", "reason": "overlapping_candidates"})
+        existing_candidate = self._live(cand_key)
+        if existing_candidate is not None:
+            try:
+                existing_logical = json.loads(existing_candidate).get("logical")
+            except (AttributeError, json.JSONDecodeError, TypeError):
+                existing_logical = None
+            if existing_logical != logical_request_id:
+                return json.dumps({"state": "ambiguous", "reason": "overlapping_candidates"})
         self.cap = {d: e for d, e in self.cap.items() if e > self.now_ms}
         if scope_digest not in self.cap:
             self.cap[scope_digest] = expires_ms
@@ -177,6 +199,8 @@ class _FakeRedis:
                     "encoding_version": encoding_version,
                     "capture_ms": str(capture_ms),
                     "base_generation": base_generation,
+                    "candidate_generation": candidate_generation,
+                    "logical_request_id": logical_request_id,
                 }
             ),
             expires_ms,
@@ -184,11 +208,12 @@ class _FakeRedis:
         return json.dumps({"state": "reserved", "baseline": base_raw})
 
     def _promote(self, keys: list[str], argv: list[Any]) -> str:
-        owner_key, base_key, cand_key, _cap_key = keys
+        owner_key, base_key, cand_key, fence_key, _cap_key = keys
         # ARGV mirrors _PROMOTE_LUA (0-based here, 1-based in Lua):
         # [generation, encoding_version, lifetime_ms, call_id, ordinal,
-        # key_id, scope_digest]. ``generation`` is intentionally unused, as
-        # in the script; predecessor CAS uses the owner's frozen generation.
+        # key_id, scope_digest]. The generation binds the ticket to both the
+        # owner and candidate captured by the reserve script.
+        generation = str(argv[0])
         encoding_version, lifetime_ms = argv[1], int(argv[2])
         call_id, ordinal, key_epoch, scope_digest = argv[3], argv[4], argv[5], argv[6]
         owner_raw = self._live(owner_key)
@@ -198,13 +223,23 @@ class _FakeRedis:
         cand_raw = self._live(cand_key)
         if cand_raw is None:
             self.strings.pop(owner_key, None)
-            self.cap.pop(scope_digest, None)
+            live_expiries = [
+                entry[1]
+                for key in (base_key, fence_key)
+                if (entry := self.strings.get(key)) is not None and self._live(key) is not None
+            ]
+            if live_expiries:
+                self.cap[scope_digest] = max(live_expiries)
+            else:
+                self.cap.pop(scope_digest, None)
             return json.dumps({"state": "expired"})
         if (
             owner["call_id"] != call_id
             or str(owner["ordinal"]) != ordinal
             or owner["key_epoch"] != key_epoch
             or str(owner["encoding_version"]) != encoding_version
+            or owner["candidate_generation"] != generation
+            or json.loads(cand_raw).get("g") != generation
         ):
             return json.dumps({"state": "conflict"})
         base_raw = self._live(base_key)
@@ -225,6 +260,7 @@ class _FakeRedis:
         self._write(base_key, cand_raw, expires_ms)
         del self.strings[cand_key]
         del self.strings[owner_key]
+        self.cap[scope_digest] = expires_ms
         return json.dumps({"state": "promoted"})
 
 
@@ -276,7 +312,12 @@ async def test_reserve_and_promote_use_original_capture_expiry_without_refresh()
     # Promote: baseline takes the candidate's original absolute expiry.
     fake.set_calls.clear()
     ticket = issue_promotion_ticket(
-        PromotionTicketBinding("call-1", 1, "gen-1", _CONFIG.key_id),
+        PromotionTicketBinding(
+            "call-1",
+            1,
+            str(int(_CAPTURE * 1000)),
+            _CONFIG.key_id,
+        ),
         key_config=_CONFIG,
     )
     promoted = await coordinator.promote(ticket, key_config=_CONFIG)
