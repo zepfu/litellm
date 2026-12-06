@@ -27,6 +27,12 @@ the sole owner of every persistence artifact:
   - `identity_selection.py` — ordered first-match identity selection for
     repair/backfill scripts (`select_first_identity`). Field policy stays in
     each script; only the selection contract is shared.
+  - `codex_prompt_cache_drops.py` — read-only recent Codex prompt-cache
+    drop query over `metadata.codex_prompt_cache_v1` (D1-802). One bounded
+    `SELECT`, exact recorded-predecessor join, strict allowlisted
+    projection. Shared comparison validation is imported from
+    `litellm/proxy/pass_through_endpoints/aawm_codex_prompt_cache/`; it
+    re-declares no comparison vocabulary.
   - Compatibility shims:
     - `litellm.integrations.aawm_session_history_sql` re-exports `sql.py`.
     - `litellm.integrations.aawm_agent_identity` re-exports SQL, writer/spool/
@@ -445,6 +451,67 @@ Operator safety (RR-087):
 JSON output includes `mode`, `database`, `target_db_name`, `ensure_schema`,
 `schema_bootstrapped`, `scanned_rows`, `repaired_rows`, and
 `provider_status_counts`.
+
+## Codex Prompt-Cache Drop Query (D1-802)
+
+`scripts/query_codex_prompt_cache_drops.py` lists recent Codex prompt-cache
+drops from `aawm_tristore.public.session_history` without writing. It expands
+validated `metadata.codex_prompt_cache_v1` attempts by their exact
+`{litellm_call_id, ordinal}` locator and applies one conjunctive predicate:
+
+- the attempt is a native Codex OAuth follow-up (`is_follow_up` true);
+- current reported input tokens are strictly greater than 100,000;
+- the gap is `followup_started_at_utc - predecessor
+  .native_terminal_observed_at_utc`, within `[0, 10]` seconds inclusive;
+- predecessor reported input tokens are positive;
+- predecessor cached share is strictly above 75%
+  (`4 * cached > 3 * input`, exact integer arithmetic);
+- current cached share is strictly below 10% (`10 * cached < input`).
+
+Usage is presence-bearing: `absent` and `invalid` usage never qualify, while a
+`reported` zero stays distinct from absence. The predecessor is the reference
+recorded at logical ingress and joined on that exact locator; it is never
+inferred from `LAG`, ordinal adjacency, or chronology.
+
+The `[since, until)` window filters on the sealed
+`native_terminal_observed_at_utc` observation time, not ingestion time, so a
+delayed replay of an older event is still found in the window where the drop
+was observed. Optional filters are `--account-hash`, `--model` (actual sent
+model), and `--session-id` (canonical session). Results are ordered newest
+first, then by call ID and ordinal.
+
+```bash
+./.venv/bin/python scripts/query_codex_prompt_cache_drops.py \
+  --since 2026-12-06T12:00:00Z --until 2026-12-06T13:00:00Z \
+  --environment litellm-alpha --format table
+```
+
+`--format json` (default) prints `database`, `environment`, `since`, `until`,
+`limit`, `timeout_ms`, `truncated`, `matches`, and `exclusions`. Each match
+carries the attempt identity, token counts and cached shares, `gap_seconds`,
+the recorded `comparison`, and a `classification`:
+
+- `changed` — evidence names a cause: a provider diagnostic, a `changed` or
+  `truncated` relation, or `append_only` false (a cache-affecting settings
+  change). `settings_changed` also reports the whole-body `prepared_body` and
+  `residual_envelope` domains, which change on every append and are not
+  causes, so they alone do not make a drop `changed`.
+- `unavailable` — no available comparison was recorded.
+- `unchanged_unexplained` — the prior items matched positionally and no
+  cache-affecting setting changed.
+
+`exclusions` names conflicted current/predecessor attempts and rows that fail
+the predicate on re-validation, each with a reason; they are never silently
+dropped. `truncated` true means `--limit` was reached and older drops may
+exist: narrow the window or raise the limit (maximum 500) before treating the
+result as complete. An empty result is not proof of diagnostic coverage; it
+only means no persisted v1 attempt matched in that window.
+
+The run is `SET TRANSACTION READ ONLY` with a transaction-local
+`statement_timeout` (`--timeout-ms`, default 5000), refuses any database other
+than `aawm_tristore`, and issues no DDL. Raw bodies, fingerprints, credentials,
+turn-state values, promotion tickets, and arbitrary metadata never appear in
+the output.
 
 ## Runtime / Client Identity Backfill
 
