@@ -130,6 +130,10 @@ class OpenAIResponsesWireTrace:
         repr=False,
         compare=False,
     )
+    _on_response_start: Callable[[list[tuple[bytes, bytes]]], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _response_start_callback_run: bool = field(default=False, repr=False, compare=False)
     _post_finalization_task: Optional[Any] = field(
         default=None,
         repr=False,
@@ -333,6 +337,37 @@ class OpenAIResponsesWireTrace:
         self.commitment = "headers"
         self.state = OpenAIResponsesWireState.HEADERS_STARTED
         self.publish_request_commitment()
+
+    async def run_response_start_callback(
+        self,
+        raw_headers: list[tuple[bytes, bytes]],
+    ) -> None:
+        """Run the optional response-start consumer once, before the header send.
+
+        This is the selected response's actual ``http.response.start``, so a
+        consumer that must be durable before the client can observe the
+        header and act on it (such as same-turn replay of a provider-issued
+        affinity value) completes here rather than after delivery.
+        """
+
+        callback = self._on_response_start
+        if callback is None or self._response_start_callback_run:
+            return
+        self._response_start_callback_run = True
+        try:
+            await callback(list(raw_headers))
+        except Exception as exc:  # noqa: BLE001
+            self.metadata["response_start_callback_error"] = type(exc).__name__
+
+    def register_response_start_callback(
+        self,
+        callback: Callable[[list[tuple[bytes, bytes]]], Awaitable[None]],
+    ) -> None:
+        """Register a consumer for the selected response's ``http.response.start``."""
+
+        if self._response_start_callback_run:
+            return
+        self._on_response_start = callback
 
     def record_body_delivery(self, body: Any) -> None:
         """Record body/terminal delivery only after the ASGI send completed."""
@@ -1184,6 +1219,8 @@ class OpenAIResponsesStreamingResponse(StreamingResponse):
                 return
 
     async def _tracked_send(self, send: Any, message: Dict[str, Any]) -> None:
+        if message.get("type") == "http.response.start":
+            await self.wire_trace.run_response_start_callback(message.get("headers") or [])
         try:
             await send(message)
         except OSError:
@@ -1303,6 +1340,8 @@ class OpenAIResponsesBufferedResponse(Response):
         self.background = None
 
         async def tracked_send(message: Dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                await self.wire_trace.run_response_start_callback(message.get("headers") or [])
             await send(message)
             message_type = message.get("type")
             if message_type == "http.response.start":

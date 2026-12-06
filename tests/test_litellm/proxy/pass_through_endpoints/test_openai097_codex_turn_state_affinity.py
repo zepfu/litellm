@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -102,10 +104,21 @@ def _install_durable_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     Reads go through ``dual_cache.async_get_cache``; writes go directly to
     ``redis_cache.async_set_cache``. Both share one dict so the persisted
     payload can be inspected without a Redis server or ``fakeredis``.
+
+    The route modules are imported first: importing ``pass_through_endpoints``
+    lazily imports ``llm_passthrough_endpoints``, whose module-level
+    ``configure_durable_runtime`` call replaces ``_dual_cache_override`` with
+    the production lookup. Installing the override afterwards is what keeps it
+    in effect for the whole route.
     """
 
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing import durable
 
+    # Keep explicit references: importing these modules before installing the
+    # override is the behavior under test, not incidental fixture setup.
+    _ = (proxy_server, pass_through_endpoints)
     store: dict[str, str] = {}
     redis_cache = SimpleNamespace()
     dual_cache = SimpleNamespace()
@@ -137,6 +150,10 @@ async def _send(
     request: Request,
     response_headers: dict[str, str],
     captured: list[httpx.Request],
+    body: dict[str, Any] | None = None,
+    response_status: str = "completed",
+    stream: bool = False,
+    deliver: bool = True,
 ) -> Any:
     from litellm.proxy import proxy_server
     from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pte
@@ -144,7 +161,17 @@ async def _send(
         session_affinity as sa,
     )
 
-    body = {"model": _ACCOUNT["model"], "input": "hello", "stream": False}
+    body = body or {"model": _ACCOUNT["model"], "input": "hello", "stream": False}
+    response_content: bytes
+    content_type: str
+    if stream:
+        content_type = "text/event-stream"
+        response_content = _sse_body()
+    else:
+        content_type = "application/json"
+        response_content = json.dumps(
+            {"id": "resp_1", "object": "response", "status": response_status}
+        ).encode("utf-8")
     upstream_request = httpx.Request(
         "POST",
         _TARGET,
@@ -153,8 +180,8 @@ async def _send(
     )
     upstream_response = httpx.Response(
         status_code=200,
-        headers={"content-type": "application/json", **response_headers},
-        content=b'{"id":"resp_1","object":"response","status":"completed"}',
+        headers={"content-type": content_type, **response_headers},
+        content=response_content,
         request=upstream_request,
     )
     mock_client = MagicMock()
@@ -210,7 +237,7 @@ async def _send(
             "pass_through_async_success_handler",
             new_callable=AsyncMock,
         ):
-            return await pte.pass_through_request(
+            response_to_return = await pte.pass_through_request(
                 request=request,
                 target=_TARGET,
                 custom_headers=dict(_MANAGED_HEADERS),
@@ -219,8 +246,66 @@ async def _send(
                 custom_llm_provider="openai",
                 egress_credential_family="codex_oauth",
                 forward_headers=False,
-                stream=False,
+                stream=stream,
             )
+    if deliver:
+        await _deliver_response(response_to_return)
+    return response_to_return
+
+
+async def _deliver_response(response: Any) -> None:
+    """Drive a native Responses response through ASGI like a real server would.
+
+    The marker must be durable at the header send, which happens inside the
+    response's own ASGI ``__call__``, so unit tests must drive it.
+    """
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
+        OpenAIResponsesBufferedResponse,
+        OpenAIResponsesStreamingResponse,
+    )
+
+    if not isinstance(
+        response, (OpenAIResponsesBufferedResponse, OpenAIResponsesStreamingResponse)
+    ):
+        return
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    await response(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "method": "POST",
+            "path": "/openai_passthrough/v1/responses",
+            "headers": [],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("127.0.0.1", 4100),
+            "http_version": "1.1",
+        },
+        receive,
+        send,
+    )
+    assert sent, "response delivered no ASGI messages"
+
+
+def _sse_body() -> bytes:
+    """A minimal native Responses SSE stream ending in ``response.completed``."""
+
+    return (
+        b"event: response.created\n"
+        b'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
+        b"event: response.completed\n"
+        b'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}\n\n'
+    )
 
 
 def _sent_turn_state(prepared: httpx.Request) -> str | None:
@@ -260,7 +345,7 @@ async def test_baseline_first_request_has_no_turn_state_and_records_response(
 
 
 @pytest.mark.asyncio
-async def test_same_turn_replay_is_forwarded_unchanged_after_tool_result(
+async def test_same_turn_replay_is_forwarded_unchanged_on_second_request(
     _fresh_turn_state,
 ) -> None:
     captured: list[httpx.Request] = []
@@ -271,7 +356,7 @@ async def test_same_turn_replay_is_forwarded_unchanged_after_tool_result(
         response_headers={"x-codex-turn-state": "ts-1"},
         captured=captured,
     )
-    # Tool follow-up in the same turn: stock Codex replays ts-1 unchanged.
+    # Second request in the same turn: stock Codex replays ts-1 unchanged.
     await _send(
         request=_request(turn_id="turn-1", turn_state="ts-1"),
         response_headers={},
@@ -394,3 +479,216 @@ async def test_replay_without_turn_metadata_fails_closed(_fresh_turn_state) -> N
     await _send(request=bare, response_headers={}, captured=captured)
 
     assert _sent_turn_state(captured[1]) is None
+
+
+@pytest.mark.asyncio
+async def test_replay_without_any_session_identity_fails_closed(
+    _fresh_turn_state,
+) -> None:
+    """A turn with no resolvable session anywhere is never recorded/replayed.
+
+    The scope resolves from the same parsed body the route uses, so a body
+    ``client_metadata.thread_id`` counts as a session even without headers,
+    and its absence together with the header leaves no scope at all.
+    """
+
+    captured: list[httpx.Request] = []
+    no_session = _request(turn_id="turn-1")
+    no_session.scope["headers"] = [
+        (name, value) for name, value in no_session.scope["headers"] if name != b"session_id"
+    ]
+    await _send(
+        request=no_session,
+        response_headers={"x-codex-turn-state": "ts-1"},
+        captured=captured,
+    )
+    assert _fresh_turn_state == {}
+
+    # Replaying the never-recorded value onto a request that does have a
+    # session must still fail closed, because it was never issued to a scope.
+    await _send(
+        request=_request(turn_id="turn-1", turn_state="ts-1"),
+        response_headers={},
+        captured=captured,
+    )
+    assert _sent_turn_state(captured[1]) is None
+
+
+@pytest.mark.asyncio
+async def test_body_thread_id_provides_the_turn_session_scope(_fresh_turn_state) -> None:
+    """Body ``client_metadata.thread_id`` outranks headers for turn scope."""
+
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_turn_state import (
+        resolve_codex_turn_scope,
+    )
+
+    captured: list[httpx.Request] = []
+    body = {
+        "model": _ACCOUNT["model"],
+        "input": "hello",
+        "stream": False,
+        "client_metadata": {"thread_id": "thr-body"},
+    }
+    request = _request(turn_id="turn-1")
+    scope = resolve_codex_turn_scope(
+        request=request,
+        request_body=body,
+        user_api_key_dict=_caller(),
+    )
+    assert scope is not None
+    assert scope.session_scope == "thr-body"
+    # Without the body, the same request resolves from the session header.
+    header_only_scope = resolve_codex_turn_scope(
+        request=request,
+        request_body=None,
+        user_api_key_dict=_caller(),
+    )
+    assert header_only_scope is not None
+    assert header_only_scope.session_scope == "codex-session"
+
+    await _send(
+        request=request,
+        response_headers={"x-codex-turn-state": "ts-1"},
+        captured=captured,
+        body=body,
+    )
+    assert len(_fresh_turn_state) == 1
+
+
+def _asgi_scope() -> dict[str, Any]:
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "method": "POST",
+        "path": "/openai_passthrough/v1/responses",
+        "headers": [],
+        "query_string": b"",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 4100),
+        "http_version": "1.1",
+    }
+
+
+async def _receive() -> dict[str, Any]:
+    # StreamingResponse runs a sibling disconnect listener until body delivery
+    # finishes. Block that listener so the response task can complete and
+    # cancel it; returning ``http.request`` forever would create a busy loop.
+    await asyncio.Event().wait()
+    raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_turn_state_is_recorded_before_the_header_reaches_the_client(
+    _fresh_turn_state,
+) -> None:
+    """The marker is durable before ``http.response.start`` is sent.
+
+    Stock Codex can start the next same-turn request as soon as it observes
+    the header, so recording after delivery would race that request. The
+    buffered case ends incomplete, so the header is recorded even when the
+    body never completes. The streaming response type owns its own ASGI
+    send and is covered separately below.
+    """
+
+    captured: list[httpx.Request] = []
+    observed_at_header_send: list[int] = []
+
+    response_to_return = await _send(
+        request=_request(turn_id="turn-1"),
+        response_headers={"x-codex-turn-state": "ts-1"},
+        captured=captured,
+        response_status="incomplete",
+        deliver=False,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
+        OpenAIResponsesBufferedResponse,
+    )
+
+    assert isinstance(response_to_return, OpenAIResponsesBufferedResponse)
+
+    async def send(message: dict[str, Any]) -> None:
+        if message.get("type") == "http.response.start":
+            observed_at_header_send.append(len(_fresh_turn_state))
+
+    await response_to_return(_asgi_scope(), _receive, send)
+    assert observed_at_header_send == [1]
+    assert len(_fresh_turn_state) == 1
+    assert "response_start_callback_error" not in response_to_return.wire_trace.metadata
+
+    await _send(
+        request=_request(turn_id="turn-1", turn_state="ts-1"),
+        response_headers={},
+        captured=captured,
+    )
+    assert _sent_turn_state(captured[1]) == "ts-1"
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_records_turn_state_before_the_header_reaches_the_client(
+    _fresh_turn_state,
+) -> None:
+    """The streaming response type runs the response-start consumer itself.
+
+    ``OpenAIResponsesStreamingResponse._tracked_send`` is the one place the
+    consumer runs for SSE delivery, so drive that response's ASGI ``__call__``
+    directly with the real production callback registered on its trace. The
+    full streaming route is not exercised here; the route-level contract is
+    covered by the buffered case above.
+    """
+
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pte
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
+        OpenAIResponsesStreamingResponse,
+        OpenAIResponsesWireTrace,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_turn_state import (
+        CodexTurnScope,
+        resolve_codex_turn_scope,
+    )
+
+    request = _request(turn_id="turn-1")
+    scope = resolve_codex_turn_scope(
+        request=request,
+        request_body=None,
+        user_api_key_dict=_caller(),
+    )
+    assert isinstance(scope, CodexTurnScope)
+    binding = pte._build_immutable_openai_binding(
+        target_url=httpx.URL(_TARGET),
+        custom_llm_provider="openai",
+        egress_credential_family="codex_oauth",
+        expected_target_family="codex_oauth",
+        selected_openai_headers=request.headers,
+        request=request,
+        request_body=None,
+    )
+    assert binding.expected_account_hash == _ACCOUNT["account_hash"]
+    assert binding.expected_lane_key == _ACCOUNT["lane_key"]
+
+    async def body() -> AsyncIterator[bytes]:
+        yield _sse_body()
+
+    wire_trace = OpenAIResponsesWireTrace()
+    wire_trace.register_response_start_callback(
+        pte._codex_turn_state_response_start_callback(
+            immutable_openai_binding=binding,
+            scope=scope,
+        )
+    )
+    response = OpenAIResponsesStreamingResponse(
+        body(),
+        wire_trace=wire_trace,
+        headers={"content-type": "text/event-stream", "x-codex-turn-state": "ts-1"},
+    )
+
+    observed_at_header_send: list[int] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message.get("type") == "http.response.start":
+            observed_at_header_send.append(len(_fresh_turn_state))
+
+    await response(_asgi_scope(), _receive, send)
+    assert observed_at_header_send == [1]
+    assert len(_fresh_turn_state) == 1
+    assert "response_start_callback_error" not in wire_trace.metadata

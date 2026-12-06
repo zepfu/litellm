@@ -2,8 +2,9 @@
 
 Stock Codex captures the provider-issued ``x-codex-turn-state`` response
 header once per turn and replays that exact value on every later request in
-the turn. Managed OAuth routes build their own header set, which dropped the
-replay and lost sticky routing and prompt-cache affinity.
+the turn to keep the provider's same-turn affinity. Managed OAuth routes
+build their own header set, which dropped the replay. This module restores
+it by forwarding the client's replay unchanged.
 
 The issued value's SHA-256 digest is part of the durable key, so the first
 value Codex keeps stays valid for the whole turn even when a later response
@@ -108,22 +109,31 @@ def _caller_scope(user_api_key_dict: Any) -> str | None:
     return "hash:" + hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
-def _session_scope(request: Any) -> str:
-    """Return the canonical session/thread identity bound to this request."""
+def _session_scope(request: Any, request_body: Mapping[str, Any] | None) -> str:
+    """Return the canonical session/thread identity bound to this request.
 
-    session_identity = None
+    An empty result fails closed: turn state is never recorded or replayed
+    without a resolvable session identity. ``request_body`` is the route's
+    parsed body, so a body ``client_metadata.thread_id`` outranks the
+    session headers exactly as it does for the route's own session identity.
+    """
+
     try:
         from .session_affinity import resolve_canonical_session_identity
 
-        session_identity = resolve_canonical_session_identity(request)
+        session_identity = resolve_canonical_session_identity(
+            request,
+            request_body,
+        )
     except Exception:  # noqa: BLE001
-        session_identity = None
+        return ""
     return session_identity or ""
 
 
 def resolve_codex_turn_scope(
     *,
     request: Any,
+    request_body: Mapping[str, Any] | None,
     user_api_key_dict: Any,
 ) -> CodexTurnScope | None:
     """Resolve the turn scope from the inbound request, or fail closed."""
@@ -134,9 +144,12 @@ def resolve_codex_turn_scope(
     turn_id = extract_codex_turn_id(getattr(request, "headers", {}) or {})
     if turn_id is None:
         return None
+    session_scope = _session_scope(request, request_body)
+    if not session_scope:
+        return None
     return CodexTurnScope(
         caller_scope=caller_scope,
-        session_scope=_session_scope(request),
+        session_scope=session_scope,
         turn_id=turn_id,
     )
 

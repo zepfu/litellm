@@ -174,22 +174,31 @@ exclude raw reasoning, tool names, arguments, user payloads and credentials.
 ### Turn-state affinity
 
 Stock Codex captures the `x-codex-turn-state` response header once per turn
-and replays that exact value on every later request in the turn, which keeps
-the provider's sticky routing and prompt-cache affinity. Managed Codex OAuth
-(`forward_headers: false`) builds its own header set, so it drops that replay.
-The managed route restores it: when the inbound request carries
+and replays that exact value on every later request in the turn. Managed Codex
+OAuth (`forward_headers: false`) builds its own header set, so it drops that
+replay. The managed route restores it: when the inbound request carries
 `x-codex-turn-state` together with `x-codex-turn-metadata`, the proxy forwards
 the value unchanged only if the provider issued that exact value to the same
-authenticated caller, canonical session, turn, account, and lane. Codex keeps
-the first value it receives, so each issued value is recorded under its own
-key and a later response issuing a different value does not invalidate it.
+authenticated caller, canonical session, turn, account, and lane. The header
+is recorded when the selected response starts, immediately before the proxy
+sends `http.response.start` to the client, using the exact header value that
+send relays. The route writes the marker before the client can read the
+header and issue its next same-turn request. Stock Codex retries an
+interrupted stream within the same turn, so the value is recorded even when
+the stream later ends incomplete. Codex keeps the first value it receives, so
+each issued value is recorded under its own key and a later response issuing
+a different value does not invalidate it. The proxy replays the header to
+preserve the provider's same-turn affinity; whether it changes sticky routing
+or prompt-cache behavior is not verified by the proxy.
 
 Any other value is dropped: a prior-turn or prior-account value, a value this
 proxy never saw issued, an absent header, or a client-supplied
 `x-pass-x-codex-turn-state`. The provider's response header is still relayed
 to the client. Durable state holds only a presence marker and expiry keyed by
 the SHA-256 digest of the value; the raw value is never persisted or logged.
-State expires with session-owner affinity.
+State expires with session-owner affinity. The header is masked in
+passthrough header debug logs and dropped from full-payload shape captures in
+both its direct and `x-pass-` spellings.
 
 ### Delivery and attribution
 

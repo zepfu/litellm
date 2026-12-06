@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ast
 import asyncio
 import copy
@@ -337,6 +339,11 @@ from .aawm_adapter_runtime.provider_call_ledger import (
     clear_active_upstream_response,
 )
 from .aawm_alias_routing.durable import get_aawm_alias_routing_state_namespace
+from .aawm_alias_routing.codex_turn_state import (
+    CODEX_TURN_STATE_HEADER,
+    CodexTurnScope,
+    resolve_codex_turn_scope,
+)
 from .success_handler import PassThroughEndpointLogging
 
 from .provider_failure_classifiers import (  # noqa: F401
@@ -2576,7 +2583,7 @@ class _PrefixedNativeResponsesAsyncIterator:
         self._consumed_index = 0
         self._closed = False
 
-    def __aiter__(self) -> "_PrefixedNativeResponsesAsyncIterator":
+    def __aiter__(self) -> _PrefixedNativeResponsesAsyncIterator:
         return self
 
     def prepend(self, consumed_chunks: List[Any]) -> None:
@@ -7035,6 +7042,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             "x-xai-token-auth",
             "x-litellm-api-key",
             "x-codex-turn-state",
+            "x-pass-x-codex-turn-state",
         }
         for header_name, header_value in list(masked_headers.items()):
             if header_name.lower() not in sensitive_header_names:
@@ -7845,23 +7853,26 @@ async def _apply_managed_codex_turn_state(
     request: Request,
     headers: dict[str, str],
     immutable_openai_binding: _OpenAIEgressBinding,
-    user_api_key_dict: Optional[UserAPIKeyAuth],
+    scope: CodexTurnScope | None,
 ) -> None:
     """Restore the client's same-turn ``x-codex-turn-state`` replay.
 
     Managed OAuth drops every inbound header. Stock Codex replays the exact
-    value the provider issued for this turn, which keeps sticky routing and
-    prompt-cache affinity. The value is re-added only when it was issued to
-    this caller on this account, so an absent header stays absent and any
-    stale, unknown, or other-account value is left stripped. Client-supplied
-    ``x-pass-`` and direct state never reaches the upstream request.
+    value the provider issued for this turn to keep the provider's same-turn
+    affinity. The value is re-added only when it was issued to this caller on
+    this account, so an absent header stays absent and any stale, unknown, or
+    other-account value is left stripped. Client-supplied ``x-pass-`` and
+    direct state never reaches the upstream request.
+
+    ``scope`` is the route's resolved turn scope. A ``None`` scope means no
+    authenticated caller, no turn metadata, or no resolvable session, and
+    the replay fails closed.
     """
 
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_turn_state import (
         CODEX_TURN_STATE_HEADER,
         is_verified_codex_turn_state,
         request_codex_turn_state_header,
-        resolve_codex_turn_scope,
     )
 
     # Managed egress owns its header set, so drop every client-supplied form
@@ -7869,17 +7880,9 @@ async def _apply_managed_codex_turn_state(
     for name in list(headers):
         if str(name).casefold() == CODEX_TURN_STATE_HEADER:
             del headers[name]
-    if user_api_key_dict is None:
-        return
     request_headers = _safe_get_request_headers(request)
     turn_state = request_codex_turn_state_header(request_headers)
-    if turn_state is None:
-        return
-    scope = resolve_codex_turn_scope(
-        request=request,
-        user_api_key_dict=user_api_key_dict,
-    )
-    if scope is None:
+    if turn_state is None or scope is None:
         return
     if await is_verified_codex_turn_state(
         scope=scope,
@@ -7892,37 +7895,28 @@ async def _apply_managed_codex_turn_state(
 
 async def _record_managed_codex_turn_state(
     *,
-    request: Request,
-    response: httpx.Response,
-    immutable_openai_binding: Optional[_OpenAIEgressBinding],
-    user_api_key_dict: Optional[UserAPIKeyAuth],
+    turn_state: str,
+    immutable_openai_binding: _OpenAIEgressBinding | None,
+    scope: CodexTurnScope | None,
 ) -> None:
     """Record the provider-issued turn state for the account that sent it.
 
     The account comes from the immutable binding captured at this send, so
     a later reselection cannot relabel an earlier response. Codex keeps the
     first value it receives, so each issued value is recorded under its own
-    key and never overwritten.
+    key and never overwritten. ``turn_state`` is the exact value from the
+    selected response's headers.
     """
 
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_turn_state import (
-        CODEX_TURN_STATE_HEADER,
         record_codex_turn_state,
-        resolve_codex_turn_scope,
     )
 
-    if immutable_openai_binding is None or user_api_key_dict is None:
+    if immutable_openai_binding is None or scope is None:
         return
-    turn_state = response.headers.get(CODEX_TURN_STATE_HEADER)
     if not turn_state:
         return
     try:
-        scope = resolve_codex_turn_scope(
-            request=request,
-            user_api_key_dict=user_api_key_dict,
-        )
-        if scope is None:
-            return
         await record_codex_turn_state(
             scope=scope,
             account_hash=immutable_openai_binding.expected_account_hash or "",
@@ -7934,6 +7928,40 @@ async def _record_managed_codex_turn_state(
             "Failed to record managed Codex turn state",
             exc_info=True,
         )
+
+
+def _codex_turn_state_response_start_callback(
+    *,
+    immutable_openai_binding: _OpenAIEgressBinding | None,
+    scope: CodexTurnScope | None,
+) -> Callable[[list[tuple[bytes, bytes]]], Awaitable[None]]:
+    """Record the issued turn state at the selected response's header send.
+
+    Registered on the native Responses wire trace and invoked immediately
+    before the actual ``http.response.start`` is sent, so the marker is
+    durable before the client can observe the header and start the next
+    same-turn request. The value comes from the exact raw headers being sent,
+    and the account from the send's immutable binding.
+    """
+
+    async def _record_on_response_start(raw_headers: list[tuple[bytes, bytes]]) -> None:
+        turn_state = next(
+            (
+                value.decode("latin-1")
+                for name, value in raw_headers
+                if name.decode("latin-1").casefold() == CODEX_TURN_STATE_HEADER
+            ),
+            None,
+        )
+        if not turn_state:
+            return
+        await _record_managed_codex_turn_state(
+            turn_state=turn_state,
+            immutable_openai_binding=immutable_openai_binding,
+            scope=scope,
+        )
+
+    return _record_on_response_start
 
 
 def _resolve_immutable_openai_credential_family(
@@ -9667,12 +9695,21 @@ async def pass_through_request(  # noqa: PLR0915
             and immutable_openai_binding.endpoint_contract == "codex_responses"
             and immutable_openai_binding.expected_account_hash is not None
         )
+        codex_turn_scope: CodexTurnScope | None = None
         if codex_managed_responses_route:
+            # Resolve once from the same parsed body the route uses for its own
+            # canonical session identity, and reuse it for apply and record so
+            # the two can never disagree about the turn's scope.
+            codex_turn_scope = resolve_codex_turn_scope(
+                request=request,
+                request_body=(_parsed_body if isinstance(_parsed_body, Mapping) else None),
+                user_api_key_dict=user_api_key_dict,
+            )
             await _apply_managed_codex_turn_state(
                 request=request,
                 headers=headers,
                 immutable_openai_binding=immutable_openai_binding,
-                user_api_key_dict=user_api_key_dict,
+                scope=codex_turn_scope,
             )
         if openai_bound_egress:
             if egress_credential_family is None:
@@ -11934,12 +11971,17 @@ async def pass_through_request(  # noqa: PLR0915
                 litellm_call_id=litellm_call_id,
             )
             if codex_managed_responses_route:
-                await _record_managed_codex_turn_state(
-                    request=request,
-                    response=response,
-                    immutable_openai_binding=immutable_openai_binding,
-                    user_api_key_dict=user_api_key_dict,
-                )
+                if is_native_openai_responses_route:
+                    _record_codex_turn_state_on_response_start = _codex_turn_state_response_start_callback(
+                        immutable_openai_binding=immutable_openai_binding,
+                        scope=codex_turn_scope,
+                    )
+                else:
+                    await _record_managed_codex_turn_state(
+                        turn_state=response.headers.get(CODEX_TURN_STATE_HEADER) or "",
+                        immutable_openai_binding=immutable_openai_binding,
+                        scope=codex_turn_scope,
+                    )
             if is_native_openai_responses_route:
                 if not native_wire_stream_installed:
                     processed_chunks, wire_trace = wrap_openai_responses_stream(
@@ -11958,6 +12000,8 @@ async def pass_through_request(  # noqa: PLR0915
                         request,
                         wire_trace,
                     )
+                if codex_managed_responses_route:
+                    wire_trace.register_response_start_callback(_record_codex_turn_state_on_response_start)
                 if (
                     stream_bookkeeping_state is not None
                     and not native_wire_bookkeeping_registered
@@ -12368,12 +12412,11 @@ async def pass_through_request(  # noqa: PLR0915
                 dict(response.headers)
             ),
         )
-        if codex_managed_responses_route:
+        if codex_managed_responses_route and not is_native_openai_responses_route:
             await _record_managed_codex_turn_state(
-                request=request,
-                response=response,
+                turn_state=response.headers.get(CODEX_TURN_STATE_HEADER) or "",
                 immutable_openai_binding=immutable_openai_binding,
-                user_api_key_dict=user_api_key_dict,
+                scope=codex_turn_scope,
             )
 
         if _is_streaming_response(response) is True:
@@ -12598,6 +12641,13 @@ async def pass_through_request(  # noqa: PLR0915
                 ):
                     wire_trace.register_post_finalization_callback(
                         _run_post_delivery_bookkeeping
+                    )
+                if codex_managed_responses_route:
+                    wire_trace.register_response_start_callback(
+                        _codex_turn_state_response_start_callback(
+                            immutable_openai_binding=immutable_openai_binding,
+                            scope=codex_turn_scope,
+                        )
                     )
                 if wrapper_setup_failure is not None:
                     if isinstance(
@@ -13038,6 +13088,13 @@ async def pass_through_request(  # noqa: PLR0915
             wire_trace.register_post_finalization_callback(
                 _on_native_wire_delivered
             )
+            if codex_managed_responses_route:
+                wire_trace.register_response_start_callback(
+                    _codex_turn_state_response_start_callback(
+                        immutable_openai_binding=immutable_openai_binding,
+                        scope=codex_turn_scope,
+                    )
+                )
             bind_openai_responses_wire_trace_to_request(request, wire_trace)
             response_to_return = OpenAIResponsesBufferedResponse(
                 content=content,

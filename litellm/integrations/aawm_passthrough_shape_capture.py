@@ -180,6 +180,15 @@ _HEADER_DROP_TERMS = (
     "token",
     "secret",
 )
+# Opaque Codex turn-state values contain none of the drop terms above, so
+# they are matched by exact name in both the direct and client-``x-pass-``
+# spellings wherever a header name or value reaches a persisted artifact.
+_CODEX_TURN_STATE_HEADER_NAMES = frozenset(
+    {
+        "x-codex-turn-state",
+        "x-pass-x-codex-turn-state",
+    }
+)
 
 _SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_\-]{12,}"),
@@ -1103,7 +1112,7 @@ def _sanitize_headers(headers: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     selected_values: Dict[str, str] = {}
     for header_name, header_value in headers.items():
         normalized_name = str(header_name).lower()
-        if any(term in normalized_name for term in _HEADER_DROP_TERMS):
+        if _header_name_is_sensitive(normalized_name):
             continue
         names.append(normalized_name)
         if any(term in normalized_name for term in _HEADER_VALUE_TERMS):
@@ -1116,7 +1125,9 @@ def _sanitize_headers(headers: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 
 def _header_name_is_sensitive(header_name: str) -> bool:
     normalized_name = str(header_name).lower()
-    return any(term in normalized_name for term in _HEADER_DROP_TERMS)
+    return normalized_name in _CODEX_TURN_STATE_HEADER_NAMES or any(
+        term in normalized_name for term in _HEADER_DROP_TERMS
+    )
 
 
 def _full_payload_headers(

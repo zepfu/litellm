@@ -18,6 +18,8 @@ def test_full_payload_headers_drop_authorization() -> None:
     headers = {
         "Authorization": "Bearer secret-token",
         "x-api-key": "sk-test",
+        "x-codex-turn-state": "opaque-turn-state",
+        "X-Pass-X-Codex-Turn-State": "opaque-turn-state",
         "content-type": "application/json",
         "x-request-id": "abc",
     }
@@ -25,13 +27,24 @@ def test_full_payload_headers_drop_authorization() -> None:
     lower_keys = {k.lower() for k in sanitized}
     assert "authorization" not in lower_keys
     assert "x-api-key" not in lower_keys
+    assert "x-codex-turn-state" not in lower_keys
+    assert "x-pass-x-codex-turn-state" not in lower_keys
     assert "content-type" in lower_keys
     assert sanitized["content-type"] == "application/json"
+    assert "opaque-turn-state" not in json.dumps(sanitized)
 
     items = capture._full_payload_header_items(headers)
     names = {item["name"].lower() for item in items}
     assert "authorization" not in names
     assert "x-api-key" not in names
+    assert "x-codex-turn-state" not in names
+    assert "x-pass-x-codex-turn-state" not in names
+    assert "opaque-turn-state" not in json.dumps(items)
+
+    shape = capture._sanitize_headers(headers)
+    assert "x-codex-turn-state" not in shape["names"]
+    assert "x-pass-x-codex-turn-state" not in shape["names"]
+    assert "opaque-turn-state" not in json.dumps(shape)
 
 
 def test_untrusted_world_writable_control_file_is_ignored(
