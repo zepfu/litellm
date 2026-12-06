@@ -53,6 +53,11 @@ def _cold(reason: ComparisonUnavailableReason) -> PreparedPromptCacheClaim:
     )
 
 
+def prompt_cache_producer_enabled() -> bool:
+    """An explicitly enabled producer can report an unavailable key."""
+    return load_prompt_cache_config().state is not ConfigResolutionState.DISABLED
+
+
 def _scope_part(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -64,19 +69,19 @@ def _scope_part(value: Any) -> str | None:
     return candidate
 
 
-def _prepared_json_body(prepared_request: Any) -> Mapping[str, Any] | None:
+def _prepared_json_body(prepared_request: Any) -> tuple[Mapping[str, Any] | None, bytes | None]:
     try:
         content = getattr(prepared_request, "content", None)
         if isinstance(content, bytes):
-            raw = content.decode("utf-8")
+            raw_bytes = content
         elif isinstance(content, str):
-            raw = content
+            raw_bytes = content.encode("utf-8")
         else:
-            return None
-        decoded = json.loads(raw)
+            return None, None
+        decoded = json.loads(raw_bytes)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    return decoded if isinstance(decoded, Mapping) else None
+        return None, None
+    return (decoded if isinstance(decoded, Mapping) else None), raw_bytes
 
 
 async def prepare_prompt_cache_attempt(
@@ -117,12 +122,13 @@ async def prepare_prompt_cache_attempt(
             session_id=session_id,
         )
         captured_at_epoch = time.time()
-        body = _prepared_json_body(prepared_request)
+        body, prepared_body_bytes = _prepared_json_body(prepared_request)
         built = build_snapshot(
             body if body is not None else {},
             scope=scope,
             key_config=resolution.config,
             captured_at_epoch=captured_at_epoch,
+            prepared_body_bytes=prepared_body_bytes,
         )
         if built.snapshot is None:
             await get_runtime_coordinator().record_unavailable_gap(
@@ -189,4 +195,4 @@ async def prepare_prompt_cache_attempt(
         return _cold(ComparisonUnavailableReason.STORE_UNAVAILABLE)
 
 
-__all__ = ["PreparedPromptCacheClaim", "prepare_prompt_cache_attempt"]
+__all__ = ["PreparedPromptCacheClaim", "prepare_prompt_cache_attempt", "prompt_cache_producer_enabled"]

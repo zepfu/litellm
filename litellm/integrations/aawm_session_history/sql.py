@@ -903,8 +903,8 @@ CODEX_PROMPT_CACHE_NAMESPACE_MERGE_SQL = """
             THEN COALESCE(__STORED__, __INCOMING__, '{}'::jsonb)
         ELSE
             (
-                COALESCE(__STORED_V1__, '{}'::jsonb)
-                || COALESCE(__INCOMING_V1__, '{}'::jsonb)
+                COALESCE(__INCOMING_V1__, '{}'::jsonb)
+                || COALESCE(__STORED_V1__, '{}'::jsonb)
                 || jsonb_build_object('attempts', __ATTEMPTS_MERGE__)
                 || CASE
                     WHEN __CONFLICTS_MERGE__ = '{}'::jsonb THEN '{}'::jsonb

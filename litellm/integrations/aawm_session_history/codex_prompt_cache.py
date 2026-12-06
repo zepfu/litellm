@@ -81,6 +81,7 @@ COMPARISON_UNAVAILABLE_REASON_VALUES = frozenset(
         "overlapping_candidates",
         "key_epoch_mismatch",
         "encoding_mismatch",
+        "scope_mismatch",
         "capacity_exhausted",
         "store_unavailable",
         "snapshot_expired",
@@ -92,7 +93,7 @@ _COMPARISON_REASON_BY_AVAILABILITY: dict[str, frozenset] = {
     "available": frozenset(),
     "missing": frozenset({"no_baseline", "predecessor_fenced"}),
     "ambiguous": frozenset({"overlapping_candidates"}),
-    "incompatible": frozenset({"key_epoch_mismatch", "encoding_mismatch"}),
+    "incompatible": frozenset({"key_epoch_mismatch", "encoding_mismatch", "scope_mismatch"}),
     "unavailable": frozenset(
         {
             "capacity_exhausted",
@@ -138,6 +139,7 @@ _SETTINGS_CHANGED_ORDER: dict[str, int] = {
 }
 ITEM_TYPE_VALUES = frozenset(
     {
+        "end_of_input",
         "message",
         "function_call",
         "function_call_output",
@@ -376,6 +378,46 @@ def _ordinal(value: Any, *, field: str) -> int:
     return ordinal
 
 
+def _validate_available_comparison_semantics(
+    *,
+    relation: str | None,
+    append_only: bool | None,
+    matched: int | None,
+    first_changed_index: int | None,
+    prior_item_type: str | None,
+    current_item_type: str | None,
+) -> None:
+    divergent_relations = {"appended", "changed", "truncated"}
+    if relation in divergent_relations and first_changed_index is None:
+        _fail("comparison.first_changed_index", "required when relation is not identical")
+    if first_changed_index is not None and (prior_item_type is None or current_item_type is None):
+        _fail(
+            "comparison.prior_item_type/current_item_type",
+            "required with first_changed_index",
+        )
+    if relation not in divergent_relations and (
+        first_changed_index is not None or prior_item_type is not None or current_item_type is not None
+    ):
+        _fail("comparison", "identical relation cannot carry a first-change position")
+    if (
+        relation in divergent_relations
+        and first_changed_index is not None
+        and matched is not None
+        and first_changed_index != matched
+    ):
+        _fail("comparison.first_changed_index", "must equal matched_prior_item_count")
+    if relation is not None and append_only is not None:
+        expected_append_only = relation in {"identical", "appended"}
+        if append_only is not expected_append_only:
+            _fail("comparison.append_only", "must describe ordered input reuse")
+    if relation == "appended" and (prior_item_type != "end_of_input" or current_item_type == "end_of_input"):
+        _fail("comparison.prior_item_type", "appended relation requires end_of_input")
+    if relation == "truncated" and (current_item_type != "end_of_input" or prior_item_type == "end_of_input"):
+        _fail("comparison.current_item_type", "truncated relation requires end_of_input")
+    if relation == "changed" and "end_of_input" in {prior_item_type, current_item_type}:
+        _fail("comparison", "changed relation cannot use end_of_input")
+
+
 def _comparison(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -437,13 +479,14 @@ def _comparison(value: Any) -> dict[str, Any] | None:
             _fail("comparison.unavailable_reason", "available comparison cannot carry a reason")
         if matched is None or relation is None or append_only is None:
             _fail("comparison", "available comparison requires matched count and relation")
-    if relation == "changed" and first_changed_index is None:
-        _fail("comparison.first_changed_index", "required when relation is changed")
-    if first_changed_index is not None and (prior_item_type is None or current_item_type is None):
-        _fail(
-            "comparison.prior_item_type/current_item_type",
-            "required with first_changed_index",
-        )
+    _validate_available_comparison_semantics(
+        relation=relation,
+        append_only=append_only,
+        matched=matched,
+        first_changed_index=first_changed_index,
+        prior_item_type=prior_item_type,
+        current_item_type=current_item_type,
+    )
     return {
         "availability": availability,
         "unavailable_reason": reason,

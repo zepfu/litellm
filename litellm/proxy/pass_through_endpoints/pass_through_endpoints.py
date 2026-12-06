@@ -357,6 +357,7 @@ from .aawm_adapter_runtime.codex_prompt_cache_transport import (
 )
 from .aawm_adapter_runtime.codex_prompt_cache_runtime import (
     prepare_prompt_cache_attempt,
+    prompt_cache_producer_enabled,
 )
 from .aawm_alias_routing.durable import get_aawm_alias_routing_state_namespace
 from .aawm_alias_routing.codex_turn_state import (
@@ -9759,7 +9760,7 @@ async def pass_through_request(  # noqa: PLR0915
             # every managed Codex Responses route; only the native route may
             # re-add a value after durable verification below.
             _strip_managed_codex_turn_state(headers)
-        if native_managed_codex_turn_state_route:
+        if native_managed_codex_turn_state_route and prompt_cache_producer_enabled():
             # D1-802: freeze the logical prompt-cache identity at native
             # Responses ingress, before candidate selection or retry waits.
             # The first participating history call ID survives alias
@@ -9778,6 +9779,7 @@ async def pass_through_request(  # noqa: PLR0915
                     else None
                 ),
             )
+        if native_managed_codex_turn_state_route:
             # Resolve once from the same parsed body the route uses for its own
             # canonical session identity, and reuse it for apply and record so
             # the two can never disagree about the turn's scope.

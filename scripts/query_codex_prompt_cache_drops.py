@@ -107,14 +107,20 @@ def _render_table(result: dict[str, Any]) -> str:
         ("model", "model"),
         ("account_hash", "account_hash"),
         ("gap_s", "gap_seconds"),
+        ("prior_req_id", "predecessor.upstream_request_id"),
+        ("current_req_id", "upstream_request_id"),
+        ("prior_in_tok", "predecessor.input_tokens"),
+        ("prior_cached", "predecessor.cached_tokens"),
         ("in_tok", "input_tokens"),
         ("cached", "cached_tokens"),
         ("share", "cached_share"),
         ("classification", "classification"),
+        ("relation", "comparison.relation"),
+        ("comparison_gap", "comparison.unavailable_reason"),
+        ("provider_reason", "provider_diagnostic"),
     )
     display_rows: list[tuple[str, ...]] = [
-        tuple(_share_text(row) if key == "cached_share" else _table_cell(row.get(key)) for _, key in columns)
-        for row in result["matches"]
+        tuple(_table_cell(_table_value(row, key)) for _, key in columns) for row in result["matches"]
     ]
     widths = [
         max(
@@ -142,9 +148,12 @@ def _render_table(result: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _share_text(row: dict[str, Any]) -> str:
-    share = row.get("cached_share")
-    return "-" if share is None else f"{share:.4f}"
+def _table_value(row: dict[str, Any], key: str) -> Any:
+    field, separator, child = key.partition(".")
+    value = row.get(field)
+    if separator:
+        return value.get(child) if isinstance(value, dict) else None
+    return value
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

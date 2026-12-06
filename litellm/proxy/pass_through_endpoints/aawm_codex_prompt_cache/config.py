@@ -24,8 +24,8 @@ ENV_CODEX_PROMPT_CACHE_NAMESPACE = "AAWM_CODEX_PROMPT_CACHE_NAMESPACE"
 
 KEY_BYTES = 32
 
-# Accepts canonical unpadded Base64 too: ``base64.b64decode`` is used with
-# ``validate=True`` and the decoded length is checked exactly.
+# Accept canonical padded or unpadded Base64; validation and the decoded
+# length check still reject every non-32-byte value.
 _KEY_B64_PATTERN = re.compile(r"^[A-Za-z0-9+/]{43}=?$")
 
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -47,6 +47,10 @@ class PromptCacheKeyConfig:
     key_id: str
     environment: str
     namespace: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, bytes) or len(self.key) != KEY_BYTES:
+            raise ValueError("prompt-cache key must contain exactly 32 bytes")
 
 
 @dataclass(frozen=True)
@@ -75,10 +79,10 @@ def parse_managed_key_b64(raw: str | None) -> bytes | None:
     if not candidate or not _KEY_B64_PATTERN.fullmatch(candidate):
         return None
     try:
-        decoded = base64.b64decode(candidate, validate=True)
+        decoded = base64.b64decode(candidate + ("=" * (-len(candidate) % 4)), validate=True)
     except (binascii.Error, ValueError):
         return None
-    if len(decoded) != KEY_BYTES:
+    if len(decoded) != KEY_BYTES or base64.b64encode(decoded).decode("ascii").rstrip("=") != candidate.rstrip("="):
         return None
     return decoded
 

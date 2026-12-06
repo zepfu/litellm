@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -623,6 +624,101 @@ async def test_pg_merge_preserves_distinct_ordinals_from_both_sides(pg_conn) -> 
     assert merged["attempts"]["1"]["promotion_ticket"] == "awmpt1.a"
     assert merged["attempts"]["2"]["promotion_ticket"] == "awmpt1.b"
     assert not merged.get("conflicts")
+
+
+@_PG_MARK
+@pytest.mark.asyncio
+async def test_pg_merge_keeps_stored_namespace_headers(pg_conn) -> None:
+    first = _ticketed()
+    await _pg_insert(pg_conn, CALL_ID, first)
+    replay = _ticketed()
+    replay.update(
+        logical_request_id="lr-reidentified",
+        followup_started_at_utc="2026-12-06T12:00:01Z",
+        canonical_session_id="sess-reidentified",
+        environment="other-environment",
+        predecessor={"litellm_call_id": "call-prior", "ordinal": 1},
+    )
+    replay["attempts"] = {"2": _attempt(2, ticket="awmpt1.second")}
+
+    await _pg_insert(pg_conn, CALL_ID, replay)
+
+    merged = json.loads(await _pg_d1(pg_conn, CALL_ID))
+    for key in (
+        "version",
+        "logical_request_id",
+        "followup_started_at_utc",
+        "canonical_session_id",
+        "environment",
+        "predecessor",
+    ):
+        assert merged[key] == first[key]
+    assert sorted(merged["attempts"]) == ["1", "2"]
+
+
+@_PG_MARK
+@pytest.mark.asyncio
+async def test_pg_recent_drop_projects_persisted_matching_prefix(pg_conn) -> None:
+    from litellm.integrations.aawm_session_history import codex_prompt_cache_drops as drops
+
+    prior_id = "call-d1-prior"
+    prior = _attempt(call_id=prior_id)
+    prior["input_tokens"] = {"state": "reported", "value": 150_000, "source": "response.usage.input_tokens"}
+    prior["cached_tokens"]["value"] = 140_000
+    prior["upstream_request_id"] = "req-prior"
+
+    current = _attempt()
+    current["input_tokens"] = {"state": "reported", "value": 151_000, "source": "response.usage.input_tokens"}
+    current.update(
+        upstream_request_id="req-current",
+        followup_started_at_utc="2026-12-06T12:00:10Z",
+        dispatched_at_utc="2026-12-06T12:00:10Z",
+        native_terminal_observed_at_utc="2026-12-06T12:00:11Z",
+        is_follow_up=True,
+        comparison={
+            **_comparison_unavailable(),
+            "availability": "available",
+            "unavailable_reason": None,
+            "matched_prior_item_count": 5,
+            "relation": "appended",
+            "append_only": True,
+            "first_changed_index": 5,
+            "prior_item_type": "end_of_input",
+            "current_item_type": "message",
+            "settings_changed": ["prepared_body"],
+        },
+    )
+    current_namespace = _namespace(current)
+    current_namespace["followup_started_at_utc"] = current["followup_started_at_utc"]
+    current_namespace["predecessor"] = {"litellm_call_id": prior_id, "ordinal": 1}
+    for call_id, namespace in ((prior_id, _namespace(prior)), (CALL_ID, current_namespace)):
+        await pg_conn.execute(
+            aawm_agent_identity._AAWM_SESSION_HISTORY_INSERT_SQL,
+            *_pg_payload(call_id, namespace, litellm_environment="codex"),
+        )
+
+    since = datetime.fromisoformat(T0)
+    records = await drops._fetch_rows_with_timeout(
+        pg_conn,
+        since=since,
+        until=since + timedelta(minutes=1),
+        environment="codex",
+        account_hash="h",
+        model="gpt-6",
+        canonical_session_id="sess-1",
+        limit=2,
+        timeout_ms=5000,
+    )
+    matches, exclusions = drops._project_fetched_rows(records)
+
+    assert not exclusions
+    (match,) = matches
+    assert match["gap_seconds"] == 10
+    assert match["upstream_request_id"] == "req-current"
+    assert match["cached_tokens"] == 0
+    assert match["predecessor"]["upstream_request_id"] == "req-prior"
+    assert match["predecessor"]["cached_tokens"] == 140_000
+    assert match["classification"] == drops.CLASSIFICATION_UNCHANGED_UNEXPLAINED
 
 
 @_PG_MARK

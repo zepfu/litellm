@@ -127,7 +127,13 @@ def _extract_domain_value(body: Mapping[str, Any], domain: FingerprintDomain) ->
     if domain is FingerprintDomain.CACHE_SETTINGS:
         return {key: _typed(body.get(key, _MISSING)) for key in _CACHE_SETTING_KEYS}
     if domain is FingerprintDomain.RESIDUAL_ENVELOPE:
-        return {key: _typed(value) for key, value in body.items() if key not in _EXTRACTED_BODY_KEYS}
+        residual = {key: _typed(value) for key, value in body.items() if key not in _EXTRACTED_BODY_KEYS}
+        reasoning = body.get("reasoning", _MISSING)
+        if isinstance(reasoning, Mapping):
+            non_effort_reasoning = {key: value for key, value in reasoning.items() if key != "effort"}
+            if non_effort_reasoning:
+                residual["reasoning"] = _typed(non_effort_reasoning)
+        return residual
     if domain is FingerprintDomain.PREPARED_BODY:
         return dict(body)
     raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "unknown domain")
@@ -176,7 +182,14 @@ def _hmac(mac_key: bytes, label: bytes, payload: bytes) -> bytes:
     return hmac.new(mac_key, _frame(label, payload), hashlib.sha256).digest()
 
 
-def _domain_payload(body: Mapping[str, Any], domain: FingerprintDomain) -> bytes:
+def _domain_payload(
+    body: Mapping[str, Any],
+    domain: FingerprintDomain,
+    *,
+    prepared_body_bytes: bytes | None,
+) -> bytes:
+    if domain is FingerprintDomain.PREPARED_BODY and prepared_body_bytes is not None:
+        return prepared_body_bytes
     return _canonical_json(_typed(_extract_domain_value(body, domain)))
 
 
@@ -186,13 +199,17 @@ def build_snapshot(
     scope: SessionScope,
     key_config: PromptCacheKeyConfig,
     captured_at_epoch: float,
+    prepared_body_bytes: bytes | None = None,
 ) -> SnapshotBuildResult:
     """Fingerprint one exact prepared OpenAI Responses body.
 
     Returns a closed unavailable reason when the body cannot be encoded
     within the frozen bounds. Performs no I/O and never raises for
     unbuildable input; only keyed fingerprints and closed item types are
-    produced. The snapshot is transient: persist only ``encode_snapshot``.
+    produced. When supplied, ``prepared_body_bytes`` is the exact serialized
+    request content observed at the send boundary and feeds the whole-body
+    domain without parse/re-serialization. The snapshot is transient: persist
+    only ``encode_snapshot``.
     """
     try:
         if not isinstance(body, Mapping):
@@ -210,6 +227,11 @@ def build_snapshot(
             raise SnapshotBuildError(
                 ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE,
                 "input exceeds the item bound",
+            )
+        if prepared_body_bytes is not None and not isinstance(prepared_body_bytes, bytes):
+            raise SnapshotBuildError(
+                ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE,
+                "prepared body bytes must be bytes",
             )
         if (
             isinstance(captured_at_epoch, bool)
@@ -229,7 +251,11 @@ def build_snapshot(
                 _hmac(
                     mac_key,
                     _DOMAIN_TAGS[domain],
-                    _domain_payload(body, domain),
+                    _domain_payload(
+                        body,
+                        domain,
+                        prepared_body_bytes=prepared_body_bytes,
+                    ),
                 ),
             )
             for domain in SETTING_DOMAINS
@@ -335,12 +361,15 @@ def _decode_header(payload: bytes) -> tuple[float, str, SessionScope]:
         for field in ("environment", "tenant", "principal", "session_id")
     ):
         raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid scope")
-    scope = SessionScope(
-        environment=scope_value["environment"],
-        tenant=scope_value["tenant"],
-        principal=scope_value["principal"],
-        session_id=scope_value["session_id"],
-    )
+    try:
+        scope = SessionScope(
+            environment=scope_value["environment"],
+            tenant=scope_value["tenant"],
+            principal=scope_value["principal"],
+            session_id=scope_value["session_id"],
+        )
+    except ValueError as exc:
+        raise SnapshotBuildError(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE, "invalid scope") from exc
     return float(captured_at_epoch), key_epoch, scope
 
 

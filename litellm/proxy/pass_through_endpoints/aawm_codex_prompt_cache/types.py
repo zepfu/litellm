@@ -92,8 +92,8 @@ class ComparisonUnavailableReason(str, Enum):
     """Closed reasons an explicit cold state was produced.
 
     ``NO_BASELINE`` and ``PREDECESSOR_FENCED`` accompany ``missing``;
-    ``OVERLAPPING_CANDIDATES`` accompanies ``ambiguous``; ``KEY_EPOCH_MISMATCH``
-    and ``ENCODING_MISMATCH`` accompany ``incompatible``; the remainder
+    ``OVERLAPPING_CANDIDATES`` accompanies ``ambiguous``; ``KEY_EPOCH_MISMATCH``,
+    ``ENCODING_MISMATCH``, and ``SCOPE_MISMATCH`` accompany ``incompatible``; the remainder
     accompany ``unavailable``.
     """
 
@@ -102,6 +102,7 @@ class ComparisonUnavailableReason(str, Enum):
     OVERLAPPING_CANDIDATES = "overlapping_candidates"
     KEY_EPOCH_MISMATCH = "key_epoch_mismatch"
     ENCODING_MISMATCH = "encoding_mismatch"
+    SCOPE_MISMATCH = "scope_mismatch"
     CAPACITY_EXHAUSTED = "capacity_exhausted"
     STORE_UNAVAILABLE = "store_unavailable"
     SNAPSHOT_EXPIRED = "snapshot_expired"
@@ -128,6 +129,7 @@ class InputItemType(str, Enum):
     closed vocabulary; ``malformed`` means the item was not a JSON object.
     """
 
+    END_OF_INPUT = "end_of_input"
     MESSAGE = "message"
     FUNCTION_CALL = "function_call"
     FUNCTION_CALL_OUTPUT = "function_call_output"
@@ -147,7 +149,7 @@ class InputItemType(str, Enum):
     MALFORMED = "malformed"
 
 
-_ITEM_TYPE_VALUES: frozenset[str] = frozenset(item.value for item in InputItemType)
+_ITEM_TYPE_VALUES = frozenset(item.value for item in InputItemType if item is not InputItemType.END_OF_INPUT)
 
 
 def classify_input_item_type(item: Any) -> InputItemType:
@@ -173,6 +175,15 @@ class SessionScope:
     tenant: str
     principal: str
     session_id: str
+
+    def __post_init__(self) -> None:
+        """Reject ambiguous or unsafe scope components on every construction."""
+        for name in ("environment", "tenant", "principal", "session_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value or len(value) > 512:
+                raise ValueError(f"{name} must be non-empty text <= 512 characters")
+            if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+                raise ValueError(f"{name} cannot contain control characters")
 
 
 @dataclass(frozen=True)
@@ -340,6 +351,7 @@ _REASON_BY_AVAILABILITY: dict[ComparisonAvailability, frozenset[ComparisonUnavai
         {
             ComparisonUnavailableReason.KEY_EPOCH_MISMATCH,
             ComparisonUnavailableReason.ENCODING_MISMATCH,
+            ComparisonUnavailableReason.SCOPE_MISMATCH,
         }
     ),
     ComparisonAvailability.UNAVAILABLE: frozenset(
@@ -376,22 +388,49 @@ def _validate_comparison_semantics(comparison: PromptComparison) -> None:
             or comparison.settings_changed
         ):
             raise ComparisonValidationError("non-available comparison cannot carry comparison results")
-    if comparison.relation is ComparisonRelation.CHANGED and comparison.first_changed_index is None:
-        raise ComparisonValidationError("changed comparison requires a first-change index")
+    divergent_relations = {
+        ComparisonRelation.APPENDED,
+        ComparisonRelation.CHANGED,
+        ComparisonRelation.TRUNCATED,
+    }
+    if comparison.relation in divergent_relations and comparison.first_changed_index is None:
+        raise ComparisonValidationError("non-identical comparison requires a first-change index")
     if comparison.first_changed_index is not None and (
         comparison.prior_item_type is None or comparison.current_item_type is None
     ):
         raise ComparisonValidationError("first_changed_index requires both prior and current item types")
-    if comparison.relation is not ComparisonRelation.CHANGED and (
+    if comparison.relation not in divergent_relations and (
         comparison.first_changed_index is not None
         or comparison.prior_item_type is not None
         or comparison.current_item_type is not None
     ):
-        raise ComparisonValidationError("only a changed comparison carries a first-change position")
+        raise ComparisonValidationError("only a non-identical comparison carries a first-change position")
     if (
-        comparison.relation is ComparisonRelation.CHANGED
+        comparison.relation in divergent_relations
         and comparison.first_changed_index is not None
         and comparison.matched_prior_item_count is not None
         and comparison.first_changed_index != comparison.matched_prior_item_count
     ):
-        raise ComparisonValidationError("changed index must equal the matched count")
+        raise ComparisonValidationError("first-change index must equal the matched count")
+    if comparison.relation is not None and comparison.append_only is not None:
+        expected_append_only = comparison.relation in {
+            ComparisonRelation.IDENTICAL,
+            ComparisonRelation.APPENDED,
+        }
+        if comparison.append_only is not expected_append_only:
+            raise ComparisonValidationError("append_only must describe ordered input reuse")
+    if comparison.relation is ComparisonRelation.APPENDED and (
+        comparison.prior_item_type is not InputItemType.END_OF_INPUT
+        or comparison.current_item_type is InputItemType.END_OF_INPUT
+    ):
+        raise ComparisonValidationError("appended comparison requires a prior end_of_input sentinel")
+    if comparison.relation is ComparisonRelation.TRUNCATED and (
+        comparison.current_item_type is not InputItemType.END_OF_INPUT
+        or comparison.prior_item_type is InputItemType.END_OF_INPUT
+    ):
+        raise ComparisonValidationError("truncated comparison requires a current end_of_input sentinel")
+    if comparison.relation is ComparisonRelation.CHANGED and InputItemType.END_OF_INPUT in {
+        comparison.prior_item_type,
+        comparison.current_item_type,
+    }:
+        raise ComparisonValidationError("changed comparison cannot use end_of_input")

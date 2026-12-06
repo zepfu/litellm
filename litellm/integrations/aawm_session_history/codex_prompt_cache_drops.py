@@ -18,9 +18,10 @@ The module performs no writes and issues no DDL.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from litellm.integrations.aawm_session_history.writer import (
@@ -60,6 +61,18 @@ CLASSIFICATION_CHANGED = "changed"
 CLASSIFICATION_UNCHANGED_UNEXPLAINED = "unchanged_unexplained"
 CLASSIFICATION_UNAVAILABLE = "unavailable"
 CLASSIFICATION_UNSUPPORTED_PRE_VERSION = "unsupported_pre_version"
+
+_CACHE_AFFECTING_SETTING_DOMAINS = frozenset(
+    {
+        "model",
+        "reasoning_effort",
+        "service_tier",
+        "tools",
+        "tool_choice",
+        "parallel_tools",
+        "cache_settings",
+    }
+)
 
 _RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
@@ -544,7 +557,7 @@ FROM evaluated
 WHERE is_follow_up IS TRUE
   AND current_input > $7::int
   AND gap_seconds >= 0
-  AND gap_seconds <= $8::interval
+  AND gap_seconds <= EXTRACT(EPOCH FROM $8::interval)
   AND prior_input > 0
   AND 4 * prior_cached > 3 * prior_input
   AND 10 * current_cached < current_input
@@ -635,20 +648,23 @@ def classify_drop(
 
     ``changed`` means the recorded evidence names a cause: a provider
     diagnostic, a non-append-only relation (changed or truncated), or a
-    cache-affecting settings change (recorded as ``append_only=False``).
+    separately recorded cache-affecting settings change.
     ``settings_changed`` also reports the whole-body ``prepared_body`` and
     ``residual_envelope`` domains, which change on every append and are not
-    causes, so it is not consulted here; ``append_only`` is the authoritative
-    cache-affecting verdict owned by the shared contract.
+    causes, so those two domains are excluded explicitly.
     """
     if provider_diagnostic is not None:
         return CLASSIFICATION_CHANGED
     if comparison is None or comparison.get("availability") != "available":
         return CLASSIFICATION_UNAVAILABLE
     relation = comparison.get("relation")
+    settings_changed = comparison.get("settings_changed")
+    cache_affecting_setting_changed = isinstance(settings_changed, list) and any(
+        domain in _CACHE_AFFECTING_SETTING_DOMAINS for domain in settings_changed
+    )
     if (
         relation in (ComparisonRelation.CHANGED.value, ComparisonRelation.TRUNCATED.value)
-        or comparison.get("append_only") is False
+        or cache_affecting_setting_changed
     ):
         return CLASSIFICATION_CHANGED
     return CLASSIFICATION_UNCHANGED_UNEXPLAINED
@@ -926,12 +942,30 @@ async def _fetch_rows_with_timeout(
             _MAX_GAP_INTERVAL,
             limit,
         )
-    return list(rows)
+    # The session-history pool uses asyncpg's default JSONB text codec.
+    result = []
+    for row in rows:
+        projected = dict(row)
+        for field in (
+            "turn_state_stages",
+            "input_tokens",
+            "cached_tokens",
+            "comparison",
+            "retry_parent",
+            "predecessor_ref",
+            "predecessor_input_tokens",
+            "predecessor_cached_tokens",
+        ):
+            value = projected[field]
+            if isinstance(value, str):
+                projected[field] = json.loads(value)
+        result.append(projected)
+    return result
 
 
 _CURRENT_DATABASE_SQL = "SELECT current_database()"
 _REQUIRED_DATABASE_NAME = "aawm_tristore"
-_MAX_GAP_INTERVAL = "10 seconds"
+_MAX_GAP_INTERVAL = timedelta(seconds=DROP_MAX_GAP_SECONDS_INCLUSIVE)
 
 
 async def fetch_recent_codex_prompt_cache_drops(

@@ -96,7 +96,9 @@ def test_append_only_reuse_is_deterministic_and_scope_bound() -> None:
     assert comparison.relation is ComparisonRelation.APPENDED
     assert comparison.append_only is True
     assert comparison.matched_prior_item_count == 1
-    assert comparison.first_changed_index is None
+    assert comparison.first_changed_index == 1
+    assert comparison.prior_item_type is InputItemType.END_OF_INPUT
+    assert comparison.current_item_type is InputItemType.MESSAGE
     # Appending items changes the whole prepared body but no cache-affecting
     # setting; the operator still sees the prepared_body domain change.
     assert comparison.settings_changed == (FingerprintDomain.PREPARED_BODY,)
@@ -137,7 +139,7 @@ def test_early_item_change_reports_zero_based_index_and_closed_types() -> None:
     assert comparison_from_safe_dict(comparison.to_safe_dict()) == comparison
 
 
-def test_truncated_relation_has_no_first_change_position() -> None:
+def test_truncated_relation_reports_end_of_input_change_position() -> None:
     prior = _build(
         _body(
             [
@@ -153,9 +155,9 @@ def test_truncated_relation_has_no_first_change_position() -> None:
     assert comparison.relation is ComparisonRelation.TRUNCATED
     assert comparison.append_only is False
     assert comparison.matched_prior_item_count == 1
-    assert comparison.first_changed_index is None
-    assert comparison.prior_item_type is None
-    assert comparison.current_item_type is None
+    assert comparison.first_changed_index == 1
+    assert comparison.prior_item_type is InputItemType.MESSAGE
+    assert comparison.current_item_type is InputItemType.END_OF_INPUT
 
 
 def test_tool_definition_and_settings_changes_are_separate_domains() -> None:
@@ -209,7 +211,7 @@ def test_tool_definition_and_settings_changes_are_separate_domains() -> None:
     settings_comparison = build_comparison(prior, settings_changed)
 
     assert tool_comparison.relation is ComparisonRelation.IDENTICAL
-    assert tool_comparison.append_only is False
+    assert tool_comparison.append_only is True
     assert tool_comparison.settings_changed == (
         FingerprintDomain.TOOLS,
         FingerprintDomain.PREPARED_BODY,
@@ -220,6 +222,48 @@ def test_tool_definition_and_settings_changes_are_separate_domains() -> None:
         FingerprintDomain.REASONING_EFFORT,
         FingerprintDomain.PREPARED_BODY,
     )
+    assert settings_comparison.append_only is True
+
+
+def test_non_effort_reasoning_settings_are_retained_in_residual_domain() -> None:
+    prior = _build(_body([], reasoning={"effort": "medium", "summary": "auto"}))
+    current = _build(_body([], reasoning={"effort": "medium", "summary": "detailed"}))
+
+    comparison = build_comparison(prior, current)
+
+    assert comparison.append_only is True
+    assert comparison.settings_changed == (
+        FingerprintDomain.RESIDUAL_ENVELOPE,
+        FingerprintDomain.PREPARED_BODY,
+    )
+    assert _setting(prior, FingerprintDomain.REASONING_EFFORT) == _setting(current, FingerprintDomain.REASONING_EFFORT)
+
+
+def test_prepared_body_fingerprint_uses_exact_serialized_bytes() -> None:
+    body = _body([])
+    compact = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    spaced = json.dumps(body, separators=(", ", ": ")).encode("utf-8")
+    first_result = build_snapshot(
+        body,
+        scope=_SCOPE,
+        key_config=_CONFIG,
+        captured_at_epoch=1_800_000_000.0,
+        prepared_body_bytes=compact,
+    )
+    second_result = build_snapshot(
+        body,
+        scope=_SCOPE,
+        key_config=_CONFIG,
+        captured_at_epoch=1_800_000_000.0,
+        prepared_body_bytes=spaced,
+    )
+    assert first_result.snapshot is not None
+    assert second_result.snapshot is not None
+
+    comparison = build_comparison(first_result.snapshot, second_result.snapshot)
+
+    assert comparison.settings_changed == (FingerprintDomain.PREPARED_BODY,)
+    assert comparison.append_only is True
 
 
 def test_missing_versus_null_and_empty_are_distinct_fingerprints() -> None:
@@ -254,6 +298,10 @@ def test_cold_states_are_explicit_and_carry_no_comparison_results() -> None:
         dataclasses.replace(_build(_body([])), key_epoch="other-key"),
         current,
     )
+    encoding_mismatch = build_comparison(
+        dataclasses.replace(_build(_body([])), encoding_version=2),
+        current,
+    )
     scope_mismatch = build_comparison(
         _build(_body([]), scope=dataclasses.replace(_SCOPE, principal="other")),
         current,
@@ -265,13 +313,17 @@ def test_cold_states_are_explicit_and_carry_no_comparison_results() -> None:
     assert ambiguous.availability is ComparisonAvailability.AMBIGUOUS
     assert unbuildable.availability is ComparisonAvailability.UNAVAILABLE
     assert epoch_mismatch.availability is ComparisonAvailability.INCOMPATIBLE
+    assert epoch_mismatch.unavailable_reason is ComparisonUnavailableReason.KEY_EPOCH_MISMATCH
+    assert encoding_mismatch.unavailable_reason is ComparisonUnavailableReason.ENCODING_MISMATCH
     assert scope_mismatch.availability is ComparisonAvailability.INCOMPATIBLE
+    assert scope_mismatch.unavailable_reason is ComparisonUnavailableReason.SCOPE_MISMATCH
     for comparison in (
         no_baseline,
         fenced,
         ambiguous,
         unbuildable,
         epoch_mismatch,
+        encoding_mismatch,
         scope_mismatch,
     ):
         assert comparison.matched_prior_item_count is None
@@ -403,6 +455,14 @@ def test_config_is_disabled_by_default_and_key_parsing_is_strict() -> None:
         assert resolution.config is None
     assert parse_managed_key_b64(None) is None
     assert parse_managed_key_b64(_KEY_B64) == _KEY
+    assert parse_managed_key_b64(_KEY_B64.rstrip("=")) == _KEY
+    with pytest.raises(ValueError, match="exactly 32 bytes"):
+        PromptCacheKeyConfig(
+            key=b"too-short",
+            key_id="key-1",
+            environment="alpha",
+            namespace="d1",
+        )
     malformed_enable = load_prompt_cache_config({"AAWM_CODEX_PROMPT_CACHE_ENABLED": "yes-please"})
     assert malformed_enable.state is ConfigResolutionState.DISABLED
 
@@ -486,14 +546,29 @@ def test_redis_key_prefix_is_keyed_and_non_reversible() -> None:
     assert "session-1" not in prefix and "principal-1" not in prefix
 
 
+@pytest.mark.parametrize("field", ["environment", "tenant", "principal", "session_id"])
+@pytest.mark.parametrize("bad_value", ["", "bad\x00scope", "bad\nvalue"])
+def test_session_scope_rejects_empty_and_control_character_fields(
+    field: str,
+    bad_value: str,
+) -> None:
+    values = dataclasses.asdict(_SCOPE)
+    values[field] = bad_value
+    with pytest.raises(ValueError):
+        SessionScope(**values)
+
+
 def test_comparison_performs_no_provider_or_network_access() -> None:
     prior = _build(_body([]))
     current = _build(_body([]))
     # The pure contract must not import any provider/HTTP/Redis client at all.
-    package_dir = Path(__file__).parents[2] / "litellm" / "proxy" / "pass_through_endpoints" / "aawm_codex_prompt_cache"
+    package_dir = Path(__file__).parents[4] / "litellm" / "proxy" / "pass_through_endpoints" / "aawm_codex_prompt_cache"
+    assert package_dir.is_dir()
     forbidden_imports: set[str] = set()
-    for source_path in package_dir.glob("*.py"):
-        tree = ast.parse(source_path.read_text())
+    source_paths = list(package_dir.glob("*.py"))
+    assert source_paths
+    for source_path in source_paths:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 forbidden_imports.update(alias.name.split(".")[0] for alias in node.names)

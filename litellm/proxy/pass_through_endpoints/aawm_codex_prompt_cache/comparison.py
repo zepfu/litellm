@@ -18,11 +18,6 @@ from .types import (
     PromptSnapshot,
 )
 
-# Whole-body domains always change when ordered items change. They are
-# reported for completeness but are not cache-affecting settings, so they
-# never by themselves make a request non-append-only.
-_NON_CACHE_SETTING_DOMAINS = frozenset({FingerprintDomain.RESIDUAL_ENVELOPE, FingerprintDomain.PREPARED_BODY})
-
 
 def cold_comparison(
     availability: ComparisonAvailability,
@@ -48,10 +43,6 @@ def _changed_domains(prior: PromptSnapshot, current: PromptSnapshot) -> tuple[Fi
     return tuple(domain for domain in SETTING_DOMAINS if prior_settings.get(domain) != current_settings.get(domain))
 
 
-def _cache_affecting_changed(changed: tuple[FingerprintDomain, ...]) -> tuple[FingerprintDomain, ...]:
-    return tuple(domain for domain in changed if domain not in _NON_CACHE_SETTING_DOMAINS)
-
-
 def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptComparison:
     """Compare the current ordered items against a baseline snapshot.
 
@@ -60,7 +51,11 @@ def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptC
     the prefix comparison once they hold.
     """
     matched = 0
-    for prior_fp, current_fp in zip(prior.item_fingerprints, current.item_fingerprints):
+    for prior_fp, current_fp in zip(
+        prior.item_fingerprints,
+        current.item_fingerprints,
+        strict=False,
+    ):
         if prior_fp != current_fp:
             break
         matched += 1
@@ -69,7 +64,7 @@ def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptC
     current_len = len(current.item_fingerprints)
     # ``settings_changed`` reports every changed domain including the
     # whole-body domains so operators can see that the submitted body
-    # differs. ``append_only`` below considers only cache-affecting settings.
+    # differs. ``append_only`` describes the ordered input independently.
     settings_changed = _changed_domains(prior, current)
 
     if matched == prior_len and matched == current_len:
@@ -88,14 +83,18 @@ def compare_snapshots(prior: PromptSnapshot, current: PromptSnapshot) -> PromptC
         first_changed_index = matched
         prior_item_type = prior.item_types[matched]
         current_item_type = current.item_types[matched]
-    # ``truncated`` and ``appended`` are pure prefix relations with no
-    # differing item position; their first-change position is null.
+    elif relation is ComparisonRelation.APPENDED:
+        first_changed_index = matched
+        prior_item_type = InputItemType.END_OF_INPUT
+        current_item_type = current.item_types[matched]
+    elif relation is ComparisonRelation.TRUNCATED:
+        first_changed_index = matched
+        prior_item_type = prior.item_types[matched]
+        current_item_type = InputItemType.END_OF_INPUT
 
-    # ``append_only`` reports whether every prior item still matches at the
-    # same zero-based position and no cache-affecting setting changed. It is
-    # ``True`` for identical and appended bodies with unchanged settings, and
-    # ``False`` for changed/truncated relations or any settings change.
-    append_only = matched == prior_len and current_len >= prior_len and not _cache_affecting_changed(settings_changed)
+    # ``append_only`` describes ordered input reuse only. Settings changes are
+    # reported independently through ``settings_changed``.
+    append_only = matched == prior_len and current_len >= prior_len
 
     return PromptComparison(
         availability=ComparisonAvailability.AVAILABLE,
@@ -138,7 +137,12 @@ def build_comparison(
             ComparisonAvailability.MISSING,
             ComparisonUnavailableReason.NO_BASELINE,
         )
-    if prior.encoding_version != current.encoding_version or prior.key_epoch != current.key_epoch:
+    if prior.encoding_version != current.encoding_version:
+        return cold_comparison(
+            ComparisonAvailability.INCOMPATIBLE,
+            ComparisonUnavailableReason.ENCODING_MISMATCH,
+        )
+    if prior.key_epoch != current.key_epoch:
         return cold_comparison(
             ComparisonAvailability.INCOMPATIBLE,
             ComparisonUnavailableReason.KEY_EPOCH_MISMATCH,
@@ -146,7 +150,7 @@ def build_comparison(
     if prior.scope != current.scope:
         return cold_comparison(
             ComparisonAvailability.INCOMPATIBLE,
-            ComparisonUnavailableReason.KEY_EPOCH_MISMATCH,
+            ComparisonUnavailableReason.SCOPE_MISMATCH,
         )
     return compare_snapshots(prior, current)
 
@@ -164,6 +168,7 @@ def _availability_for_reason(
     if reason in {
         ComparisonUnavailableReason.KEY_EPOCH_MISMATCH,
         ComparisonUnavailableReason.ENCODING_MISMATCH,
+        ComparisonUnavailableReason.SCOPE_MISMATCH,
     }:
         return ComparisonAvailability.INCOMPATIBLE
     return ComparisonAvailability.UNAVAILABLE

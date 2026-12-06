@@ -150,6 +150,7 @@ async def _send(
     request: Request,
     response_headers: dict[str, str],
     captured: list[httpx.Request],
+    sends: list[tuple[httpx.Request, bool]] | None = None,
     target: str = _TARGET,
     body: dict[str, Any] | None = None,
     response_status: str = "completed",
@@ -197,8 +198,13 @@ async def _send(
         captured.append(prepared)
         return prepared
 
+    async def send(request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        if sends is not None:
+            sends.append((request, kwargs["follow_redirects"]))
+        return upstream_response
+
     mock_client.build_request = MagicMock(side_effect=build_request)
-    mock_client.send = AsyncMock(return_value=upstream_response)
+    mock_client.send = AsyncMock(side_effect=send)
     mock_client_obj = MagicMock()
     mock_client_obj.client = mock_client
 
@@ -277,7 +283,9 @@ async def _deliver_response(response: Any) -> None:
         sent.append(message)
 
     async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
+        # The request is already consumed. The client stays connected while
+        # the response is sent, so wait for cancellation from the sender.
+        return await asyncio.Future()
 
     await response(
         {

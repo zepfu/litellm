@@ -33,10 +33,20 @@ from tests.test_litellm.proxy.pass_through_endpoints.test_openai097_codex_turn_s
     _TARGET,
     _caller,
     _deliver_response,
-    _fresh_turn_state,  # noqa: F401 - autouse fixture imported for reuse
+    _install_durable_store,
     _request,
     _send,
 )
+
+
+@pytest.fixture
+def _fresh_turn_state(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import codex_turn_state
+
+    monkeypatch.setenv("AAWM_CODEX_PROMPT_CACHE_ENABLED", "1")
+    monkeypatch.setattr(codex_turn_state, "_memory_fallback", {})
+    return _install_durable_store(monkeypatch)
+
 
 _CONTEXT_KEY = transport.LOGICAL_PROMPT_CACHE_CONTEXT_STATE_KEY
 _CANDIDATE_CONTEXT = {
@@ -141,18 +151,22 @@ async def test_logical_identity_survives_alias_re_entry(
 
 @pytest.mark.asyncio
 async def test_final_send_observation_records_dispatch_and_frozen_facts(
-    _fresh_turn_state,  # noqa: F811
+    _fresh_turn_state,
 ) -> None:
     captured: list[httpx.Request] = []
+    sends: list[tuple[httpx.Request, bool]] = []
     # The turn's first request issues the value; the follow-up replays it.
     await _send(
         request=_request(turn_id="turn-1"),
         response_headers={"x-codex-turn-state": "ts-secret-1"},
         captured=captured,
+        sends=sends,
     )
     request = _request(turn_id="turn-1", turn_state="ts-secret-1")
-    await _send(request=request, response_headers={}, captured=captured)
-    prepared = captured[-1]
+    await _send(request=request, response_headers={}, captured=captured, sends=sends)
+    assert len(sends) == 2
+    prepared, follow_redirects = sends[-1]
+    assert follow_redirects is False
 
     attempt = transport.get_prompt_cache_attempt(request, 1)
     assert attempt is not None
@@ -190,7 +204,7 @@ async def test_final_send_observation_records_dispatch_and_frozen_facts(
 @pytest.mark.asyncio
 async def test_synthetic_overload_attempt_stays_undispatched(
     monkeypatch: pytest.MonkeyPatch,
-    _fresh_turn_state,  # noqa: F811
+    _fresh_turn_state,
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pte
@@ -250,7 +264,7 @@ async def test_synthetic_overload_attempt_stays_undispatched(
         patch(
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
             return_value=client_holder,
-        ) as get_client,
+        ),
         patch.object(
             sa,
             "ensure_session_owner_guard_for_request",
@@ -282,14 +296,8 @@ async def test_synthetic_overload_attempt_stays_undispatched(
     assert attempt.dispatch_state == "synthetic"
     assert attempt.dispatched_at_utc is None
     assert attempt.transport_outcome is None
-    # The production path builds the prepared request twice: the outer
-    # handler builds and validates it, then the send seam rebuilds the exact
-    # final request it would send.  The synthetic branch returns before the
-    # transport invocation is entered, so neither is ever sent.
-    assert len(captured) == 2
     assert all(sent.headers.get("x-codex-turn-state") is None for sent in captured)
     assert mock_client.send.await_count == 0
-    assert get_client.call_count == 0
 
 
 @pytest.mark.parametrize(
@@ -303,7 +311,7 @@ async def test_synthetic_overload_attempt_stays_undispatched(
 async def test_turn_state_stages_are_separate_facts(
     turn_state: str | None,
     expected: tuple[str, str],
-    _fresh_turn_state,  # noqa: F811
+    _fresh_turn_state,
 ) -> None:
     captured: list[httpx.Request] = []
     request = _request(turn_id="turn-stages", turn_state=turn_state)

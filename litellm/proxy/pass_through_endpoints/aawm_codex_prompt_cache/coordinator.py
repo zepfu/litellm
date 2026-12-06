@@ -107,11 +107,16 @@ def build_redis_key_prefix(key_config: PromptCacheKeyConfig, scope: SessionScope
     """
     digest = hmac.new(
         key_config.key,
-        b"litellm/aawm/codex-prompt-cache/v1/redis-scope" + b"\x00" + _canonical_scope(scope).encode("utf-8"),
+        b"litellm/aawm/codex-prompt-cache/v1/redis-scope" + _canonical_scope(scope),
         hashlib.sha256,
     ).hexdigest()
     return f"aawm:codex-prompt-cache:{key_config.namespace}:{key_config.environment}:" + digest
 
 
-def _canonical_scope(scope: SessionScope) -> str:
-    return f"{scope.environment}\x00{scope.tenant}\x00{scope.principal}\x00{scope.session_id}"
+def _canonical_scope(scope: SessionScope) -> bytes:
+    """Injectively length-frame all scope components for Redis keying."""
+    framed: list[bytes] = []
+    for value in (scope.environment, scope.tenant, scope.principal, scope.session_id):
+        encoded = value.encode("utf-8")
+        framed.append(len(encoded).to_bytes(4, "big") + encoded)
+    return b"".join(framed)

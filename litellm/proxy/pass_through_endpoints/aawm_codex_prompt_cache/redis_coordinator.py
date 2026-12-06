@@ -90,7 +90,9 @@ def build_slot_tag(key_config: PromptCacheKeyConfig) -> str:
     ``namespace:environment`` portion keeps every key of one deployment in a
     single slot while the keyed scope digest keeps sessions distinct.
     """
-    return "{aawm:codex-prompt-cache:" + key_config.namespace + ":" + key_config.environment + "}"
+    namespace = key_config.namespace.replace(":", "%3A")
+    environment = key_config.environment.replace(":", "%3A")
+    return "{aawm:codex-prompt-cache:" + namespace + ":" + environment + "}"
 
 
 def _scope_digest(key_config: PromptCacheKeyConfig, scope: SessionScope) -> str:
@@ -348,7 +350,7 @@ if not cand_raw then
   reconcile_capacity()
   return cjson.encode({state='expired'})
 end
-if owner['call_id'] ~= call_id or tostring(owner['ordinal']) ~= ordinal then
+if owner['digest'] ~= scope_digest or owner['call_id'] ~= call_id or tostring(owner['ordinal']) ~= ordinal then
   return cjson.encode({state='conflict'})
 end
 if owner['key_epoch'] ~= key_epoch then
@@ -361,7 +363,10 @@ if owner['candidate_generation'] ~= generation then
   return cjson.encode({state='conflict'})
 end
 local cand_ok, cand = pcall(cjson.decode, cand_raw)
-if not cand_ok or cand['g'] ~= generation then
+if not cand_ok or cand['g'] ~= generation or cand['call'] ~= call_id or tostring(cand['ord']) ~= ordinal then
+  return cjson.encode({state='conflict'})
+end
+if redis.call('EXISTS', fence_key) == 1 then
   return cjson.encode({state='conflict'})
 end
 
@@ -684,7 +689,7 @@ class RedisPromptCacheCoordinator:
         key_config = resolution.config
         assert key_config is not None
         if snapshot.scope != scope:
-            return _unavailable_claim(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE)
+            return _unavailable_claim(ComparisonUnavailableReason.SCOPE_MISMATCH)
         if snapshot.key_epoch != key_config.key_id:
             return _unavailable_claim(ComparisonUnavailableReason.KEY_EPOCH_MISMATCH)
         over_bound = _validate_snapshot_bounds(snapshot)

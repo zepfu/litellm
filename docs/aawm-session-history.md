@@ -491,14 +491,24 @@ first, then by call ID and ordinal.
 carries the attempt identity, token counts and cached shares, `gap_seconds`,
 the recorded `comparison`, and a `classification`:
 
-- `changed` — evidence names a cause: a provider diagnostic, a `changed` or
-  `truncated` relation, or `append_only` false (a cache-affecting settings
-  change). `settings_changed` also reports the whole-body `prepared_body` and
-  `residual_envelope` domains, which change on every append and are not
-  causes, so they alone do not make a drop `changed`.
+- `changed` — the comparison found a changed or truncated prefix or a
+  cache-affecting settings change, or the provider reported a diagnostic.
+  Differences limited to `prepared_body` or `residual_envelope` do not
+  trigger this classification.
 - `unavailable` — no available comparison was recorded.
 - `unchanged_unexplained` — the prior items matched positionally and no
-  cache-affecting setting changed.
+  cache-affecting setting changed or provider diagnostic was supplied.
+
+`append_only` describes ordered input reuse independently of settings.
+Appends and truncations report the first differing index and use
+`end_of_input` for the side that ended there.
+
+Alpha reads producer settings from the optional
+`.analysis/runtime/litellm-alpha/codex-prompt-cache.env` file. Keep it
+owner-readable only and use a dedicated namespace and a stable, managed
+32-byte Base64 key. Recreate only the alpha container to load changes to this
+file. Redis expires active baselines after 30 minutes. Its existing AOF can
+retain older fingerprint records until rewrite.
 
 `exclusions` names conflicted current/predecessor attempts and rows that fail
 the predicate on re-validation, each with a reason; they are never silently

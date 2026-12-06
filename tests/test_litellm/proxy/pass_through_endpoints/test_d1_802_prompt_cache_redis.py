@@ -233,13 +233,18 @@ class _FakeRedis:
             else:
                 self.cap.pop(scope_digest, None)
             return json.dumps({"state": "expired"})
+        candidate = json.loads(cand_raw)
         if (
             owner["call_id"] != call_id
+            or owner["digest"] != scope_digest
             or str(owner["ordinal"]) != ordinal
             or owner["key_epoch"] != key_epoch
             or str(owner["encoding_version"]) != encoding_version
             or owner["candidate_generation"] != generation
-            or json.loads(cand_raw).get("g") != generation
+            or candidate.get("g") != generation
+            or candidate.get("call") != call_id
+            or str(candidate.get("ord")) != ordinal
+            or self._live(fence_key) is not None
         ):
             return json.dumps({"state": "conflict"})
         base_raw = self._live(base_key)
@@ -361,3 +366,24 @@ async def test_capacity_is_shared_and_reclaimed_on_expiry() -> None:
     )
 
     assert fourth.state is ClaimState.CLAIMED
+
+
+@pytest.mark.asyncio
+async def test_superseded_ticket_and_fenced_candidate_cannot_promote() -> None:
+    fake = _FakeRedis(now_ms=int(_CAPTURE * 1000) + 1_000)
+    coordinator = _coordinator(fake)
+
+    async def reserve(ordinal: int) -> str:
+        claim = await coordinator.claim(_SCOPE, _snapshot(), litellm_call_id="same-call", ordinal=ordinal)
+        assert claim.state is ClaimState.CLAIMED
+        return issue_promotion_ticket(
+            PromotionTicketBinding("same-call", ordinal, str(int(_CAPTURE * 1000)), _CONFIG.key_id),
+            key_config=_CONFIG,
+        )
+
+    superseded = await reserve(1)
+    current = await reserve(2)
+    assert (await coordinator.promote(superseded, key_config=_CONFIG)).state is PromotionState.CONFLICT
+
+    assert await coordinator.record_unavailable_gap(_SCOPE, key_config=_CONFIG, observed_at_epoch=_CAPTURE + 1)
+    assert (await coordinator.promote(current, key_config=_CONFIG)).state is PromotionState.CONFLICT

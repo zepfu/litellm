@@ -34,6 +34,19 @@ def _comparison(**overrides: Any) -> dict[str, Any]:
         "settings_changed": [],
     }
     base.update(overrides)
+    if base["relation"] == "appended" and "first_changed_index" not in overrides:
+        base.update(
+            first_changed_index=base["matched_prior_item_count"],
+            prior_item_type="end_of_input",
+            current_item_type="message",
+        )
+    elif base["relation"] == "truncated" and "first_changed_index" not in overrides:
+        base.update(
+            append_only=False,
+            first_changed_index=base["matched_prior_item_count"],
+            prior_item_type="message",
+            current_item_type="end_of_input",
+        )
     return base
 
 
@@ -182,7 +195,7 @@ def test_should_bind_window_filters_and_predicate_in_one_parameterized_select() 
     assert "attempt_entry ->> 'model' = $5::text" in sql
     assert "canonical_session_id' = $6::text" in sql
     assert "current_input > $7::int" in sql
-    assert "gap_seconds <= $8::interval" in sql
+    assert "gap_seconds <= EXTRACT(EPOCH FROM $8::interval)" in sql
     assert "LIMIT $9::int" in sql
     # Exact integer share predicate; no float rounding at the boundaries.
     assert "4 * prior_cached > 3 * prior_input" in sql
@@ -242,7 +255,7 @@ async def test_should_run_read_only_with_transaction_local_timeout_and_bound_arg
         "gpt-5.3-codex",
         "cxsess-1",
         100_000,
-        "10 seconds",
+        timedelta(seconds=10),
         25,
     )
     assert result["truncated"] is False
@@ -363,15 +376,14 @@ def test_should_reject_malformed_comparison(payload: dict[str, Any]) -> None:
     [
         (_comparison(), None, drops.CLASSIFICATION_UNCHANGED_UNEXPLAINED),
         (_comparison(relation="appended"), None, drops.CLASSIFICATION_UNCHANGED_UNEXPLAINED),
-        (_comparison(relation="appended", append_only=False), None, drops.CLASSIFICATION_CHANGED),
         (
             _comparison(relation="truncated", append_only=False),
             None,
             drops.CLASSIFICATION_CHANGED,
         ),
         (
-            # A cache-affecting settings change forces append_only=False.
-            _comparison(relation="appended", append_only=False, settings_changed=["reasoning_effort"]),
+            # Ordered input reuse and settings changes are independent facts.
+            _comparison(relation="appended", append_only=True, settings_changed=["reasoning_effort"]),
             None,
             drops.CLASSIFICATION_CHANGED,
         ),
@@ -616,7 +628,7 @@ async def test_should_pass_optional_filters_as_null_by_default(
     await drops.fetch_recent_codex_prompt_cache_drops(since=SINCE, until=UNTIL, environment="litellm-alpha")
     _query, args = conn.fetch_calls[0]
     assert args[3:6] == (None, None, None)
-    assert args[6:] == (100_000, "10 seconds", drops.DEFAULT_LIMIT)
+    assert args[6:] == (100_000, timedelta(seconds=10), drops.DEFAULT_LIMIT)
     assert conn.execute_calls[1][1] == (f"{drops.DEFAULT_TIMEOUT_MS}ms",)
 
 
@@ -669,9 +681,16 @@ def test_should_render_deterministic_table() -> None:
                 "model": "gpt-5.3-codex",
                 "account_hash": "acct_abc123",
                 "gap_seconds": 5.0,
+                "upstream_request_id": "req-current",
+                "predecessor": {
+                    "upstream_request_id": "req-prior",
+                    "input_tokens": 150_000,
+                    "cached_tokens": 149_000,
+                },
                 "input_tokens": 200_000,
                 "cached_tokens": 0,
                 "cached_share": 0.0,
+                "comparison": {"relation": "appended"},
                 "classification": drops.CLASSIFICATION_UNCHANGED_UNEXPLAINED,
             }
         ],
@@ -681,8 +700,6 @@ def test_should_render_deterministic_table() -> None:
     lines = table.splitlines()
     header = lines[2]
     data = lines[3]
-    # Ten columns survive, including share and classification (the old renderer
-    # truncated these because its width tuple held only eight keys).
     assert header.split() == [
         "observed_at",
         "call_id",
@@ -690,10 +707,17 @@ def test_should_render_deterministic_table() -> None:
         "model",
         "account_hash",
         "gap_s",
+        "prior_req_id",
+        "current_req_id",
+        "prior_in_tok",
+        "prior_cached",
         "in_tok",
         "cached",
         "share",
         "classification",
+        "relation",
+        "comparison_gap",
+        "provider_reason",
     ]
     assert data.split() == [
         "2026-12-06T12:30:09Z",
@@ -702,10 +726,17 @@ def test_should_render_deterministic_table() -> None:
         "gpt-5.3-codex",
         "acct_abc123",
         "5.0000",
+        "req-prior",
+        "req-current",
+        "150000",
+        "149000",
         "200000",
         "0",
         "0.0000",
         drops.CLASSIFICATION_UNCHANGED_UNEXPLAINED,
+        "appended",
+        "-",
+        "-",
     ]
     assert "truncated=false" in lines[0]
     assert lines[-1] == "excluded=1 (see JSON output for reasons)"
