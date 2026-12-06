@@ -13,11 +13,12 @@ import pytest
 from litellm.integrations import aawm_agent_identity
 from litellm.integrations.aawm_session_history import codex_prompt_cache as d1
 from litellm.integrations.aawm_session_history.record import (
+    _build_session_history_record,
     _build_session_history_db_payload,
     _persist_session_history_record_with_receipts,
     _persist_session_history_records_with_receipts,
 )
-from tests.test_litellm.integrations.test_aawm_agent_identity import _FakePool
+from tests.test_litellm.integrations.test_aawm_agent_identity import _FakePool, _base_kwargs
 
 CALL_ID = "call-d1-0001"
 T0 = "2026-12-06T12:00:00Z"
@@ -388,15 +389,26 @@ def test_payload_builder_strips_malformed_d1_and_keeps_the_rest() -> None:
     assert record["metadata"][d1.CODEX_PROMPT_CACHE_METADATA_KEY] == {"version": 9}
 
 
-def test_payload_builder_preserves_a_valid_d1_namespace() -> None:
+def test_live_record_preserves_valid_d1_namespace_and_rejects_malformed_evidence() -> None:
     namespace = _namespace(_attempt(ticket="awmpt1.opaque"))
-    record = _base_record(metadata={"request_tags": ["keep"], d1.CODEX_PROMPT_CACHE_METADATA_KEY: namespace})
+    kwargs = _base_kwargs(trace_name="codex")
+    kwargs.update(litellm_call_id=CALL_ID, custom_llm_provider="openai", model="gpt-6")
+    metadata = kwargs["litellm_params"]["metadata"]
+    metadata.update(session_id="sess-1", passthrough_route_family="codex_responses")
+    metadata[d1.CODEX_PROMPT_CACHE_METADATA_KEY] = namespace
+    result = {"id": "resp-1", "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}}
 
+    record = _build_session_history_record(kwargs, result, start_time=T0, end_time=T0)
+    assert record is not None
     payload = _build_session_history_db_payload(record)
 
     stored = json.loads(payload[52])
-    assert stored["request_tags"] == ["keep"]
     assert stored[d1.CODEX_PROMPT_CACHE_METADATA_KEY]["attempts"]["1"]["promotion_ticket"] == ("awmpt1.opaque")
+
+    metadata[d1.CODEX_PROMPT_CACHE_METADATA_KEY] = {**namespace, "prompt": "raw secret"}
+    invalid_record = _build_session_history_record(kwargs, result, start_time=T0, end_time=T0)
+    assert invalid_record is not None
+    assert d1.CODEX_PROMPT_CACHE_METADATA_KEY not in invalid_record["metadata"]
 
 
 # --- receipt extraction ----------------------------------------------------
@@ -753,6 +765,19 @@ async def test_pg_contradiction_keeps_first_payload_and_sets_sticky_conflict(
     await _pg_insert(pg_conn, CALL_ID, _ticketed(ticket="awmpt1.first"))
     merged = json.loads(await _pg_d1(pg_conn, CALL_ID))
     assert merged["conflicts"] == {"1": True}
+
+
+@_PG_MARK
+@pytest.mark.asyncio
+async def test_pg_replay_without_d1_evidence_does_not_create_namespace(pg_conn) -> None:
+    record = _base_record()
+    for _ in range(2):
+        await pg_conn.execute(
+            aawm_agent_identity._AAWM_SESSION_HISTORY_INSERT_SQL,
+            *_build_session_history_db_payload(record),
+        )
+
+    assert await _pg_d1(pg_conn, CALL_ID) is None
 
 
 @_PG_MARK

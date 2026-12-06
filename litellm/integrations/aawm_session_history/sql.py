@@ -1580,7 +1580,12 @@ _AAWM_SESSION_HISTORY_INSERT_TAIL_SQL = """
             (COALESCE(EXCLUDED.metadata, '{}'::jsonb) - 'wait_accounting')
             - 'codex_prompt_cache_v1'
         )
-        || __MERGED_METADATA__
+        || CASE
+            WHEN session_history.metadata ? 'codex_prompt_cache_v1'
+              OR EXCLUDED.metadata ? 'codex_prompt_cache_v1'
+            THEN __MERGED_METADATA__
+            ELSE '{}'::jsonb
+        END
 """
 
 _AAWM_SESSION_HISTORY_INSERT_SQL = (

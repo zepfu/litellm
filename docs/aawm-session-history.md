@@ -514,6 +514,11 @@ A caller on a proxy without authentication can produce attempt telemetry.
 Its comparison reports `auth_scope_unavailable` and creates no Redis
 baseline.
 
+Before querying a large `aawm_tristore` history, apply
+`scripts/apply_codex_prompt_cache_drops_index_2026_12_06.sql` as the table
+owner outside a transaction. The concurrent partial index lets PostgreSQL
+locate D1-802 rows without scanning unrelated history.
+
 `exclusions` names conflicted current/predecessor attempts and rows that fail
 the predicate on re-validation, each with a reason; they are never silently
 dropped. `truncated` true means `--limit` was reached and older drops may

@@ -1676,6 +1676,17 @@ def _build_session_history_record(  # noqa: PLR0915
             tenant_id=tenant_id,
         ),
     }
+    if (prompt_cache_attempts := metadata.get(CODEX_PROMPT_CACHE_METADATA_KEY)) is not None:
+        # The generic metadata projection does not admit nested D1 evidence.
+        # Validate against the owning call before a record can reach the spool.
+        record["metadata"].update(
+            sanitized_codex_prompt_cache_metadata(
+                {
+                    "litellm_call_id": record["litellm_call_id"],
+                    "metadata": {CODEX_PROMPT_CACHE_METADATA_KEY: prompt_cache_attempts},
+                }
+            )
+        )
     if tool_definition_snapshot is not None:
         record[_AAWM_TOOL_DEFINITION_SNAPSHOT_METADATA_KEY] = tool_definition_snapshot
     parsed_codex_review_decisions = kwargs.get(
