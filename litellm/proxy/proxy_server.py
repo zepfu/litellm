@@ -734,6 +734,17 @@ async def proxy_shutdown_event():
     global prisma_client, master_key, user_custom_auth, user_custom_key_generate
     log_proxy_lifecycle(verbose_proxy_logger, event="proxy_shutdown")
     verbose_proxy_logger.info("Shutting down LiteLLM Proxy Server")
+    try:
+        from litellm.integrations.aawm_session_history.postcommit import (
+            _configure_session_history_postcommit,
+        )
+
+        _configure_session_history_postcommit(loop_getter=None, handler=None)
+    except Exception as e:
+        verbose_proxy_logger.error(
+            "Error disabling D1-802 postcommit promotion during proxy shutdown: %s",
+            e,
+        )
     # Catch Exception only (not BaseException/CancelledError) so genuine
     # asyncio cancellation still aborts the remaining shutdown sequence.
     try:
@@ -1100,6 +1111,25 @@ async def proxy_startup_event(app: FastAPI):  # noqa: PLR0915
     )
 
     await initialize_aawm_alias_routing_redis()
+
+    # D1-802: only committed history receipts are handed back to this
+    # Redis-owning loop. A missing/failed handler remains diagnostic-only.
+    from litellm.integrations.aawm_session_history.postcommit import (
+        _configure_session_history_postcommit,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache.redis_coordinator import (
+        promote_postcommit_receipt,
+    )
+
+    prompt_cache_redis_loop = asyncio.get_running_loop()
+    _configure_session_history_postcommit(
+        loop_getter=lambda: (
+            prompt_cache_redis_loop
+            if not prompt_cache_redis_loop.is_closed()
+            else None
+        ),
+        handler=promote_postcommit_receipt,
+    )
 
     ## AAWM alias-config directory startup load (CFG-002, fail-closed) ##
     activate_aawm_alias_config_directory()

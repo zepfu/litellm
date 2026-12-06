@@ -29,6 +29,10 @@ from typing import Any, Literal, Protocol
 
 from starlette.requests import Request
 
+from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
+    PROVIDER_DIAGNOSTIC_VALUES,
+)
+
 CODEX_PROMPT_CACHE_METADATA_KEY = "codex_prompt_cache_v1"
 CODEX_PROMPT_CACHE_SUPPORTED_VERSION = 1
 
@@ -43,11 +47,7 @@ NativeTerminalOutcome = Literal[
     "synthetic",
     "dispatch_exception",
 ]
-NativeProviderDiagnostic = Literal[
-    "rate_limit_exceeded",
-    "server_error",
-    "context_length_exceeded",
-]
+NativeProviderDiagnostic = str
 
 _TERMINAL_OUTCOMES = frozenset(
     {
@@ -74,7 +74,6 @@ _DIAGNOSTIC_BY_NATIVE_CODE: dict[str, NativeProviderDiagnostic] = {
     "server_overloaded": "server_error",
     "context_length_exceeded": "context_length_exceeded",
 }
-_DIAGNOSTIC_VALUES = frozenset(_DIAGNOSTIC_BY_NATIVE_CODE.values())
 
 _INPUT_TOKENS_PATH = "response.usage.input_tokens"
 _CACHED_TOKENS_PATH = "response.usage.input_tokens_details.cached_tokens"
@@ -240,7 +239,10 @@ def _diagnostic(error: Any) -> str | None:
     """
 
     code = error.get("code") if isinstance(error, Mapping) else None
-    return _DIAGNOSTIC_BY_NATIVE_CODE.get(code) if isinstance(code, str) else None
+    if not isinstance(code, str):
+        return None
+    normalized = _DIAGNOSTIC_BY_NATIVE_CODE.get(code, code)
+    return normalized if normalized in PROVIDER_DIAGNOSTIC_VALUES else None
 
 
 def _upstream_request_id(upstream_response: Any) -> tuple[str | None, str | None]:

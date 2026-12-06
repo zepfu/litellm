@@ -25,6 +25,35 @@ MAX_INPUT_ITEMS = 4096
 MAX_SNAPSHOT_BYTES = 512 * 1024
 MAX_ACTIVE_SESSIONS = 256
 
+# Closed native provider diagnostic vocabulary shared by the producer,
+# history write gate, and operational reader. Unknown provider text is never
+# retained; an exact value outside this set is omitted or rejected.
+PROVIDER_DIAGNOSTIC_VALUES: frozenset[str] = frozenset(
+    {
+        "server_error",
+        "rate_limit_exceeded",
+        "usage_limit_reached",
+        "insufficient_quota",
+        "invalid_prompt",
+        "invalid_request",
+        "context_length_exceeded",
+        "model_not_found",
+        "overloaded",
+        "timeout",
+        "upstream_timeout",
+        "content_filter",
+        "safety_rejected",
+        "max_output_tokens",
+        "tool_use_error",
+        "image_generation_error",
+        "computer_use_error",
+        "mcp_error",
+        "cancelled_by_user",
+        "incomplete",
+        "other",
+    }
+)
+
 
 class FingerprintDomain(str, Enum):
     """Ordered fingerprint domains derived from one prepared request."""

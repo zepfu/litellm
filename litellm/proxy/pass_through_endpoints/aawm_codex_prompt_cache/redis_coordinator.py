@@ -37,7 +37,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -194,12 +195,13 @@ def get_status() -> dict[str, Any]:
 # ARGV layouts (the Python call sites below must match exactly):
 #   reserve: KEYS = [cap, base, cand, owner, fence]
 #           ARGV = [capacity, candidate_json, call_id, ordinal, key_epoch,
-#                   encoding_version, capture_ms, lifetime_ms, gap_fence,
-#                   scope_digest]
-#   promote: KEYS = [owner, base, cand, cap]
+#                   encoding_version, capture_ms, lifetime_ms,
+#                   scope_digest, candidate_generation, logical_request_id]
+#   promote: KEYS = [owner, base, cand, fence, cap]
 #           ARGV = [generation, encoding_version, lifetime_ms, call_id,
 #                   ordinal, key_id, scope_digest]
-#   fence:   KEYS = [fence]; ARGV = [lifetime_ms]
+#   fence:   KEYS = [cap, fence, base, cand]
+#            ARGV = [capacity, scope_digest, capture_ms, lifetime_ms]
 #   owner:   KEYS = [owner]; ARGV = []
 
 _RESERVE_LUA = r"""
@@ -217,8 +219,9 @@ local key_epoch        = ARGV[5]
 local encoding_version = ARGV[6]
 local capture_ms       = tonumber(ARGV[7])
 local lifetime_ms      = tonumber(ARGV[8])
-local gap_fence        = ARGV[9] == '1'
-local scope_digest     = ARGV[10]
+local scope_digest     = ARGV[9]
+local candidate_generation = ARGV[10]
+local logical_request_id = ARGV[11]
 
 local parts = redis.call('TIME')
 local now_ms = tonumber(parts[1]) * 1000 + math.floor(tonumber(parts[2]) / 1000)
@@ -226,13 +229,6 @@ local expires_ms = capture_ms + lifetime_ms
 if expires_ms <= now_ms then
   -- An already-expired capture never consumes capacity.
   return cjson.encode({state='rejected', reason='snapshot_expired'})
-end
-
--- Replay a process-local gap fence before admitting. A known intervening
--- request with an unavailable snapshot must fence continuity; it is written
--- with the same absolute expiry as this candidate.
-if gap_fence then
-  redis.call('SET', fence_key, '1', 'PXAT', expires_ms)
 end
 
 if redis.call('EXISTS', fence_key) == 1 then
@@ -254,12 +250,15 @@ if base_raw then
   end
 end
 
--- One logical owner/candidate per session. A replay from the same owner
--- replaces only its own candidate; any other live candidate is an explicit
--- ambiguous outcome, never a win.
-local existing_owner = redis.call('GET', owner_key)
-if redis.call('EXISTS', cand_key) == 1 and not existing_owner then
-  return cjson.encode({state='ambiguous', reason='overlapping_candidates'})
+-- One logical owner/candidate per session. Physical retries in the same
+-- logical request may replace the candidate, but another logical request is
+-- an overlap and cannot guess ordering.
+local existing_candidate = redis.call('GET', cand_key)
+if existing_candidate then
+  local candidate_ok, candidate = pcall(cjson.decode, existing_candidate)
+  if not candidate_ok or candidate['logical'] ~= logical_request_id then
+    return cjson.encode({state='ambiguous', reason='overlapping_candidates'})
+  end
 end
 
 -- Shared cap across workers and key epochs. The sorted set holds every live
@@ -273,10 +272,13 @@ if redis.call('ZSCORE', cap_key, scope_digest) == false then
     return cjson.encode({state='capacity', reason='capacity_exhausted'})
   end
 else
-  -- Extend only the index entry to this candidate's own absolute expiry so
-  -- the member is not pruned while a later key is still live. This never
-  -- touches any payload expiry.
-  redis.call('ZADD', cap_key, expires_ms, scope_digest, 'XX')
+  -- Never shorten an entry while an older baseline/fence is still live.
+  local current_score = tonumber(redis.call('ZSCORE', cap_key, scope_digest)) or 0
+  local cap_expires_ms = expires_ms
+  if current_score > cap_expires_ms then
+    cap_expires_ms = current_score
+  end
+  redis.call('ZADD', cap_key, 'XX', cap_expires_ms, scope_digest)
 end
 
 redis.call('SET', cand_key, candidate_json, 'PXAT', expires_ms)
@@ -289,7 +291,9 @@ redis.call(
     key_epoch=key_epoch,
     encoding_version=encoding_version,
     capture_ms=tostring(capture_ms),
-    base_generation=base_generation
+    base_generation=base_generation,
+    candidate_generation=candidate_generation,
+    logical_request_id=logical_request_id
   }),
   'PXAT', expires_ms
 )
@@ -300,7 +304,8 @@ _PROMOTE_LUA = r"""
 local owner_key = KEYS[1]
 local base_key  = KEYS[2]
 local cand_key  = KEYS[3]
-local cap_key   = KEYS[4]
+local fence_key = KEYS[4]
+local cap_key   = KEYS[5]
 
 local generation       = ARGV[1]
 local encoding_version = ARGV[2]
@@ -312,6 +317,21 @@ local scope_digest     = ARGV[7]
 
 local parts = redis.call('TIME')
 local now_ms = tonumber(parts[1]) * 1000 + math.floor(tonumber(parts[2]) / 1000)
+
+local function reconcile_capacity()
+  local max_expiry = 0
+  for _, key in ipairs({base_key, cand_key, fence_key}) do
+    local ttl = redis.call('PTTL', key)
+    if ttl > 0 and now_ms + ttl > max_expiry then
+      max_expiry = now_ms + ttl
+    end
+  end
+  if max_expiry > 0 then
+    redis.call('ZADD', cap_key, max_expiry, scope_digest)
+  else
+    redis.call('ZREM', cap_key, scope_digest)
+  end
+end
 
 local owner_raw = redis.call('GET', owner_key)
 if not owner_raw then
@@ -325,7 +345,7 @@ end
 local cand_raw = redis.call('GET', cand_key)
 if not cand_raw then
   redis.call('DEL', owner_key)
-  redis.call('ZREM', cap_key, scope_digest)
+  reconcile_capacity()
   return cjson.encode({state='expired'})
 end
 if owner['call_id'] ~= call_id or tostring(owner['ordinal']) ~= ordinal then
@@ -335,6 +355,13 @@ if owner['key_epoch'] ~= key_epoch then
   return cjson.encode({state='conflict'})
 end
 if tostring(owner['encoding_version']) ~= encoding_version then
+  return cjson.encode({state='conflict'})
+end
+if owner['candidate_generation'] ~= generation then
+  return cjson.encode({state='conflict'})
+end
+local cand_ok, cand = pcall(cjson.decode, cand_raw)
+if not cand_ok or cand['g'] ~= generation then
   return cjson.encode({state='conflict'})
 end
 
@@ -363,22 +390,55 @@ local expires_ms = capture_ms + lifetime_ms
 if expires_ms <= now_ms then
   redis.call('DEL', cand_key)
   redis.call('DEL', owner_key)
+  reconcile_capacity()
   return cjson.encode({state='expired'})
 end
 
 redis.call('SET', base_key, cand_raw, 'PXAT', expires_ms)
 redis.call('DEL', cand_key)
 redis.call('DEL', owner_key)
+redis.call('ZADD', cap_key, expires_ms, scope_digest)
 return cjson.encode({state='promoted'})
 """
 
 _FENCE_LUA = r"""
-local fence_key = KEYS[1]
-local lifetime_ms = tonumber(ARGV[1])
+local cap_key = KEYS[1]
+local fence_key = KEYS[2]
+local base_key = KEYS[3]
+local cand_key = KEYS[4]
+local capacity = tonumber(ARGV[1])
+local scope_digest = ARGV[2]
+local capture_ms = tonumber(ARGV[3])
+local lifetime_ms = tonumber(ARGV[4])
 local parts = redis.call('TIME')
 local now_ms = tonumber(parts[1]) * 1000 + math.floor(tonumber(parts[2]) / 1000)
-redis.call('SET', fence_key, '1', 'PXAT', now_ms + lifetime_ms)
-return 1
+local expires_ms = capture_ms + lifetime_ms
+if expires_ms <= now_ms then
+  return cjson.encode({state='expired'})
+end
+redis.call('ZREMRANGEBYSCORE', cap_key, '-inf', now_ms)
+if redis.call('ZSCORE', cap_key, scope_digest) == false then
+  redis.call('ZADD', cap_key, expires_ms, scope_digest)
+  if redis.call('ZCARD', cap_key) > capacity then
+    redis.call('ZREM', cap_key, scope_digest)
+    return cjson.encode({state='capacity'})
+  end
+else
+  local current_score = tonumber(redis.call('ZSCORE', cap_key, scope_digest)) or 0
+  local max_expiry = expires_ms
+  for _, key in ipairs({base_key, cand_key}) do
+    local ttl = redis.call('PTTL', key)
+    if ttl > 0 and now_ms + ttl > max_expiry then
+      max_expiry = now_ms + ttl
+    end
+  end
+  if current_score > max_expiry then
+    max_expiry = current_score
+  end
+  redis.call('ZADD', cap_key, 'XX', max_expiry, scope_digest)
+end
+redis.call('SET', fence_key, '1', 'PXAT', expires_ms)
+return cjson.encode({state='fenced'})
 """
 
 _OWNER_DIGEST_LUA = r"""
@@ -484,7 +544,13 @@ def _validate_snapshot_bounds(snapshot: PromptSnapshot) -> ComparisonUnavailable
     return None
 
 
-def _encode_envelope(snapshot: PromptSnapshot) -> str:
+def _encode_envelope(
+    snapshot: PromptSnapshot,
+    *,
+    litellm_call_id: str,
+    ordinal: int,
+    logical_request_id: str,
+) -> str:
     """Encode a snapshot as a compact JSON envelope with a hex snapshot.
 
     ``g`` is the snapshot's own capture time in ms, carried as a string so
@@ -494,26 +560,46 @@ def _encode_envelope(snapshot: PromptSnapshot) -> str:
         {
             "g": str(int(snapshot.captured_at_epoch * 1000)),
             "b": encode_snapshot(snapshot).hex(),
+            "call": litellm_call_id,
+            "ord": ordinal,
+            "logical": logical_request_id,
         },
         separators=(",", ":"),
         sort_keys=True,
     )
 
 
-def _decode_envelope(raw: Any) -> tuple[str | None, PromptSnapshot | None]:
-    """Decode a stored envelope; returns ``(generation, snapshot)``."""
+def _decode_envelope(
+    raw: Any,
+) -> tuple[str | None, PromptSnapshot | None, str | None, int | None]:
+    """Decode a stored envelope and its exact accepted attempt locator."""
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", "replace")
     if not isinstance(raw, str):
-        return None, None
+        return None, None, None, None
     try:
         envelope = json.loads(raw)
         generation = envelope["g"]
-        if not isinstance(generation, str):
-            return None, None
-        return generation, decode_snapshot(bytes.fromhex(envelope["b"]))
+        call_id = envelope["call"]
+        ordinal = envelope["ord"]
+        if (
+            not isinstance(generation, str)
+            or not isinstance(call_id, str)
+            or not call_id
+            or len(call_id) > 128
+            or not isinstance(ordinal, int)
+            or isinstance(ordinal, bool)
+            or ordinal < 1
+        ):
+            return None, None, None, None
+        return (
+            generation,
+            decode_snapshot(bytes.fromhex(envelope["b"])),
+            call_id,
+            ordinal,
+        )
     except Exception:  # noqa: BLE001 - a malformed payload is an explicit gap
-        return None, None
+        return None, None, None, None
 
 
 class RedisPromptCacheCoordinator:
@@ -535,64 +621,37 @@ class RedisPromptCacheCoordinator:
         self._config_loader = config_loader or load_prompt_cache_config
         self._dual_cache_loader = dual_cache_loader or _get_alias_routing_dual_cache
         self._capacity = int(capacity)
-        # Process-local pending gap fences keyed by (scope digest, key ID).
-        # Replayed to Redis inside the next reserve EVAL for the same scope,
-        # so no reserve can land before its fence. No cross-request baseline
-        # is ever cached locally.
-        self._pending_gap_fences: set[tuple[str, str]] = set()
-        self._gap_fence_lock = asyncio.Lock()
 
-    @property
-    def pending_gap_fence_count(self) -> int:
-        """Number of process-local gap fences awaiting replay."""
-        return len(self._pending_gap_fences)
+    async def record_unavailable_gap(
+        self,
+        scope: SessionScope,
+        *,
+        key_config: PromptCacheKeyConfig,
+        observed_at_epoch: float | None = None,
+    ) -> bool:
+        """Atomically record a shared continuity fence for an unavailable request.
 
-    async def record_unavailable_gap(self, scope: SessionScope, *, key_config: PromptCacheKeyConfig) -> None:
-        """Record a continuity fence for a known intervening unavailable request.
-
-        Never writes to Redis directly; the fence is replayed inside the next
-        ``claim`` for the same scope (and by ``flush_gap_fences``).
+        The fence is written immediately to the authoritative Redis namespace;
+        there is no process-local replay or fallback. Its absolute expiry is
+        measured from the unavailable event, not from a later candidate.
         """
         digest = _scope_digest(key_config, scope)
-        async with self._gap_fence_lock:
-            self._pending_gap_fences.add((digest, key_config.key_id))
-
-    async def flush_gap_fences(self) -> int:
-        """Replay pending process-local gap fences to Redis; return count written.
-
-        Failures leave a fence pending for the next retry. Never raises.
-        """
-        if not self._pending_gap_fences:
-            return 0
-        resolution = self._config_loader()
-        if not resolution.enabled or resolution.config is None:
-            return 0
-        key_config = resolution.config
-        try:
-            dual_cache = self._dual_cache_loader()
-            if dual_cache is None:
-                return 0
-            ctx = _resolve_strict_redis(dual_cache)
-        except Exception:  # noqa: BLE001 - never raise into transport
-            return 0
-        written = 0
-        async with self._gap_fence_lock:
-            for digest, key_id in list(self._pending_gap_fences):
-                if key_id != key_config.key_id:
-                    continue
-                fence_key = _key(build_slot_tag(key_config), "fence", digest)
-                try:
-                    await ctx.eval_fn(
-                        _FENCE_LUA,
-                        1,
-                        fence_key,
-                        LIFETIME_MS,
-                    )
-                except Exception:  # noqa: BLE001, S112 - a failed fence stays pending by contract
-                    continue
-                self._pending_gap_fences.discard((digest, key_id))
-                written += 1
-            return written
+        tag = build_slot_tag(key_config)
+        capture_ms = int(
+            (observed_at_epoch if observed_at_epoch is not None else time.time())
+            * 1000
+        )
+        result = await self._run_lua(
+            _FENCE_LUA,
+            [
+                tag + ":cap",
+                _key(tag, "fence", digest),
+                _key(tag, "base", digest),
+                _key(tag, "cand", digest),
+            ],
+            [self._capacity, digest, str(capture_ms), LIFETIME_MS],
+        )
+        return bool(result is not None and result.get("state") == "fenced")
 
     async def _run_lua(self, script: str, keys: list[str], argv: list[Any]) -> dict[str, Any] | None:
         """Resolve the client and run one script; ``None`` means unavailable."""
@@ -617,6 +676,7 @@ class RedisPromptCacheCoordinator:
         *,
         litellm_call_id: str,
         ordinal: int,
+        logical_request_id: str | None = None,
     ) -> BaselineClaim:
         """Atomically reserve the candidate slot and return the live baseline."""
         resolution = self._config_loader()
@@ -636,21 +696,28 @@ class RedisPromptCacheCoordinator:
 
         keys = build_redis_keys(key_config, scope, litellm_call_id=litellm_call_id, ordinal=ordinal)
         digest = _scope_digest(key_config, scope)
-        gap_fence = (digest, key_config.key_id) in self._pending_gap_fences
+        logical_request_id = logical_request_id or litellm_call_id
+        candidate_generation = str(int(snapshot.captured_at_epoch * 1000))
         result = await self._run_lua(
             _RESERVE_LUA,
             [keys.capacity, keys.baseline, keys.candidate, keys.owner, keys.fence],
             [
                 self._capacity,
-                _encode_envelope(snapshot),
+                _encode_envelope(
+                    snapshot,
+                    litellm_call_id=litellm_call_id,
+                    ordinal=ordinal,
+                    logical_request_id=logical_request_id,
+                ),
                 litellm_call_id,
                 str(ordinal),
                 snapshot.key_epoch,
                 str(snapshot.encoding_version),
                 str(int(snapshot.captured_at_epoch * 1000)),
                 LIFETIME_MS,
-                "1" if gap_fence else "0",
                 digest,
+                candidate_generation,
+                logical_request_id,
             ],
         )
         if result is None:
@@ -668,13 +735,18 @@ class RedisPromptCacheCoordinator:
             return _unavailable_claim(ComparisonUnavailableReason.CAPACITY_EXHAUSTED)
         if state != "reserved":
             return _unavailable_claim(ComparisonUnavailableReason.STORE_UNAVAILABLE)
-        if gap_fence:
-            self._pending_gap_fences.discard((digest, key_config.key_id))
         baseline = None
         baseline_generation = None
+        predecessor_litellm_call_id = None
+        predecessor_ordinal = None
         baseline_raw = result.get("baseline")
         if isinstance(baseline_raw, str):
-            baseline_generation, baseline = _decode_envelope(baseline_raw)
+            (
+                baseline_generation,
+                baseline,
+                predecessor_litellm_call_id,
+                predecessor_ordinal,
+            ) = _decode_envelope(baseline_raw)
             if baseline is None:
                 return _unavailable_claim(ComparisonUnavailableReason.ENCODING_MISMATCH)
         comparison = build_comparison(baseline, snapshot)
@@ -682,6 +754,8 @@ class RedisPromptCacheCoordinator:
             state=ClaimState.CLAIMED,
             baseline=baseline,
             baseline_generation=baseline_generation,
+            predecessor_litellm_call_id=predecessor_litellm_call_id,
+            predecessor_ordinal=predecessor_ordinal,
             comparison=comparison,
         )
 
@@ -714,6 +788,7 @@ class RedisPromptCacheCoordinator:
                 owner_key,
                 _key(tag, "base", digest),
                 _key(tag, "cand", digest),
+                _key(tag, "fence", digest),
                 tag + ":cap",
             ],
             [
@@ -739,3 +814,44 @@ class RedisPromptCacheCoordinator:
         if state == "conflict":
             return PromotionResult(state=PromotionState.CONFLICT)
         return PromotionResult(state=PromotionState.UNAVAILABLE)
+
+
+_runtime_coordinator = RedisPromptCacheCoordinator()
+
+
+def get_runtime_coordinator() -> RedisPromptCacheCoordinator:
+    """Return the process-local facade over the authoritative shared store."""
+    return _runtime_coordinator
+
+
+async def promote_postcommit_receipt(receipt: Mapping[str, Any]) -> PromotionResult:
+    """Validate and apply one committed history receipt without retrying."""
+    resolution = load_prompt_cache_config()
+    if not resolution.enabled or resolution.config is None:
+        return PromotionResult(
+            state=PromotionState.UNAVAILABLE,
+            unavailable_reason=(
+                resolution.unavailable_reason
+                or ComparisonUnavailableReason.STORE_UNAVAILABLE
+            ),
+        )
+    ticket = receipt.get("promotion_ticket")
+    call_id = receipt.get("litellm_call_id")
+    ordinal = receipt.get("ordinal")
+    if (
+        not isinstance(ticket, str)
+        or not isinstance(call_id, str)
+        or not isinstance(ordinal, int)
+        or isinstance(ordinal, bool)
+    ):
+        return PromotionResult(state=PromotionState.CONFLICT)
+    try:
+        binding = parse_promotion_ticket(ticket, key_config=resolution.config)
+    except TicketError:
+        return PromotionResult(state=PromotionState.CONFLICT)
+    if binding.litellm_call_id != call_id or binding.ordinal != ordinal:
+        return PromotionResult(state=PromotionState.CONFLICT)
+    return await _runtime_coordinator.promote(
+        ticket,
+        key_config=resolution.config,
+    )

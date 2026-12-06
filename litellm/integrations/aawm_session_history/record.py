@@ -2646,7 +2646,12 @@ async def _persist_session_history_record_with_receipts(
 
 
 async def _persist_session_history_record(record: Dict[str, Any]) -> None:
-    await _persist_session_history_record_with_receipts(record)
+    receipts = await _persist_session_history_record_with_receipts(record)
+    from litellm.integrations.aawm_session_history.postcommit import (
+        _dispatch_session_history_postcommit_receipts,
+    )
+
+    _dispatch_session_history_postcommit_receipts(receipts)
 
 # --- _persist_session_history_records ---
 async def _persist_session_history_records_with_receipts(
@@ -2735,7 +2740,12 @@ async def _persist_session_history_records_with_receipts(
 
 
 async def _persist_session_history_records(records: List[Dict[str, Any]]) -> None:
-    await _persist_session_history_records_with_receipts(records)
+    receipts = await _persist_session_history_records_with_receipts(records)
+    from litellm.integrations.aawm_session_history.postcommit import (
+        _dispatch_session_history_postcommit_receipts,
+    )
+
+    _dispatch_session_history_postcommit_receipts(receipts)
 
 # --- _handle_session_history_success_event ---
 def _handle_session_history_success_event(

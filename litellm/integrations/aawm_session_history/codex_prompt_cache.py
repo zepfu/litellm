@@ -22,6 +22,9 @@ from litellm.integrations.aawm_session_history.sql import (
     CODEX_PROMPT_CACHE_METADATA_KEY,
     CODEX_PROMPT_CACHE_SUPPORTED_VERSION,
 )
+from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
+    PROVIDER_DIAGNOSTIC_VALUES,
+)
 
 __all__ = [
     "CODEX_PROMPT_CACHE_METADATA_KEY",
@@ -66,32 +69,6 @@ USAGE_SOURCE_VALUES = frozenset(
         "response.usage.input_tokens",
         "response.usage.input_tokens_details.cached_tokens",
         "response.usage.prompt_tokens_details.cached_tokens",
-    }
-)
-
-# Native provider diagnostic codes. ``None`` means no native error object was
-# observed; the native producer maps unknown codes to ``other``.
-PROVIDER_DIAGNOSTIC_VALUES = frozenset(
-    {
-        "server_error",
-        "rate_limit_exceeded",
-        "usage_limit_reached",
-        "insufficient_quota",
-        "invalid_prompt",
-        "context_length_exceeded",
-        "model_not_found",
-        "overloaded",
-        "timeout",
-        "content_filter",
-        "safety_rejected",
-        "max_output_tokens",
-        "tool_use_error",
-        "image_generation_error",
-        "computer_use_error",
-        "mcp_error",
-        "cancelled_by_user",
-        "incomplete",
-        "other",
     }
 )
 
@@ -676,7 +653,7 @@ def extract_codex_prompt_cache_receipts(
             receipts.append(
                 {
                     "litellm_call_id": call_id,
-                    "ordinal": raw_key,
+                    "ordinal": attempt.get("ordinal"),
                     "promotion_ticket": ticket,
                 }
             )

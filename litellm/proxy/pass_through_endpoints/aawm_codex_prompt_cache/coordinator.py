@@ -49,6 +49,8 @@ class BaselineClaim:
     state: ClaimState
     baseline: Optional[PromptSnapshot] = None
     baseline_generation: Optional[str] = None
+    predecessor_litellm_call_id: Optional[str] = None
+    predecessor_ordinal: Optional[int] = None
     comparison: Optional[PromptComparison] = None
     unavailable_reason: Optional[ComparisonUnavailableReason] = None
 
@@ -81,6 +83,7 @@ class PromptCacheBaselineCoordinator(Protocol):
         *,
         litellm_call_id: str,
         ordinal: int,
+        logical_request_id: Optional[str] = None,
     ) -> BaselineClaim:
         """Atomically reserve the candidate slot and return the live baseline."""
         ...

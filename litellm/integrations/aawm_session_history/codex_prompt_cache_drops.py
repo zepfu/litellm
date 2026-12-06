@@ -29,6 +29,7 @@ from litellm.integrations.aawm_session_history.writer import (
 from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
     ComparisonRelation,
     ComparisonValidationError,
+    PROVIDER_DIAGNOSTIC_VALUES,
     comparison_from_safe_dict,
 )
 
@@ -40,16 +41,6 @@ CODEX_PROMPT_CACHE_SUPPORTED_VERSION = 1
 DROP_MIN_CURRENT_INPUT_TOKENS_EXCLUSIVE = 100_000
 DROP_MAX_GAP_SECONDS_INCLUSIVE = 10
 
-# Closed provider-diagnostic enum mirrored from the history validator.
-PROVIDER_DIAGNOSTIC_VALUES = frozenset(
-    {
-        "rate_limit_exceeded",
-        "server_error",
-        "context_length_exceeded",
-        "invalid_request",
-        "upstream_timeout",
-    }
-)
 USAGE_STATE_VALUES = frozenset({"absent", "reported", "invalid"})
 TERMINAL_OUTCOME_VALUES = frozenset(
     {
