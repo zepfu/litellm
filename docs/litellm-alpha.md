@@ -95,6 +95,12 @@ in repository root. Dependencies and Docker packaging require an image rebuild
 and container recreation. Credential directory mounts expose atomic credential
 replacements to the running process.
 
+On reload, Watchfiles waits 65 seconds after SIGINT before sending SIGKILL.
+This bounds the stop while accommodating Hypercorn 0.15.0's defaults of three
+seconds for active connections and 60 seconds for lifespan shutdown, plus two
+seconds for process teardown. Watchfiles then retains its one-second SIGKILL
+timeout. Both the Compose command and image default use this deadline.
+
 ## Routing Redis Persistence
 
 The shared alias-routing Redis is owned by the dev Compose file and is not part

@@ -49,6 +49,8 @@ services:
       - /usr/bin/env
       - LITELLM_KIMI_NATIVE_CONTRACT_PATH=/run/aawm/kimi-descriptor/native-contract.json
       - watchfiles
+      - --sigint-timeout
+      - "65"
       - litellm --config /app/litellm-alpha-config.yaml --port 4011 --run_hypercorn
       - /app/litellm
       - /app/enterprise
