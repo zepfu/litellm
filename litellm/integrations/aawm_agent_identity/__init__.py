@@ -362,6 +362,15 @@ from litellm.integrations.aawm_session_history.writer import (  # noqa: F401
     _state,
     _writer_get_secret_str,
 )
+from litellm.integrations.aawm_session_history.postcommit import (  # noqa: F401
+    _SessionHistoryPostcommitDispatcher,
+    _aawm_session_history_postcommit_dispatcher,
+    _close_session_history_postcommit_dispatcher,
+    _configure_session_history_postcommit,
+    _dispatch_session_history_postcommit_receipts,
+    _handle_session_history_postcommit_receipt,
+    _submit_session_history_postcommit_receipts,
+)
 
 
 from litellm.integrations.aawm_session_history import record as _aawm_session_history_record

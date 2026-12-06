@@ -87,6 +87,21 @@ from litellm.integrations.aawm_session_history.runtime import (  # noqa: F401
     _writer_time,
 )
 
+
+def _close_session_history_postcommit_dispatcher() -> None:
+    """Close the D1-802 postcommit dispatcher during writer shutdown.
+
+    Nonblocking and never raises, so the existing shutdown budget is not
+    extended. Late handoffs after this point degrade to telemetry only.
+    """
+    try:
+        from litellm.integrations.aawm_session_history import postcommit
+
+        postcommit._close_session_history_postcommit_dispatcher()
+    except Exception:  # noqa: BLE001, S110 - shutdown close must never raise
+        pass
+
+
 def _build_aawm_dsn_for_session_history() -> Optional[str]:
     host = _identity_host()
     return host._build_aawm_dsn()
@@ -734,6 +749,7 @@ def _shutdown_session_history_worker() -> None:
 
 
 def _close_session_history_worker_resources() -> None:
+    _close_session_history_postcommit_dispatcher()
     with _state("_aawm_session_history_shutdown_lock"):
         worker = _state("_aawm_session_history_worker")
         if worker is not None and not worker.is_alive():

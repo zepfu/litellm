@@ -9,6 +9,7 @@ Owns durable persistence concerns as disjoint modules:
 - `normalize.py` — record normalization chain (trust/sync/quality/latency)
 - `context_window.py` — Anthropic 1M context-window beta classification
 - `record.py` — record builders, shared field derivation, persist entrypoints
+- `postcommit.py` — bounded postcommit promotion dispatcher (D1-802)
 - `sql.py` — DDL/DML constants
 - `identity_selection.py` — ordered first-match selection for scripts
 
@@ -282,6 +283,17 @@ from litellm.integrations.aawm_session_history.record import (  # noqa: F401
     _session_history_transaction,
     _NullSessionHistoryTransaction,
 )
+from litellm.integrations.aawm_session_history.postcommit import (
+    _AAWM_SESSION_HISTORY_POSTCOMMIT_LOG_INTERVAL_SECONDS,
+    _AAWM_SESSION_HISTORY_POSTCOMMIT_QUEUE_CAPACITY,
+    _SessionHistoryPostcommitDispatcher,
+    _aawm_session_history_postcommit_dispatcher,
+    _close_session_history_postcommit_dispatcher,
+    _configure_session_history_postcommit,
+    _dispatch_session_history_postcommit_receipts,
+    _handle_session_history_postcommit_receipt,
+    _submit_session_history_postcommit_receipts,
+)
 
 # Explicit export surface: star-import would drop underscore names.
 __all__ = [
@@ -473,6 +485,15 @@ __all__ = [
     "_handle_session_history_failure_event",
     "_session_history_transaction",
     "_NullSessionHistoryTransaction",
+    "_AAWM_SESSION_HISTORY_POSTCOMMIT_LOG_INTERVAL_SECONDS",
+    "_AAWM_SESSION_HISTORY_POSTCOMMIT_QUEUE_CAPACITY",
+    "_SessionHistoryPostcommitDispatcher",
+    "_aawm_session_history_postcommit_dispatcher",
+    "_close_session_history_postcommit_dispatcher",
+    "_configure_session_history_postcommit",
+    "_dispatch_session_history_postcommit_receipts",
+    "_handle_session_history_postcommit_receipt",
+    "_submit_session_history_postcommit_receipts",
     "_split_spend_log_proxy_server_request",
     "_extract_trace_id_from_spend_log_row",
     "_coerce_nested_session_id",
