@@ -9695,8 +9695,11 @@ async def pass_through_request(  # noqa: PLR0915
             and immutable_openai_binding.endpoint_contract == "codex_responses"
             and immutable_openai_binding.expected_account_hash is not None
         )
+        native_managed_codex_turn_state_route = bool(
+            codex_managed_responses_route and is_native_openai_responses_route
+        )
         codex_turn_scope: CodexTurnScope | None = None
-        if codex_managed_responses_route:
+        if native_managed_codex_turn_state_route:
             # Resolve once from the same parsed body the route uses for its own
             # canonical session identity, and reuse it for apply and record so
             # the two can never disagree about the turn's scope.
@@ -11970,18 +11973,11 @@ async def pass_through_request(  # noqa: PLR0915
                 headers=response.headers,
                 litellm_call_id=litellm_call_id,
             )
-            if codex_managed_responses_route:
-                if is_native_openai_responses_route:
-                    _record_codex_turn_state_on_response_start = _codex_turn_state_response_start_callback(
-                        immutable_openai_binding=immutable_openai_binding,
-                        scope=codex_turn_scope,
-                    )
-                else:
-                    await _record_managed_codex_turn_state(
-                        turn_state=response.headers.get(CODEX_TURN_STATE_HEADER) or "",
-                        immutable_openai_binding=immutable_openai_binding,
-                        scope=codex_turn_scope,
-                    )
+            if native_managed_codex_turn_state_route:
+                _record_codex_turn_state_on_response_start = _codex_turn_state_response_start_callback(
+                    immutable_openai_binding=immutable_openai_binding,
+                    scope=codex_turn_scope,
+                )
             if is_native_openai_responses_route:
                 if not native_wire_stream_installed:
                     processed_chunks, wire_trace = wrap_openai_responses_stream(
@@ -12000,7 +11996,7 @@ async def pass_through_request(  # noqa: PLR0915
                         request,
                         wire_trace,
                     )
-                if codex_managed_responses_route:
+                if native_managed_codex_turn_state_route:
                     wire_trace.register_response_start_callback(_record_codex_turn_state_on_response_start)
                 if (
                     stream_bookkeeping_state is not None
@@ -12412,13 +12408,6 @@ async def pass_through_request(  # noqa: PLR0915
                 dict(response.headers)
             ),
         )
-        if codex_managed_responses_route and not is_native_openai_responses_route:
-            await _record_managed_codex_turn_state(
-                turn_state=response.headers.get(CODEX_TURN_STATE_HEADER) or "",
-                immutable_openai_binding=immutable_openai_binding,
-                scope=codex_turn_scope,
-            )
-
         if _is_streaming_response(response) is True:
             wire_trace = (
                 OpenAIResponsesWireTrace()
@@ -12642,7 +12631,7 @@ async def pass_through_request(  # noqa: PLR0915
                     wire_trace.register_post_finalization_callback(
                         _run_post_delivery_bookkeeping
                     )
-                if codex_managed_responses_route:
+                if native_managed_codex_turn_state_route:
                     wire_trace.register_response_start_callback(
                         _codex_turn_state_response_start_callback(
                             immutable_openai_binding=immutable_openai_binding,
@@ -13088,7 +13077,7 @@ async def pass_through_request(  # noqa: PLR0915
             wire_trace.register_post_finalization_callback(
                 _on_native_wire_delivered
             )
-            if codex_managed_responses_route:
+            if native_managed_codex_turn_state_route:
                 wire_trace.register_response_start_callback(
                     _codex_turn_state_response_start_callback(
                         immutable_openai_binding=immutable_openai_binding,

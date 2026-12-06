@@ -176,7 +176,7 @@ exclude raw reasoning, tool names, arguments, user payloads and credentials.
 Stock Codex captures the `x-codex-turn-state` response header once per turn
 and replays that exact value on every later request in the turn. Managed Codex
 OAuth (`forward_headers: false`) builds its own header set, so it drops that
-replay. The managed route restores it: when the inbound request carries
+replay. The native managed route restores it: when the inbound request carries
 `x-codex-turn-state` together with `x-codex-turn-metadata`, the proxy forwards
 the value unchanged only if the provider issued that exact value to the same
 authenticated caller, canonical session, turn, account, and lane. The header

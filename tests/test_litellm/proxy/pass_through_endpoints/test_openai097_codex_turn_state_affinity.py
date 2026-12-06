@@ -150,6 +150,7 @@ async def _send(
     request: Request,
     response_headers: dict[str, str],
     captured: list[httpx.Request],
+    target: str = _TARGET,
     body: dict[str, Any] | None = None,
     response_status: str = "completed",
     stream: bool = False,
@@ -174,7 +175,7 @@ async def _send(
         ).encode("utf-8")
     upstream_request = httpx.Request(
         "POST",
-        _TARGET,
+        target,
         headers=_MANAGED_HEADERS,
         json=body,
     )
@@ -239,7 +240,7 @@ async def _send(
         ):
             response_to_return = await pte.pass_through_request(
                 request=request,
-                target=_TARGET,
+                target=target,
                 custom_headers=dict(_MANAGED_HEADERS),
                 user_api_key_dict=_caller(),
                 custom_body=body,
@@ -553,6 +554,31 @@ async def test_body_thread_id_provides_the_turn_session_scope(_fresh_turn_state)
         body=body,
     )
     assert len(_fresh_turn_state) == 1
+
+
+@pytest.mark.asyncio
+async def test_non_native_managed_subdomain_does_not_authorize_turn_state(
+    _fresh_turn_state,
+) -> None:
+    """Only the selected native wire response can authorize replay."""
+
+    captured: list[httpx.Request] = []
+    target = "https://edge.chatgpt.com/backend-api/codex/responses"
+    await _send(
+        request=_request(turn_id="turn-1"),
+        response_headers={"x-codex-turn-state": "ts-1"},
+        captured=captured,
+        target=target,
+    )
+    assert _fresh_turn_state == {}
+
+    await _send(
+        request=_request(turn_id="turn-1", turn_state="ts-1"),
+        response_headers={},
+        captured=captured,
+        target=target,
+    )
+    assert _sent_turn_state(captured[1]) is None
 
 
 def _asgi_scope() -> dict[str, Any]:

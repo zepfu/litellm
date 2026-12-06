@@ -2,9 +2,9 @@
 
 Stock Codex captures the provider-issued ``x-codex-turn-state`` response
 header once per turn and replays that exact value on every later request in
-the turn to keep the provider's same-turn affinity. Managed OAuth routes
-build their own header set, which dropped the replay. This module restores
-it by forwarding the client's replay unchanged.
+the turn to keep the provider's same-turn affinity. Native managed OAuth
+routes build their own header set, which dropped the replay. This module
+restores it by forwarding the client's replay unchanged.
 
 The issued value's SHA-256 digest is part of the durable key, so the first
 value Codex keeps stays valid for the whole turn even when a later response
