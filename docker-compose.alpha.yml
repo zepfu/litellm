@@ -45,7 +45,7 @@ services:
     env_file:
       - .env.alpha-openrouter
       - compose.alpha.log-gates.env
-      - path: .analysis/runtime/litellm-alpha/codex-prompt-cache.env
+      - path: .analysis/codex-prompt-cache-alpha.env
         required: false
     command:
       - /usr/bin/env

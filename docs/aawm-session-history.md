@@ -504,7 +504,7 @@ Appends and truncations report the first differing index and use
 `end_of_input` for the side that ended there.
 
 Alpha reads producer settings from the optional
-`.analysis/runtime/litellm-alpha/codex-prompt-cache.env` file. Keep it
+`.analysis/codex-prompt-cache-alpha.env` file. Keep it
 owner-readable only and use a dedicated namespace and a stable, managed
 32-byte Base64 key. Recreate only the alpha container to load changes to this
 file. Redis expires active baselines after 30 minutes. Its existing AOF can
