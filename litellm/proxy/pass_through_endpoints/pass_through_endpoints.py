@@ -344,6 +344,15 @@ from .aawm_adapter_runtime.codex_prompt_cache_native import (
     record_native_response_headers,
     seal_prompt_cache_attempt,
 )
+from .aawm_adapter_runtime.codex_prompt_cache_transport import (
+    ensure_logical_prompt_cache_context,
+    freeze_prompt_cache_attempt,
+    mark_prompt_cache_undispatched,
+    mark_prompt_cache_request_aborted,
+    observe_prompt_cache_final_send,
+    record_prompt_cache_transport_outcome,
+    record_prompt_cache_turn_state,
+)
 from .aawm_alias_routing.durable import get_aawm_alias_routing_state_namespace
 from .aawm_alias_routing.codex_turn_state import (
     CODEX_TURN_STATE_HEADER,
@@ -7885,7 +7894,7 @@ async def _apply_managed_codex_turn_state(
     headers: dict[str, str],
     immutable_openai_binding: _OpenAIEgressBinding,
     scope: CodexTurnScope | None,
-) -> None:
+) -> tuple[bool, bool]:
     """Restore the client's same-turn ``x-codex-turn-state`` replay.
 
     Managed OAuth drops every inbound header. Stock Codex replays the exact
@@ -7898,6 +7907,10 @@ async def _apply_managed_codex_turn_state(
     ``scope`` is the route's resolved turn scope. A ``None`` scope means no
     authenticated caller, no turn metadata, or no resolvable session, and
     the replay fails closed.
+
+    Returns ``(received, verified)`` stage facts for the prompt-cache
+    diagnostic.  Receipt and verification are separate: an absent header is
+    never verified, and a present but unverified header is received only.
     """
 
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_turn_state import (
@@ -7909,14 +7922,16 @@ async def _apply_managed_codex_turn_state(
     request_headers = _safe_get_request_headers(request)
     turn_state = request_codex_turn_state_header(request_headers)
     if turn_state is None or scope is None:
-        return
-    if await is_verified_codex_turn_state(
+        return (turn_state is not None, False)
+    verified = await is_verified_codex_turn_state(
         scope=scope,
         account_hash=immutable_openai_binding.expected_account_hash or "",
         lane_key=immutable_openai_binding.expected_lane_key or "",
         turn_state=turn_state,
-    ):
+    )
+    if verified:
         headers[CODEX_TURN_STATE_HEADER] = turn_state
+    return (True, verified is True)
 
 
 def _strip_managed_codex_turn_state(headers: dict[str, str]) -> None:
@@ -9740,6 +9755,24 @@ async def pass_through_request(  # noqa: PLR0915
             # re-add a value after durable verification below.
             _strip_managed_codex_turn_state(headers)
         if native_managed_codex_turn_state_route:
+            # D1-802: freeze the logical prompt-cache identity at native
+            # Responses ingress, before candidate selection or retry waits.
+            # The first participating history call ID survives alias
+            # re-entry, where claim_request_call_id may mint a new row ID.
+            # The environment and canonical session scope freeze with it.
+            _prompt_cache_canonical_session_id = _session_affinity_mod().resolve_canonical_session_identity(
+                request,
+                _parsed_body if isinstance(_parsed_body, Mapping) else None,
+            )
+            ensure_logical_prompt_cache_context(
+                request,
+                litellm_call_id=litellm_call_id,
+                canonical_session_id=(
+                    _prompt_cache_canonical_session_id
+                    if isinstance(_prompt_cache_canonical_session_id, str)
+                    else None
+                ),
+            )
             # Resolve once from the same parsed body the route uses for its own
             # canonical session identity, and reuse it for apply and record so
             # the two can never disagree about the turn's scope.
@@ -9748,11 +9781,16 @@ async def pass_through_request(  # noqa: PLR0915
                 request_body=(_parsed_body if isinstance(_parsed_body, Mapping) else None),
                 user_api_key_dict=user_api_key_dict,
             )
-            await _apply_managed_codex_turn_state(
+            turn_state_received, turn_state_verified = await _apply_managed_codex_turn_state(
                 request=request,
                 headers=headers,
                 immutable_openai_binding=immutable_openai_binding,
                 scope=codex_turn_scope,
+            )
+            record_prompt_cache_turn_state(
+                request,
+                received=turn_state_received,
+                verified=turn_state_verified,
             )
         if openai_bound_egress:
             if egress_credential_family is None:
@@ -11245,6 +11283,23 @@ async def pass_through_request(  # noqa: PLR0915
                     ledger_calls_before=ledger_calls_before,
                 )
                 if openai_call_ledger is not None:
+                    # D1-802: a capacity-retry reservation's causal parent is
+                    # the authorized prior ordinal.  Read it before reserve()
+                    # consumes the one-use authorization; never infer it from
+                    # ordinal - 1, row order, or chronology.
+                    _capacity_retry_authorization = openai_call_ledger.snapshot().get(
+                        "capacity_retry_authorization"
+                    )
+                    _capacity_retry_prior_ordinal = (
+                        _capacity_retry_authorization.get("prior_ordinal")
+                        if isinstance(_capacity_retry_authorization, Mapping)
+                        else None
+                    )
+                    if (
+                        not isinstance(_capacity_retry_prior_ordinal, int)
+                        or isinstance(_capacity_retry_prior_ordinal, bool)
+                    ):
+                        _capacity_retry_prior_ordinal = None
                     reservation = openai_call_ledger.reserve(
                         target=prepared_request.url,
                         reason=reason or "passthrough_provider_request",
@@ -11258,6 +11313,23 @@ async def pass_through_request(  # noqa: PLR0915
                         request,
                         reservation=reservation,
                         metadata=passthrough_metadata,
+                    )
+                    freeze_prompt_cache_attempt(
+                        request,
+                        reservation=reservation,
+                        litellm_call_id=litellm_call_id,
+                        prepared_model=serialized_model,
+                        account_label=(
+                            selected_openai_account_context.get("account_label")
+                            if isinstance(selected_openai_account_context, Mapping)
+                            else None
+                        ),
+                        account_hash=(
+                            selected_openai_account_context.get("account_hash")
+                            if isinstance(selected_openai_account_context, Mapping)
+                            else None
+                        ),
+                        capacity_retry_prior_ordinal=_capacity_retry_prior_ordinal,
                     )
                     _record_openai_final_send_binding_observation(
                         request=request,
@@ -11336,6 +11408,13 @@ async def pass_through_request(  # noqa: PLR0915
                                 "provider_returned": False,
                             },
                         )
+                        # The synthetic response never entered transport
+                        # invocation; the reservation stays undispatched.
+                        mark_prompt_cache_undispatched(
+                            request,
+                            reservation=reservation,
+                            reason="synthetic",
+                        )
                         seal_prompt_cache_attempt(
                             request,
                             ordinal=reservation.ordinal,
@@ -11379,6 +11458,11 @@ async def pass_through_request(  # noqa: PLR0915
                             ),
                         )
                     ensure_precommit_send_active()
+                    observe_prompt_cache_final_send(
+                        request,
+                        reservation=reservation,
+                        prepared_request=prepared_request,
+                    )
                     try:
                         response = await wait_for(
                             "upstream_response",
@@ -11401,6 +11485,11 @@ async def pass_through_request(  # noqa: PLR0915
                         raise
                     try:
                         register_active_upstream_response(request, response)
+                        record_prompt_cache_transport_outcome(
+                            request,
+                            reservation=reservation,
+                            outcome="response_returned",
+                        )
                         record_native_response_headers(
                             request,
                             response=response,
@@ -11426,6 +11515,11 @@ async def pass_through_request(  # noqa: PLR0915
                         await _retire_openai_precommit_response(response)
                         raise
                 except (httpx.ConnectError, httpx.ConnectTimeout):
+                    record_prompt_cache_transport_outcome(
+                        request,
+                        reservation=reservation,
+                        outcome="connection_error",
+                    )
                     seal_prompt_cache_attempt(
                         request,
                         ordinal=reservation.ordinal,
@@ -13189,8 +13283,10 @@ async def pass_through_request(  # noqa: PLR0915
     except asyncio.CancelledError:
         if operational_request_token is not None:
             _operational_passthrough_request.reset(operational_request_token)
-        # Still-reserved attempts never entered transport; attempts already
-        # dispatched keep their native evidence and seal as cancelled.
+        # D1-802: the request-wide handler is the only one covering the
+        # reservation -> dispatch window.  Still-reserved attempts never
+        # entered transport; already-dispatched attempts are untouched.
+        mark_prompt_cache_request_aborted(request)
         _seal_current_prompt_cache_attempt(request, "cancelled")
         try:
             await _aawm_session_owner_on_upstream_result(
@@ -13210,6 +13306,7 @@ async def pass_through_request(  # noqa: PLR0915
     except Exception as e:
         if operational_request_token is not None:
             _operational_passthrough_request.reset(operational_request_token)
+        mark_prompt_cache_request_aborted(request)
         _seal_current_prompt_cache_attempt(request, "failed")
         if deferred_success_holder is not None:
             await deferred_success_holder.finalize_failure()
