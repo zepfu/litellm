@@ -872,6 +872,9 @@ async def _user_api_key_auth_builder(  # noqa: PLR0915
             elif isinstance(response, UserAPIKeyAuth):
                 return response
         if master_key is None:
+            # A permissive proxy may echo an inbound bearer in its auth
+            # object. It cannot serve as an authenticated cache principal.
+            request.state.aawm_prompt_cache_auth_unverified = True
             if isinstance(api_key, str):
                 return UserAPIKeyAuth(
                     api_key=api_key,

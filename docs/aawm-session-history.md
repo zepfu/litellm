@@ -510,6 +510,10 @@ owner-readable only and use a dedicated namespace and a stable, managed
 file. Redis expires active baselines after 30 minutes. Its existing AOF can
 retain older fingerprint records until rewrite.
 
+A caller on a proxy without authentication can produce attempt telemetry.
+Its comparison reports `auth_scope_unavailable` and creates no Redis
+baseline.
+
 `exclusions` names conflicted current/predecessor attempts and rows that fail
 the predicate on re-validation, each with a reason; they are never silently
 dropped. `truncated` true means `--limit` was reached and older drops may

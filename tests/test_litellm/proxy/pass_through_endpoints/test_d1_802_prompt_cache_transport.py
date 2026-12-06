@@ -326,6 +326,44 @@ async def test_turn_state_stages_are_separate_facts(
 
 
 @pytest.mark.asyncio
+async def test_permissive_proxy_bearer_cannot_create_a_comparison_baseline(
+    monkeypatch: pytest.MonkeyPatch, _fresh_turn_state
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import _user_api_key_auth_builder
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_runtime,
+    )
+
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setenv("AAWM_CODEX_PROMPT_CACHE_ENVIRONMENT", "litellm-alpha")
+    monkeypatch.setenv("AAWM_CODEX_PROMPT_CACHE_KEY_ID", "test-key")
+    monkeypatch.setenv("AAWM_CODEX_PROMPT_CACHE_NAMESPACE", "test-namespace")
+    monkeypatch.setenv("AAWM_CODEX_PROMPT_CACHE_KEY_B64", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    coordinator = MagicMock()
+    monkeypatch.setattr(codex_prompt_cache_runtime, "get_runtime_coordinator", coordinator)
+    request = _request(turn_id="turn-unverified")
+    body = {"model": _ACCOUNT["model"], "input": [{"type": "message", "role": "user", "content": "ok"}]}
+
+    caller = await _user_api_key_auth_builder(
+        request=request,
+        api_key="Bearer unverified-key",
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data=body,
+    )
+    assert caller.api_key
+    await _send(request=request, response_headers={}, captured=[], body=body, caller=caller)
+
+    attempt = transport.get_prompt_cache_attempt(request, 1)
+    assert attempt is not None
+    assert attempt.to_safe_mapping()["comparison"]["unavailable_reason"] == "auth_scope_unavailable"
+    coordinator.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_capacity_retry_parent_resolves_through_prior_ordinal() -> None:
     request = _off_route_request()
     transport.ensure_logical_prompt_cache_context(

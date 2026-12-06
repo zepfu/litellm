@@ -11471,6 +11471,11 @@ async def pass_through_request(  # noqa: PLR0915
                         _prompt_cache_principal = (
                             codex_turn_scope.caller_scope
                             if codex_turn_scope is not None
+                                and not getattr(
+                                    request.state,
+                                    "aawm_prompt_cache_auth_unverified",
+                                    False,
+                                )
                             else None
                         )
                         _prompt_cache_tenant = next(

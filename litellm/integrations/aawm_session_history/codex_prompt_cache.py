@@ -87,6 +87,7 @@ COMPARISON_UNAVAILABLE_REASON_VALUES = frozenset(
         "snapshot_expired",
         "snapshot_unbuildable",
         "key_unavailable",
+        "auth_scope_unavailable",
     }
 )
 _COMPARISON_REASON_BY_AVAILABILITY: dict[str, frozenset] = {
@@ -101,6 +102,7 @@ _COMPARISON_REASON_BY_AVAILABILITY: dict[str, frozenset] = {
             "snapshot_expired",
             "snapshot_unbuildable",
             "key_unavailable",
+            "auth_scope_unavailable",
         }
     ),
 }

@@ -108,6 +108,7 @@ class ComparisonUnavailableReason(str, Enum):
     SNAPSHOT_EXPIRED = "snapshot_expired"
     SNAPSHOT_UNBUILDABLE = "snapshot_unbuildable"
     KEY_UNAVAILABLE = "key_unavailable"
+    AUTH_SCOPE_UNAVAILABLE = "auth_scope_unavailable"
 
 
 COMPARISON_UNAVAILABLE_REASONS: frozenset[str] = frozenset(reason.value for reason in ComparisonUnavailableReason)
@@ -361,6 +362,7 @@ _REASON_BY_AVAILABILITY: dict[ComparisonAvailability, frozenset[ComparisonUnavai
             ComparisonUnavailableReason.SNAPSHOT_EXPIRED,
             ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE,
             ComparisonUnavailableReason.KEY_UNAVAILABLE,
+            ComparisonUnavailableReason.AUTH_SCOPE_UNAVAILABLE,
         }
     ),
 }

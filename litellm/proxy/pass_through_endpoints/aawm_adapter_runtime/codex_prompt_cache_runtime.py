@@ -112,7 +112,9 @@ async def prepare_prompt_cache_attempt(
         tenant = _scope_part(tenant_scope)
         principal = _scope_part(principal_scope)
         session_id = _scope_part(canonical_session_id)
-        if tenant is None or principal is None or session_id is None:
+        if principal is None:
+            return _cold(ComparisonUnavailableReason.AUTH_SCOPE_UNAVAILABLE)
+        if tenant is None or session_id is None:
             return _cold(ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE)
 
         scope = SessionScope(
