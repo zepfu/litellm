@@ -506,11 +506,6 @@ async def test_wire_disposition_seals_before_terminal_metadata_publication(
     metadata: dict[str, Any] = {}
 
     async def publish_after_seal(disposition: Any, *_: Any) -> None:
-        native.seal_prompt_cache_attempt(
-            request=request,
-            ordinal=1,
-            terminal_outcome=disposition.value,
-        )
         native.publish_prompt_cache_attempts(
             request=request,
             metadata=metadata,
@@ -524,6 +519,8 @@ async def test_wire_disposition_seals_before_terminal_metadata_publication(
 
     attempt = metadata["codex_prompt_cache_v1"]["attempts"]["1"]
     assert attempt["terminal_outcome"] == "completed"
+    assert attempt["provider_response_id"] == "resp_abc123"
+    assert attempt["cached_tokens"]["value"] == 0
 
 
 def test_seal_survives_a_faulting_projector_without_failing_delivery(

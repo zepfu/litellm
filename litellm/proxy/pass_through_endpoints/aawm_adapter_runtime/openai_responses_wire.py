@@ -606,7 +606,7 @@ class OpenAIResponsesWireTrace:
             if not isinstance(ordinal, int) or isinstance(ordinal, bool):
                 return
             _seal(
-                request,
+                request=request,
                 ordinal=ordinal,
                 disposition=disposition,
                 projection=self._native_response_projection,
