@@ -7875,11 +7875,6 @@ async def _apply_managed_codex_turn_state(
         request_codex_turn_state_header,
     )
 
-    # Managed egress owns its header set, so drop every client-supplied form
-    # of this header before deciding whether a verified replay may return.
-    for name in list(headers):
-        if str(name).casefold() == CODEX_TURN_STATE_HEADER:
-            del headers[name]
     request_headers = _safe_get_request_headers(request)
     turn_state = request_codex_turn_state_header(request_headers)
     if turn_state is None or scope is None:
@@ -7891,6 +7886,14 @@ async def _apply_managed_codex_turn_state(
         turn_state=turn_state,
     ):
         headers[CODEX_TURN_STATE_HEADER] = turn_state
+
+
+def _strip_managed_codex_turn_state(headers: dict[str, str]) -> None:
+    """Remove direct or materialized ``x-pass-`` state before managed egress."""
+
+    for name in list(headers):
+        if str(name).casefold() == CODEX_TURN_STATE_HEADER:
+            del headers[name]
 
 
 async def _record_managed_codex_turn_state(
@@ -9699,6 +9702,12 @@ async def pass_through_request(  # noqa: PLR0915
             codex_managed_responses_route and is_native_openai_responses_route
         )
         codex_turn_scope: CodexTurnScope | None = None
+        if codex_managed_responses_route:
+            # Generic passthrough handling materializes x-pass-* headers even
+            # when forward_headers is false. Strip all client-owned state on
+            # every managed Codex Responses route; only the native route may
+            # re-add a value after durable verification below.
+            _strip_managed_codex_turn_state(headers)
         if native_managed_codex_turn_state_route:
             # Resolve once from the same parsed body the route uses for its own
             # canonical session identity, and reuse it for apply and record so

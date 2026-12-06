@@ -573,7 +573,11 @@ async def test_non_native_managed_subdomain_does_not_authorize_turn_state(
     assert _fresh_turn_state == {}
 
     await _send(
-        request=_request(turn_id="turn-1", turn_state="ts-1"),
+        request=_request(
+            turn_id="turn-1",
+            turn_state="ts-1",
+            extra_headers=[(b"x-pass-x-codex-turn-state", b"injected")],
+        ),
         response_headers={},
         captured=captured,
         target=target,
