@@ -2766,6 +2766,44 @@ tool arguments, and API secrets must not be placed in these fields. LiteLLM does
 not infer `worker_context_exhaustion_success` or `worker_context_exhaustion_completed`
 from a non-empty assistant completion when the orchestrator supplied `false`.
 
+## Codex Prompt-Cache Attempt Diagnostics (D1-802)
+
+Native Codex OAuth requests attach sealed per-attempt prompt-cache diagnostics
+under `session_history.metadata.codex_prompt_cache_v1`. The namespace carries a
+closed header (`version`, `logical_request_id`, `followup_started_at_utc`,
+`canonical_session_id`, `environment`, `predecessor`) and `attempts`, keyed by
+the positive integer ordinal. Each attempt is a closed object: ordinal,
+`litellm_call_id`, retry parent, state, terminal outcome, dispatch and terminal
+timestamps, account label/hash, model, follow-up flag, upstream request and
+response identifiers, token usage, provider diagnostic, a prompt comparison, and
+an opaque `promotion_ticket`.
+
+The write-side gate in `codex_prompt_cache.py` validates the namespace before
+the payload is built. Unknown keys, non-v1 versions, mismatched call IDs or
+ordinals, malformed timestamps, out-of-enum values, and open comparison shapes
+are rejected. A rejected namespace is removed from that record's metadata; every
+other metadata key still persists. The gate accepts no prompt content,
+fingerprints, `prompt_cache_key`, credentials, or `turn_state`.
+
+Ordinary metadata merges shallowly (`stored || incoming`), so the insert carves
+this namespace out and rebuilds it under the same `ON CONFLICT` row lock:
+
+- Distinct ordinals from both sides are preserved.
+- An identical replay of an existing ordinal changes nothing.
+- A contradictory replay keeps the first sealed payload and sets a sticky
+  `conflicts[ordinal] = true`; the contradicting payload is discarded.
+- An incoming record without D1 data cannot erase stored attempts or conflicts.
+
+Only `version = 1` participates. A stored non-v1 namespace is kept when the
+incoming record has no v1 namespace and replaced when one arrives.
+
+Postcommit promotion receipts are read inside the primary transaction after all
+same-batch upserts, so a later same-batch contradiction suppresses the earlier
+receipt before commit. A receipt exists only for an unconflicted, sealed,
+`completed` attempt carrying a ticket, and is released only after the
+transaction commits. The ticket is opaque: never parse, rewrite, log, or project
+it through query or CLI output.
+
 ## Diagnostic Payload Capture Boundary
 
 Opt-in pass-through diagnostic payload capture writes local JSON artifacts under

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import re
 import sys
 from types import FunctionType
@@ -52,6 +53,12 @@ from litellm.integrations.aawm_session_history.sql import (  # noqa: F401
     _AAWM_CLAUDE_AUTO_REVIEW_PARENT_IDENTITY_SQL,
     _AAWM_TOOL_DEFINITION_SNAPSHOT_METADATA_KEY,
     _SESSION_HISTORY_PREVIOUS_GAP_FIELD,
+    _AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL,
+    CODEX_PROMPT_CACHE_METADATA_KEY,
+)
+from litellm.integrations.aawm_session_history.codex_prompt_cache import (
+    extract_codex_prompt_cache_receipts,
+    sanitized_codex_prompt_cache_metadata,
 )
 
 
@@ -104,8 +111,12 @@ _RECORD_API_NAMES: Tuple[str, ...] = (
     "_persist_rate_limit_observations_best_effort",
     "_persist_provider_error_observations_best_effort",
     "_session_history_transaction",
+    "_record_carries_codex_prompt_cache",
+    "_readback_codex_prompt_cache_receipts",
     "_persist_session_history_record",
+    "_persist_session_history_record_with_receipts",
     "_persist_session_history_records",
+    "_persist_session_history_records_with_receipts",
     "_handle_session_history_success_event",
     "_handle_session_history_failure_event",
     "_NullSessionHistoryTransaction",
@@ -1686,6 +1697,13 @@ def _build_session_history_record(  # noqa: PLR0915
 # --- _build_session_history_db_payload ---
 def _build_session_history_db_payload(record: Dict[str, Any]) -> Tuple[Any, ...]:
     record = _strip_postgres_nul_bytes(_normalize_session_history_record(dict(record)))
+    # A malformed or partial D1 namespace must not reach the protected merge
+    # expression or poison ordinary persistence. Only that one key is removed.
+    metadata = record.get("metadata")
+    if isinstance(metadata, dict) and CODEX_PROMPT_CACHE_METADATA_KEY in metadata:
+        sanitized = sanitized_codex_prompt_cache_metadata(record)
+        if sanitized is not metadata:
+            record["metadata"] = sanitized
     return (
         record.get("litellm_call_id"),
         record.get("session_id"),
@@ -2540,7 +2558,47 @@ def _session_history_transaction(conn: Any) -> Any:
     return _NullSessionHistoryTransaction()
 
 # --- _persist_session_history_record ---
-async def _persist_session_history_record(record: Dict[str, Any]) -> None:
+def _record_carries_codex_prompt_cache(record: Dict[str, Any]) -> bool:
+    metadata = record.get("metadata")
+    return isinstance(metadata, dict) and CODEX_PROMPT_CACHE_METADATA_KEY in metadata
+
+
+async def _readback_codex_prompt_cache_receipts(
+    conn: Any, call_ids: List[Any]
+) -> List[Dict[str, Any]]:
+    """Read final D1 state for ``call_ids`` and derive postcommit receipts.
+
+    Must be awaited inside the primary transaction after all same-batch merges,
+    so a contradiction introduced by a later row in the same batch suppresses
+    its receipt before commit.
+    """
+    d1_call_ids = [call_id for call_id in call_ids if call_id]
+    if not d1_call_ids:
+        return []
+    rows = await conn.fetch(_AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL, d1_call_ids)
+    # The production asyncpg pool installs no ``jsonb`` codec, so the readback
+    # selects the namespace as text; a test double may hand back a mapping.
+    namespaces_by_call_id: Dict[str, Any] = {}
+    for row in rows:
+        namespace = row[1]
+        if isinstance(namespace, (str, bytes, bytearray)):
+            try:
+                namespace = json.loads(namespace)
+            except ValueError:
+                continue
+        namespaces_by_call_id[row[0]] = namespace
+    return extract_codex_prompt_cache_receipts(namespaces_by_call_id)
+
+
+async def _persist_session_history_record_with_receipts(
+    record: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Persist one record and return its postcommit promotion receipts.
+
+    The public single-record entrypoint discards the receipts; the postcommit
+    dispatcher owns them after the transaction exits.
+    """
+    receipts: List[Dict[str, Any]] = []
     pool = await _get_aawm_session_history_pool()
     async with pool.acquire() as conn:
         await _ensure_session_history_schema(conn)
@@ -2570,6 +2628,10 @@ async def _persist_session_history_record(record: Dict[str, Any]) -> None:
                         _AAWM_SESSION_HISTORY_TOOL_ACTIVITY_INSERT_SQL,
                         tool_activity_payloads,
                     )
+                if _record_carries_codex_prompt_cache(record):
+                    receipts.extend(
+                        await _readback_codex_prompt_cache_receipts(conn, [history_payload[0]])
+                    )
 
         await _persist_tool_definition_snapshots_best_effort(conn, history_records)
         await _persist_rate_limit_observations_best_effort(
@@ -2580,12 +2642,26 @@ async def _persist_session_history_record(record: Dict[str, Any]) -> None:
         await _persist_provider_error_observations_best_effort(conn, [record])
         await _persist_alias_routing_audit_best_effort(conn, [record])
         await _persist_codex_review_decisions(conn, [record])
+    return receipts
+
+
+async def _persist_session_history_record(record: Dict[str, Any]) -> None:
+    await _persist_session_history_record_with_receipts(record)
 
 # --- _persist_session_history_records ---
-async def _persist_session_history_records(records: List[Dict[str, Any]]) -> None:
-    if not records:
-        return
+async def _persist_session_history_records_with_receipts(
+    records: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Persist a batch and return its postcommit promotion receipts.
 
+    The readback runs inside the primary transaction after all same-batch
+    merges, so a later same-batch contradiction suppresses the receipt before
+    the commit. The public batch entrypoint discards the receipts.
+    """
+    if not records:
+        return []
+
+    receipts: List[Dict[str, Any]] = []
     pool = await _get_aawm_session_history_pool()
     async with pool.acquire() as conn:
         await _ensure_session_history_schema(conn)
@@ -2601,7 +2677,7 @@ async def _persist_session_history_records(records: List[Dict[str, Any]]) -> Non
                 conn, [_strip_postgres_nul_bytes(record) for record in checkpoints]
             )
         if not records:
-            return
+            return []
 
         history_records = [
             record for record in records if not record.get("_skip_session_history")
@@ -2636,6 +2712,12 @@ async def _persist_session_history_records(records: List[Dict[str, Any]]) -> Non
                         _AAWM_SESSION_HISTORY_TOOL_ACTIVITY_INSERT_SQL,
                         tool_activity_payloads,
                     )
+                if any(_record_carries_codex_prompt_cache(record) for record in history_records):
+                    receipts.extend(
+                        await _readback_codex_prompt_cache_receipts(
+                            conn, [payload[0] for payload in payloads]
+                        )
+                    )
         await _persist_tool_definition_snapshots_best_effort(conn, history_records)
         await _persist_rate_limit_observations_best_effort(
             conn,
@@ -2649,6 +2731,11 @@ async def _persist_session_history_records(records: List[Dict[str, Any]]) -> Non
         )
         await _persist_alias_routing_audit_best_effort(conn, records)
         await _persist_codex_review_decisions(conn, records)
+    return receipts
+
+
+async def _persist_session_history_records(records: List[Dict[str, Any]]) -> None:
+    await _persist_session_history_records_with_receipts(records)
 
 # --- _handle_session_history_success_event ---
 def _handle_session_history_success_event(
@@ -2764,6 +2851,16 @@ def _install_record_functions() -> None:
     # Modules used by record APIs that may not already be identity globals.
     host_globals.setdefault("inspect", inspect)
     host_globals.setdefault("hashlib", hashlib)
+    host_globals.setdefault("json", json)
+    # D1-802 helpers referenced by the rebound payload builder and readback.
+    host_globals.setdefault(
+        "sanitized_codex_prompt_cache_metadata",
+        sanitized_codex_prompt_cache_metadata,
+    )
+    host_globals.setdefault(
+        "extract_codex_prompt_cache_receipts",
+        extract_codex_prompt_cache_receipts,
+    )
     host_globals.setdefault(
         "_AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY",
         _AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY,

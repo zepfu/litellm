@@ -766,7 +766,200 @@ _AAWM_PROVIDER_STATUS_OBSERVATIONS_INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS provider_status_observations_endpoint_time_idx ON public.provider_status_observations (provider, endpoint_key, observed_at DESC)",
     "CREATE INDEX IF NOT EXISTS provider_status_observations_probe_time_idx ON public.provider_status_observations (probe_type, observed_at DESC)",
 )
-_AAWM_SESSION_HISTORY_INSERT_SQL = """
+
+# --- D1-802: native Codex OAuth prompt-cache attempt diagnostics -----------
+#
+# Sealed per-attempt diagnostics live under one server-owned JSONB namespace:
+#
+#   metadata.codex_prompt_cache_v1.attempts[str(ordinal)]   -> sealed attempt
+#   metadata.codex_prompt_cache_v1.conflicts[str(ordinal)]  -> sticky true
+#
+# The generic metadata merge below is a shallow ``stored || incoming`` and
+# would replace the whole namespace with whatever the newest record carried.
+# The D1 namespace is therefore carved out of that generic merge and rebuilt
+# here under the same ``ON CONFLICT`` row lock:
+#
+# * distinct ordinals from both sides are preserved
+# * an equal replay of an existing ordinal changes nothing
+# * a contradictory replay keeps the first sealed payload and sets one sticky
+#   conflict flag; the contradicting payload is discarded
+# * an incoming record without D1 data cannot erase stored D1 attempts/conflicts
+#
+# Only ``version = 1`` namespaces participate. A stored non-v1 namespace is
+# preserved verbatim when the incoming record carries no v1 namespace, and is
+# replaced only when a v1 namespace arrives; an incoming non-v1 namespace
+# never replaces a stored v1 namespace.
+CODEX_PROMPT_CACHE_METADATA_KEY = "codex_prompt_cache_v1"
+CODEX_PROMPT_CACHE_SUPPORTED_VERSION = 1
+_CODEX_PROMPT_CACHE_STORED = "session_history.metadata -> 'codex_prompt_cache_v1'"
+_CODEX_PROMPT_CACHE_INCOMING = "EXCLUDED.metadata -> 'codex_prompt_cache_v1'"
+_CODEX_PROMPT_CACHE_STORED_V1 = (
+    "CASE WHEN (" + _CODEX_PROMPT_CACHE_STORED + " ->> 'version') = '1'"
+    " THEN " + _CODEX_PROMPT_CACHE_STORED + " ELSE NULL END"
+)
+_CODEX_PROMPT_CACHE_INCOMING_V1 = (
+    "CASE WHEN (" + _CODEX_PROMPT_CACHE_INCOMING + " ->> 'version') = '1'"
+    " THEN " + _CODEX_PROMPT_CACHE_INCOMING + " ELSE NULL END"
+)
+
+
+def _codex_prompt_cache_v1_part(side: str, key: str) -> str:
+    return (
+        "CASE WHEN COALESCE(jsonb_typeof(" + side + " -> '" + key + "'), 'null')"
+        " = 'object' THEN " + side + " -> '" + key + "' ELSE '{}'::jsonb END"
+    )
+
+
+_CODEX_PROMPT_CACHE_STORED_ATTEMPTS = _codex_prompt_cache_v1_part(
+    _CODEX_PROMPT_CACHE_STORED_V1, "attempts"
+)
+_CODEX_PROMPT_CACHE_INCOMING_ATTEMPTS = _codex_prompt_cache_v1_part(
+    _CODEX_PROMPT_CACHE_INCOMING_V1, "attempts"
+)
+_CODEX_PROMPT_CACHE_STORED_CONFLICTS = _codex_prompt_cache_v1_part(
+    _CODEX_PROMPT_CACHE_STORED_V1, "conflicts"
+)
+_CODEX_PROMPT_CACHE_INCOMING_CONFLICTS = _codex_prompt_cache_v1_part(
+    _CODEX_PROMPT_CACHE_INCOMING_V1, "conflicts"
+)
+
+# Merge the ``attempts`` objects ordinal by ordinal.
+#
+# ``jsonb_each`` over the union of keys gives every ordinal on either side.
+# For each key, the surviving payload is the stored one whenever one exists
+# (first sealed wins), otherwise the incoming one:
+#
+#   stored present, incoming absent   -> stored payload
+#   stored absent, incoming present   -> incoming payload
+#   both present, equal               -> stored payload (no-op)
+#   both present, different           -> stored payload (contradiction discarded)
+#
+# ``jsonb_object_agg`` rebuilds one object. The outer ``COALESCE`` handles a
+# namespace where neither side carries any ordinal.
+CODEX_PROMPT_CACHE_ATTEMPTS_MERGE_SQL = """
+            COALESCE(
+                (
+                    SELECT jsonb_object_agg(keys.key, COALESCE(stored.value, incoming.value))
+                    FROM (
+                        SELECT key FROM jsonb_each(__STORED_ATTEMPTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__INCOMING_ATTEMPTS__)
+                    ) AS keys
+                    LEFT JOIN jsonb_each(__STORED_ATTEMPTS__) AS stored ON stored.key = keys.key
+                    LEFT JOIN jsonb_each(__INCOMING_ATTEMPTS__) AS incoming ON incoming.key = keys.key
+                ),
+                '{}'::jsonb
+            )
+"""
+
+# Merge the sticky ``conflicts`` objects. A flag is set when either side
+# already carries it, or when this merge itself observes a contradictory
+# payload for the ordinal. A flag is never cleared once set. The key union
+# includes every ordinal on either side so the flag set and attempt set stay
+# aligned, but only ``true`` flags are emitted (no ``false`` noise).
+CODEX_PROMPT_CACHE_CONFLICTS_MERGE_SQL = """
+            COALESCE(
+                (
+                    SELECT jsonb_object_agg(keys.key, 'true'::jsonb)
+                    FROM (
+                        SELECT key FROM jsonb_each(__STORED_CONFLICTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__INCOMING_CONFLICTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__STORED_ATTEMPTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__INCOMING_ATTEMPTS__)
+                    ) AS keys
+                    LEFT JOIN jsonb_each(__STORED_CONFLICTS__) AS stored ON stored.key = keys.key
+                    LEFT JOIN jsonb_each(__INCOMING_CONFLICTS__) AS incoming ON incoming.key = keys.key
+                    LEFT JOIN jsonb_each(__STORED_ATTEMPTS__) AS stored_attempt
+                        ON stored_attempt.key = keys.key
+                    LEFT JOIN jsonb_each(__INCOMING_ATTEMPTS__) AS incoming_attempt
+                        ON incoming_attempt.key = keys.key
+                    WHERE COALESCE((stored.value = 'true'::jsonb), FALSE)
+                       OR COALESCE((incoming.value = 'true'::jsonb), FALSE)
+                       OR (
+                            stored_attempt.value IS NOT NULL
+                            AND incoming_attempt.value IS NOT NULL
+                            AND stored_attempt.value <> incoming_attempt.value
+                       )
+                ),
+                '{}'::jsonb
+            )
+"""
+
+# The D1 namespace after the merge. The scalar/header keys of a v1 namespace
+# (``version``, ``logical_request_id``, ``followup_started_at_utc``,
+# ``canonical_session_id``, ``environment``, ``predecessor``) are merged with
+# the stored namespace winning, so a replay cannot re-identify the logical
+# request. ``attempts``/``conflicts`` come from the protected merges above.
+#
+# When neither side carries a v1 namespace the expression is ``'{}'::jsonb``
+# so the ``||`` below is a no-op. When only a non-v1 namespace exists it is
+# carried through untouched for the legacy reader path.
+CODEX_PROMPT_CACHE_NAMESPACE_MERGE_SQL = """
+    CASE
+        WHEN __STORED_V1__ IS NULL AND __INCOMING_V1__ IS NULL
+            THEN COALESCE(__STORED__, __INCOMING__, '{}'::jsonb)
+        ELSE
+            (
+                COALESCE(__STORED_V1__, '{}'::jsonb)
+                || COALESCE(__INCOMING_V1__, '{}'::jsonb)
+                || jsonb_build_object('attempts', __ATTEMPTS_MERGE__)
+                || CASE
+                    WHEN __CONFLICTS_MERGE__ = '{}'::jsonb THEN '{}'::jsonb
+                    ELSE jsonb_build_object('conflicts', __CONFLICTS_MERGE__)
+                END
+            )
+    END
+"""
+
+
+def _codex_prompt_cache_fill(template: str, **replacements: str) -> str:
+    """Replace ``__NAME__`` sentinels; SQL ``'{}'::jsonb`` literals stay intact."""
+    for name, value in replacements.items():
+        template = template.replace("__" + name.upper() + "__", value)
+    return template
+
+
+CODEX_PROMPT_CACHE_MERGED_METADATA_SQL = (
+    "jsonb_build_object('codex_prompt_cache_v1', "
+    + _codex_prompt_cache_fill(
+        CODEX_PROMPT_CACHE_NAMESPACE_MERGE_SQL,
+        stored=_CODEX_PROMPT_CACHE_STORED,
+        incoming=_CODEX_PROMPT_CACHE_INCOMING,
+        stored_v1=_CODEX_PROMPT_CACHE_STORED_V1,
+        incoming_v1=_CODEX_PROMPT_CACHE_INCOMING_V1,
+        attempts_merge=_codex_prompt_cache_fill(
+            CODEX_PROMPT_CACHE_ATTEMPTS_MERGE_SQL,
+            stored_attempts=_CODEX_PROMPT_CACHE_STORED_ATTEMPTS,
+            incoming_attempts=_CODEX_PROMPT_CACHE_INCOMING_ATTEMPTS,
+        ).strip(),
+        conflicts_merge=_codex_prompt_cache_fill(
+            CODEX_PROMPT_CACHE_CONFLICTS_MERGE_SQL,
+            stored_conflicts=_CODEX_PROMPT_CACHE_STORED_CONFLICTS,
+            incoming_conflicts=_CODEX_PROMPT_CACHE_INCOMING_CONFLICTS,
+            stored_attempts=_CODEX_PROMPT_CACHE_STORED_ATTEMPTS,
+            incoming_attempts=_CODEX_PROMPT_CACHE_INCOMING_ATTEMPTS,
+        ).strip(),
+    ).strip()
+    + ")"
+)
+
+# Read the final authoritative D1 state for the touched rows after all
+# same-batch upserts. Must run inside the primary transaction so a later
+# same-batch contradiction is visible before any receipt is released.
+_AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL = """
+SELECT
+    litellm_call_id,
+    (metadata -> 'codex_prompt_cache_v1')::text
+FROM public.session_history
+WHERE litellm_call_id = ANY($1::text[])
+  AND jsonb_typeof(metadata -> 'codex_prompt_cache_v1') = 'object'
+ORDER BY litellm_call_id
+"""
+
+_AAWM_SESSION_HISTORY_INSERT_SQL_PREFIX = """
 INSERT INTO public.session_history (
     litellm_call_id,
     session_id,
@@ -1379,9 +1572,25 @@ ON CONFLICT (litellm_call_id) DO UPDATE SET
         EXCLUDED.previous_response_to_current_request_ms,
         session_history.previous_response_to_current_request_ms
     ),
-    metadata = COALESCE(session_history.metadata, '{}'::jsonb)
-        || (COALESCE(EXCLUDED.metadata, '{}'::jsonb) - 'wait_accounting')
 """
+
+_AAWM_SESSION_HISTORY_INSERT_TAIL_SQL = """
+    metadata = COALESCE(session_history.metadata, '{}'::jsonb)
+        || (
+            (COALESCE(EXCLUDED.metadata, '{}'::jsonb) - 'wait_accounting')
+            - 'codex_prompt_cache_v1'
+        )
+        || __MERGED_METADATA__
+"""
+
+_AAWM_SESSION_HISTORY_INSERT_SQL = (
+    _AAWM_SESSION_HISTORY_INSERT_SQL_PREFIX
+    + _codex_prompt_cache_fill(
+        _AAWM_SESSION_HISTORY_INSERT_TAIL_SQL,
+        merged_metadata=CODEX_PROMPT_CACHE_MERGED_METADATA_SQL,
+    )
+).strip()
+
 _AAWM_CLAUDE_AUTO_REVIEW_PARENT_IDENTITY_SQL = """
 SELECT
     id,
