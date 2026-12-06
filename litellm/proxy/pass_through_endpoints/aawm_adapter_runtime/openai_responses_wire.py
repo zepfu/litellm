@@ -20,6 +20,7 @@ from typing import (
     Awaitable,
     Callable,
     Dict,
+    Mapping,
     Optional,
 )
 
@@ -150,6 +151,16 @@ class OpenAIResponsesWireTrace:
         compare=False,
     )
     asgi_delivery_complete: bool = False
+    _native_response_projection: Any | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    _native_response_observed_at_utc: str | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def publish_request_commitment(self) -> None:
         request = self._request
@@ -338,6 +349,47 @@ class OpenAIResponsesWireTrace:
         self.state = OpenAIResponsesWireState.HEADERS_STARTED
         self.publish_request_commitment()
 
+    def observe_native_response(
+        self,
+        *,
+        decoded_payload: Any,
+        upstream_response: Any = None,
+    ) -> None:
+        """Capture native terminal evidence exactly once.
+
+        Called at the first recognition of the native terminal, before any
+        policy/synthetic rewrite, so the observation can never be
+        manufactured or replaced by a synthetic terminal, ``[DONE]``, a
+        finalizer, or downstream delivery.  Never raises.
+        """
+
+        if self._native_response_observed_at_utc is not None:
+            return
+        if not isinstance(decoded_payload, Mapping):
+            # Nothing native was decoded (synthetic/local terminal, ``[DONE]``):
+            # no observation time or evidence may be manufactured.
+            return
+        try:
+            from datetime import UTC, datetime
+
+            from .codex_prompt_cache_native import (
+                NativeResponseProjection,
+                project_native_response,
+            )
+
+            observed_at_utc = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            projection = project_native_response(
+                upstream_response=upstream_response,
+                decoded_payload=decoded_payload,
+                observed_at_utc=observed_at_utc,
+            )
+            if not isinstance(projection, NativeResponseProjection):
+                return
+            self._native_response_projection = projection
+            self._native_response_observed_at_utc = observed_at_utc
+        except Exception:  # noqa: BLE001
+            return
+
     async def run_response_start_callback(
         self,
         raw_headers: list[tuple[bytes, bytes]],
@@ -506,6 +558,7 @@ class OpenAIResponsesWireTrace:
             return
         finalization_task = self._finalization_task
         if finalization_task is None:
+            self.seal_prompt_cache_attempt(disposition)
             self.finalization_started = True
             self.disposition = disposition
             self.publish_request_commitment()
@@ -528,6 +581,38 @@ class OpenAIResponsesWireTrace:
             finalization_task = asyncio.create_task(_run_finalization())
             self._finalization_task = finalization_task
         await _await_shielded(finalization_task)
+
+    def seal_prompt_cache_attempt(
+        self,
+        disposition: OpenAIResponsesWireDisposition,
+    ) -> None:
+        """Seal the current reservation's attempt; never raises.
+
+        First-terminal-wins: a duplicate finalization returns the already
+        sealed entry and cannot replace the captured native evidence or
+        observation time.
+        """
+
+        request = self._request
+        if request is None:
+            return
+        try:
+            from .codex_prompt_cache_native import (
+                seal_prompt_cache_attempt as _seal,
+            )
+
+            state = getattr(request, "state", None)
+            ordinal = getattr(state, "aawm_openai_send_ledger_ordinal", None)
+            if not isinstance(ordinal, int) or isinstance(ordinal, bool):
+                return
+            _seal(
+                request,
+                ordinal=ordinal,
+                disposition=disposition,
+                projection=self._native_response_projection,
+            )
+        except Exception:  # noqa: BLE001
+            return
 
 
 WireDispositionCallback = Callable[
@@ -1027,6 +1112,12 @@ class OpenAIResponsesWireCoordinator:
                         allow_response_done=self._allow_response_done,
                     )
                     if disposition is not None:
+                        # Capture native terminal evidence once, before any
+                        # policy/synthetic rewrite of the terminal block.
+                        self.trace.observe_native_response(
+                            decoded_payload=payload,
+                            upstream_response=self._upstream_response,
+                        )
                         self.trace.record_policy_failure_from_payload(payload)
                         if saw_done:
                             self.trace.upstream_done_suppressed += 1

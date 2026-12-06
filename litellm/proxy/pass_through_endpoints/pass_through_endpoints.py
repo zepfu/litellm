@@ -338,6 +338,12 @@ from .aawm_adapter_runtime.provider_call_ledger import (
     responses_effective_provider_tools_allowed,
     clear_active_upstream_response,
 )
+from .aawm_adapter_runtime.codex_prompt_cache_native import (
+    publish_prompt_cache_attempts,
+    record_native_response_body,
+    record_native_response_headers,
+    seal_prompt_cache_attempt,
+)
 from .aawm_alias_routing.durable import get_aawm_alias_routing_state_namespace
 from .aawm_alias_routing.codex_turn_state import (
     CODEX_TURN_STATE_HEADER,
@@ -1762,6 +1768,31 @@ def _ensure_passthrough_metadata(kwargs: Optional[dict]) -> Dict[str, Any]:
         litellm_params["metadata"] = metadata
 
     return metadata
+
+
+def _seal_current_prompt_cache_attempt(
+    request: Request,
+    terminal_outcome: str,
+) -> None:
+    """Seal the request's current reservation ordinal; never raises.
+
+    Sibling closures cannot rely on the ``reservation`` local bound inside
+    ``_send_prepared_openai_request``, so the ordinal published at reservation
+    time is the canonical source here.  No-op off the native ledger route.
+    """
+
+    try:
+        state = getattr(request, "state", None)
+        ordinal = getattr(state, "aawm_openai_send_ledger_ordinal", None)
+        if not isinstance(ordinal, int) or isinstance(ordinal, bool):
+            return
+        seal_prompt_cache_attempt(
+            request,
+            ordinal=ordinal,
+            terminal_outcome=terminal_outcome,
+        )
+    except Exception:  # noqa: BLE001
+        return
 
 
 def _build_openai_raw_retry_ledger_snapshot(
@@ -11305,6 +11336,11 @@ async def pass_through_request(  # noqa: PLR0915
                                 "provider_returned": False,
                             },
                         )
+                        seal_prompt_cache_attempt(
+                            request,
+                            ordinal=reservation.ordinal,
+                            terminal_outcome="synthetic",
+                        )
                         return synthetic_overload_response
                 try:
                     if managed_xai_oauth_request:
@@ -11365,6 +11401,11 @@ async def pass_through_request(  # noqa: PLR0915
                         raise
                     try:
                         register_active_upstream_response(request, response)
+                        record_native_response_headers(
+                            request,
+                            response=response,
+                            ordinal=reservation.ordinal,
+                        )
                         _record_openai_final_send_binding_observation(
                             request=request,
                             metadata=passthrough_metadata,
@@ -11385,6 +11426,11 @@ async def pass_through_request(  # noqa: PLR0915
                         await _retire_openai_precommit_response(response)
                         raise
                 except (httpx.ConnectError, httpx.ConnectTimeout):
+                    seal_prompt_cache_attempt(
+                        request,
+                        ordinal=reservation.ordinal,
+                        terminal_outcome="dispatch_exception",
+                    )
                     _record_openai_final_send_binding_observation(
                         request=request,
                         metadata=passthrough_metadata,
@@ -11680,6 +11726,12 @@ async def pass_through_request(  # noqa: PLR0915
                             codex_managed_route=codex_managed_responses_route,
                         )
                         if pre_commit_failure is not None:
+                            if pre_commit_failure.provider_returned:
+                                record_native_response_body(
+                                    request,
+                                    decoded_payload=pre_commit_failure.error_payload,
+                                )
+                            _seal_current_prompt_cache_attempt(request, "failed")
                             retired_response = raw_response
                             response_retired = (
                                 await _retire_openai_precommit_response(
@@ -12069,7 +12121,7 @@ async def pass_through_request(  # noqa: PLR0915
                     f"{CODEX_SEND_MESSAGE_OUTPUT_GATE_ATTR}_applied",
                     True,
                 )
-            _publish_openai_send_telemetry()
+            publish_prompt_cache_attempts(request=request, metadata=passthrough_metadata)
             if operational_request_token is not None:
                 _operational_passthrough_request.reset(operational_request_token)
                 operational_request_token = None
@@ -12257,6 +12309,12 @@ async def pass_through_request(  # noqa: PLR0915
                         )
                         pre_commit_peeked = True
                         if pre_commit_failure is not None:
+                            if pre_commit_failure.provider_returned:
+                                record_native_response_body(
+                                    request,
+                                    decoded_payload=pre_commit_failure.error_payload,
+                                )
+                            _seal_current_prompt_cache_attempt(request, "failed")
                             retired_response = raw_response
                             response_retired = (
                                 await _retire_openai_precommit_response(
@@ -12352,6 +12410,12 @@ async def pass_through_request(  # noqa: PLR0915
                         )
                     )
                     if pre_commit_failure is not None:
+                        if pre_commit_failure.provider_returned:
+                            record_native_response_body(
+                                request,
+                                decoded_payload=get_response_body(response),
+                            )
+                        _seal_current_prompt_cache_attempt(request, "failed")
                         retired_response = raw_response
                         response_retired = (
                             await _retire_openai_precommit_response(raw_response)
@@ -12703,7 +12767,7 @@ async def pass_through_request(  # noqa: PLR0915
                     f"{CODEX_SEND_MESSAGE_OUTPUT_GATE_ATTR}_applied",
                     True,
                 )
-            _publish_openai_send_telemetry()
+            publish_prompt_cache_attempts(request=request, metadata=passthrough_metadata)
             if operational_request_token is not None:
                 _operational_passthrough_request.reset(operational_request_token)
                 operational_request_token = None
@@ -12820,6 +12884,7 @@ async def pass_through_request(  # noqa: PLR0915
                 ).encode("utf-8")
         provider_response_body = response_body
         # Preserve the provider payload before any output-policy evaluation.
+        record_native_response_body(request, decoded_payload=provider_response_body)
         passthrough_logging_payload["response_body"] = provider_response_body
         output_policy_rejection: Optional[HTTPException] = None
         if isinstance(response_body, dict):
@@ -13002,6 +13067,7 @@ async def pass_through_request(  # noqa: PLR0915
                 exc_info=True,
             )
         _publish_openai_send_telemetry()
+        publish_prompt_cache_attempts(request=request, metadata=passthrough_metadata)
         if is_native_openai_responses_route:
             if output_policy_rejection is not None:
                 disposition = OpenAIResponsesWireDisposition.FAILED
@@ -13123,6 +13189,9 @@ async def pass_through_request(  # noqa: PLR0915
     except asyncio.CancelledError:
         if operational_request_token is not None:
             _operational_passthrough_request.reset(operational_request_token)
+        # Still-reserved attempts never entered transport; attempts already
+        # dispatched keep their native evidence and seal as cancelled.
+        _seal_current_prompt_cache_attempt(request, "cancelled")
         try:
             await _aawm_session_owner_on_upstream_result(
                 request=request,
@@ -13141,6 +13210,7 @@ async def pass_through_request(  # noqa: PLR0915
     except Exception as e:
         if operational_request_token is not None:
             _operational_passthrough_request.reset(operational_request_token)
+        _seal_current_prompt_cache_attempt(request, "failed")
         if deferred_success_holder is not None:
             await deferred_success_holder.finalize_failure()
         _publish_openai_send_telemetry()
