@@ -1,0 +1,244 @@
+"""Consecutive-request cache diagnosis for Kimi and Z.AI adapters."""
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+
+from litellm.integrations.aawm_session_history.adapter_prompt_cache import (
+    compare_adapter_prompt_cache,
+)
+from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
+    PromptCacheKeyConfig,
+    SessionScope,
+)
+
+_SECRET_MARKERS = (
+    "do not persist this prompt",
+    "tool result secret",
+    "cache-key-secret",
+    "session-header-secret",
+)
+
+
+def _usage(cached: int | None, input_tokens: int, *, state: str | None = None) -> dict:
+    if state is None:
+        if cached is None:
+            state = "missing"
+        elif cached == 0:
+            state = "explicit_zero"
+        else:
+            state = "positive"
+    return {
+        "cached_tokens": cached,
+        "cached_tokens_state": state,
+        "input_tokens": input_tokens,
+    }
+
+
+def _pair(**current_overrides) -> dict:
+    prior = {
+        "usage": _usage(80_000, 90_000),
+        "request_order": 1,
+        "request_id": "req-prior",
+        "route": "codex_kimi_chat_completions_adapter",
+        "lane": "kimi",
+        "account_identity": "account-opaque",
+    }
+    current = {
+        "usage": _usage(80_000, 90_000),
+        "request_order": 2,
+        "request_id": "req-current",
+        "route": "codex_kimi_chat_completions_adapter",
+        "lane": "kimi",
+        "account_identity": "account-opaque",
+        "idle_gap_seconds": 1.0,
+        "compaction": False,
+        "immediate_resume": False,
+        "retry": False,
+        "failover": False,
+    }
+    current.update(current_overrides)
+    return compare_adapter_prompt_cache(prior, current)
+
+
+def test_compaction_and_immediate_resume_keep_token_costs_visible() -> None:
+    diagnosis = _pair(
+        compaction=True,
+        immediate_resume=True,
+        usage=_usage(0, 12_000, state="explicit_zero"),
+        request_order=3,
+    )
+    assert diagnosis["compaction"] is True
+    assert diagnosis["immediate_resume"] is True
+    assert diagnosis["request_order"] == 3
+    assert diagnosis["prior_request_order"] == 1
+    assert diagnosis["compaction_tokens_visible"] is True
+    assert diagnosis["uncached_compaction_tokens_hidden"] is False
+    assert diagnosis["token_change"]["current_cached_tokens"] == 0
+    assert diagnosis["token_change"]["current_input_tokens"] == 12_000
+
+
+def test_prompt_growth_is_not_lost_reuse() -> None:
+    diagnosis = compare_adapter_prompt_cache(
+        {"usage": _usage(54_400, 60_000), "request_order": 4},
+        {
+            "usage": _usage(55_296, 82_767),
+            "request_order": 5,
+            "idle_gap_seconds": 2.0,
+        },
+    )
+    change = diagnosis["token_change"]
+    assert diagnosis["classification"] == "prompt_growth"
+    assert change["cached_tokens_fell"] is False
+    assert change["input_grew"] is True
+    assert change["prior_cached_tokens"] == 54_400
+    assert change["current_cached_tokens"] == 55_296
+    assert change["current_input_tokens"] - change["prior_input_tokens"] == 22_767
+    assert diagnosis["rapid_cached_token_loss"] is False
+
+
+def test_idle_cached_token_loss_is_lost_reuse() -> None:
+    diagnosis = _pair(
+        usage=_usage(20_000, 90_000),
+        idle_gap_seconds=30.0,
+    )
+    assert diagnosis["classification"] == "lost_reuse"
+    assert diagnosis["idle_gap_seconds"] == 30.0
+    assert diagnosis["token_change"]["cached_tokens_fell"] is True
+    assert diagnosis["rapid_cached_token_loss"] is False
+
+
+@pytest.mark.parametrize(
+    ("prior_cached", "current_input"),
+    (
+        (96_448, 96_448),
+        (88_256, 88_256),
+    ),
+)
+def test_zai_sub_second_drop_below_100k_input_is_rapid_loss(
+    prior_cached, current_input
+) -> None:
+    diagnosis = compare_adapter_prompt_cache(
+        {
+            "usage": _usage(prior_cached, current_input),
+            "request_order": 8,
+            "route": "codex_zai_coding_plan_chat_completions_adapter",
+            "lane": "zai",
+            "zcode_session_header_present": True,
+        },
+        {
+            "usage": _usage(0, current_input, state="explicit_zero"),
+            "request_order": 9,
+            "idle_gap_seconds": 0.4,
+            "route": "codex_zai_coding_plan_chat_completions_adapter",
+            "lane": "zai",
+            "zcode_session_header_present": True,
+            "zcode_session_header_stable": True,
+        },
+    )
+    assert diagnosis["classification"] == "lost_reuse"
+    assert diagnosis["rapid_cached_token_loss"] is True
+    assert current_input < 100_000
+    assert diagnosis["zcode_session_header_present"] is True
+    assert diagnosis["zcode_session_header_stable"] is True
+
+
+def test_missing_usage_is_unavailable_not_reported_zero() -> None:
+    diagnosis = compare_adapter_prompt_cache(
+        {"usage": _usage(None, 90_000), "request_order": 1},
+        {"usage": _usage(0, 90_000, state="explicit_zero"), "request_order": 2},
+    )
+    assert diagnosis["availability"] == "unavailable"
+    assert diagnosis["unavailable_reason"] == "cached_token_usage_missing"
+    assert diagnosis["classification"] == "unavailable"
+    assert diagnosis["rapid_cached_token_loss"] is False
+
+
+def test_unavailable_prefix_comparison_returns_explicit_marker() -> None:
+    diagnosis = compare_adapter_prompt_cache(
+        {
+            "usage": _usage(10_000, 12_000),
+            "prepared_body": {"input": "not-a-list"},
+            "fingerprint_key_config": PromptCacheKeyConfig(
+                key=b"k" * 32,
+                key_id="key-1",
+                environment="dev",
+                namespace="ns",
+            ),
+            "fingerprint_scope": SessionScope(
+                environment="dev",
+                tenant="tenant",
+                principal="principal",
+                session_id="session",
+            ),
+        },
+        {
+            "usage": _usage(10_000, 12_000),
+            "prepared_body": {"input": [{"type": "message", "role": "user"}]},
+        },
+    )
+    assert diagnosis["prefix_comparison"]["availability"] == "unavailable"
+    assert (
+        diagnosis["prefix_comparison"]["unavailable_reason"]
+        == "snapshot_unbuildable"
+    )
+
+
+def test_prefix_comparison_reuses_keyed_fingerprint_without_raw_content() -> None:
+    key = PromptCacheKeyConfig(
+        key=base64.b64decode("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
+        key_id="epoch-1",
+        environment="dev",
+        namespace="adapter-cache",
+    )
+    scope = SessionScope(
+        environment="dev",
+        tenant="tenant",
+        principal="principal",
+        session_id="session-1",
+    )
+    prior_body = {
+        "model": "kimi-k2",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": "do not persist this prompt",
+            }
+        ],
+        "tools": [{"type": "function", "name": "bash", "result": "tool result secret"}],
+        "prompt_cache_key": "cache-key-secret",
+    }
+    current_body = {
+        **prior_body,
+        "input": [
+            *prior_body["input"],
+            {"type": "message", "role": "user", "content": "next"},
+        ],
+    }
+    diagnosis = compare_adapter_prompt_cache(
+        {
+            "usage": _usage(54_400, 60_000),
+            "prepared_body": prior_body,
+            "fingerprint_key_config": key,
+            "fingerprint_scope": scope,
+            "captured_at_epoch": 1,
+            "zcode_session_header_present": True,
+        },
+        {
+            "usage": _usage(55_296, 82_767),
+            "prepared_body": current_body,
+            "captured_at_epoch": 2,
+            "zcode_session_header_present": True,
+            "zcode_session_header_stable": True,
+            "request_id": "req-2",
+        },
+    )
+    assert diagnosis["prefix_comparison"]["availability"] == "available"
+    assert diagnosis["prefix_comparison"]["relation"] == "appended"
+    rendered = str(diagnosis)
+    for marker in _SECRET_MARKERS:
+        assert marker not in rendered
+    assert "session-header-secret" not in rendered

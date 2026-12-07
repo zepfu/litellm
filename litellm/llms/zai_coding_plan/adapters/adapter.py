@@ -314,6 +314,23 @@ def _restore_codex_agent_message_payloads(
     }
 
 
+def _drop_inbound_prompt_cache_key(
+    responses_api_request: dict[str, Any],
+    completion_kwargs: dict[str, Any],
+    litellm_metadata: dict[str, Any],
+) -> None:
+    """Drop the Codex prompt_cache_key before Z.AI egress.
+
+    Direct chat callers may still pass the key as a chat param. This only
+    removes the Responses-ingress key, and records presence without the value.
+    """
+    inbound_key = responses_api_request.pop("prompt_cache_key", None)
+    completion_kwargs.pop("prompt_cache_key", None)
+    inbound_present = isinstance(inbound_key, str) and bool(inbound_key.strip())
+    litellm_metadata["prompt_cache_key_present_at_ingress"] = inbound_present
+    litellm_metadata["prompt_cache_key_present_on_final_provider_body"] = False
+
+
 def _apply_coding_plan_reasoning_effort(
     *,
     request_body: dict[str, Any],
@@ -388,6 +405,12 @@ async def prepare_codex_zai_coding_plan_adapter_route(
         stream=bool(request_body.get("stream")),
         metadata=litellm_metadata,
     )
+    _drop_inbound_prompt_cache_key(
+        responses_api_request,
+        completion_kwargs,
+        litellm_metadata,
+    )
+    request_body["litellm_metadata"] = litellm_metadata
     completion_kwargs.update(
         {
             "metadata": litellm_metadata,

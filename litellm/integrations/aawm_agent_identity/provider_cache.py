@@ -98,6 +98,13 @@ _PROVIDER_CACHE_TARGET_FAMILIES = {
     "xai",
 }
 
+def _ingress_only_prompt_cache_key_families() -> frozenset:
+    # These egress providers receive a Codex prompt_cache_key and drop it
+    # before the upstream body. An inbound-only key is presence, not an
+    # upstream attempt. Kept as a function so the rebound host globals can
+    # resolve it without a module-level constant.
+    return frozenset({"alibaba_token_plan", "kimi_code", "zai_coding_plan"})
+
 
 def _normalize_provider_cache_family(
     provider: Any,
@@ -105,6 +112,22 @@ def _normalize_provider_cache_family(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     route_family = (metadata or {}).get("passthrough_route_family")
+    if isinstance(route_family, str) and route_family.strip():
+        # Exact Codex/Anthropic ingress routes whose egress is not OpenAI.
+        # Checked before the generic "codex" -> openai rule. Native
+        # openai/codex routes stay openai.
+        adapter_family = {
+            "codex_alibaba_token_plan_chat_completions_adapter": "alibaba_token_plan",
+            "anthropic_alibaba_token_plan_chat_completions_adapter": (
+                "alibaba_token_plan"
+            ),
+            "codex_kimi_chat_completions_adapter": "kimi_code",
+            "anthropic_kimi_chat_completions_adapter": "kimi_code",
+            "codex_zai_coding_plan_chat_completions_adapter": "zai_coding_plan",
+            "anthropic_zai_coding_plan_chat_completions_adapter": "zai_coding_plan",
+        }.get(route_family.strip().lower())
+        if adapter_family is not None:
+            return adapter_family
     if isinstance(route_family, str) and route_family.strip():
         route_family_lower = route_family.lower()
         if "grok" in route_family_lower or "xai" in route_family_lower:
@@ -217,6 +240,44 @@ def _request_contains_prompt_cache_key(payload: Any) -> bool:
     return isinstance(prompt_cache_key, str) and bool(prompt_cache_key.strip())
 
 
+def _optional_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _prompt_cache_key_presence(
+    metadata: Optional[Mapping[str, Any]],
+    request_body: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Record key presence only. Never copy the key value.
+
+    Final-send evidence is ``unknown`` when neither an explicit boolean nor a
+    final provider body is available. An inbound key is not itself evidence
+    that the key left the proxy.
+    """
+    metadata = metadata or {}
+    ingress_present = _optional_bool(
+        metadata.get("prompt_cache_key_present_at_ingress")
+    )
+    if ingress_present is None:
+        ingress_present = _request_contains_prompt_cache_key(request_body)
+
+    final_present = _optional_bool(
+        metadata.get("prompt_cache_key_present_on_final_provider_body")
+    )
+    if final_present is None:
+        final_body = metadata.get("final_provider_request_body")
+        if isinstance(final_body, dict):
+            final_present = _request_contains_prompt_cache_key(final_body)
+        else:
+            final_present = "unknown"
+    return {
+        "prompt_cache_key_present_at_ingress": ingress_present,
+        "prompt_cache_key_present_on_final_provider_body": final_present,
+    }
+
+
 def _openai_style_cached_tokens_source(usage_obj: Any) -> Optional[str]:
     for path, source in (
         (
@@ -261,13 +322,92 @@ def _usage_has_openai_style_cached_tokens_field(usage_obj: Any) -> bool:
     return _openai_style_cached_tokens_source(usage_obj) is not None
 
 
+def _cached_tokens_field_was_present(details: Any) -> Optional[bool]:
+    """Return whether ``cached_tokens`` was reported before zero-fill.
+
+    ``None`` means this object has no pre-normalization evidence. A
+    compatibility zero written by the Responses usage transform is then not
+    treated as a provider-reported zero.
+    """
+    if details is None:
+        return None
+    present = _maybe_get(details, "cached_tokens_field_present")
+    if isinstance(present, bool):
+        return present
+    return None
+
+
+def _cached_token_presence(usage_obj: Any) -> Dict[str, Any]:
+    """Classify cached tokens as positive, explicit zero, or missing.
+
+    Historical usage with no source flag stays ``unknown`` and is not
+    rewritten into a reported zero.
+    """
+    details = _extract_prompt_tokens_details(usage_obj)
+    field_present = _cached_tokens_field_was_present(details)
+    if field_present is False:
+        return {
+            "cached_tokens_state": "missing",
+            "cached_tokens": None,
+        }
+    if field_present is True:
+        value = _safe_int(_maybe_get(details, "cached_tokens"))
+        if value is None:
+            value = _safe_int(_maybe_get(details, "cachedTokens"))
+        if value is None:
+            return {"cached_tokens_state": "missing", "cached_tokens": None}
+        if value > 0:
+            return {"cached_tokens_state": "positive", "cached_tokens": value}
+        return {"cached_tokens_state": "explicit_zero", "cached_tokens": 0}
+    if _openai_style_cached_tokens_source(usage_obj) is None:
+        return {"cached_tokens_state": "unknown", "cached_tokens": None}
+    value = _safe_int(_maybe_get(details, "cached_tokens"))
+    if value is None:
+        value = _safe_int(_maybe_get(details, "cachedTokens"))
+    if value is None:
+        return {"cached_tokens_state": "unknown", "cached_tokens": None}
+    if value > 0:
+        return {"cached_tokens_state": "positive", "cached_tokens": value}
+    return {"cached_tokens_state": "unknown", "cached_tokens": value}
+
+
 def _usage_has_gemini_style_cached_content_field(usage_obj: Any) -> bool:
     return _has_nested_path(usage_obj, "cachedContentTokenCount")
 
 
-def _openai_cache_attempt_source(usage_obj: Any, request_body: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
-    if _request_contains_prompt_cache_key(request_body):
+def _openai_cache_attempt_source(
+    usage_obj: Any,
+    request_body: Optional[Dict[str, Any]],
+    *,
+    provider_family: Optional[str] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Optional[Tuple[str, str]]:
+    """Count a prompt-cache key as an upstream attempt only when it is sent.
+
+    Alibaba, Kimi, and Z.AI adapters drop the inbound Codex key. Presence of
+    that key is recorded separately and must not become
+    ``prompt_cache_key_requested_without_hit``. A native OpenAI request that
+    still sends the key keeps the existing miss reason. Final-send ``unknown``
+    stays an attempt for OpenAI, matching today's request-body behavior.
+    """
+    presence = _prompt_cache_key_presence(metadata, request_body)
+    final_present = presence["prompt_cache_key_present_on_final_provider_body"]
+    ingress_only_family = provider_family in _ingress_only_prompt_cache_key_families()
+    key_counts_as_attempt = False
+    if final_present is True:
+        key_counts_as_attempt = True
+    elif final_present == "unknown" and not ingress_only_family:
+        key_counts_as_attempt = presence["prompt_cache_key_present_at_ingress"] is True
+    if key_counts_as_attempt:
         return "prompt_cache_key_requested_without_hit", "request.prompt_cache_key"
+    presence = _cached_token_presence(usage_obj)
+    if presence["cached_tokens_state"] == "missing":
+        return None
+    if presence["cached_tokens_state"] == "explicit_zero":
+        return (
+            "cached_tokens_reported_zero",
+            "usage.prompt_tokens_details.cached_tokens",
+        )
     cached_tokens_source = _openai_style_cached_tokens_source(usage_obj)
     if cached_tokens_source is not None:
         return "cached_tokens_reported_zero", cached_tokens_source
@@ -347,6 +487,7 @@ def _determine_cache_attempt(
     usage_obj: Any,
     request_body: Optional[Dict[str, Any]],
     state_from_metadata: Optional[ProviderCacheState],
+    metadata: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bool, Optional[str], Optional[str]]:
     """Determine whether provider caching was attempted.
 
@@ -393,8 +534,16 @@ def _determine_cache_attempt(
             attempted = True
             miss_reason = miss_reason or "cached_tokens_reported_zero"
             source = source or "usage.cached_content_token_count"
-    elif provider_family == "openai":
-        openai_cache_attempt_source = _openai_cache_attempt_source(usage_obj, request_body)
+    elif (
+        provider_family == "openai"
+        or provider_family in _ingress_only_prompt_cache_key_families()
+    ):
+        openai_cache_attempt_source = _openai_cache_attempt_source(
+            usage_obj,
+            request_body,
+            provider_family=provider_family,
+            metadata=metadata,
+        )
         if openai_cache_attempt_source:
             attempted = True
             source_miss_reason, source_name = openai_cache_attempt_source
@@ -411,6 +560,7 @@ def _determine_cache_outcome(
     request_body: Optional[Dict[str, Any]],
     state_from_metadata: Optional[ProviderCacheState],
     supports_prompt_caching: Optional[bool],
+    metadata: Optional[Mapping[str, Any]] = None,
 ) -> ProviderCacheState:
     """Determine the complete provider-cache outcome."""
     cache_read_input_tokens = _extract_cache_read_input_tokens(usage_obj)
@@ -501,6 +651,7 @@ def _determine_cache_outcome(
         usage_obj=usage_obj,
         request_body=request_body,
         state_from_metadata=state_from_metadata,
+        metadata=metadata,
     )
 
     if not attempted:
@@ -933,13 +1084,17 @@ def _resolve_provider_cache_state(  # noqa: PLR0915
             provider=provider_family,
         )
     )
-    return _determine_cache_outcome(
+    resolved = _determine_cache_outcome(
         provider_family=provider_family,
         usage_obj=usage_obj,
         request_body=request_body,
         state_from_metadata=state_from_metadata,
         supports_prompt_caching=supports_prompt_caching,
+        metadata=metadata,
     ).to_record_dict()
+    resolved.update(_prompt_cache_key_presence(metadata, request_body))
+    resolved.update(_cached_token_presence(usage_obj))
+    return resolved
 
 
 def _enrich_provider_cache_metadata(kwargs: Dict[str, Any], result: Any) -> None:  # noqa: PLR0915
@@ -1067,7 +1222,12 @@ _HOST_FUNCTION_NAMES = (
     "_extract_provider_cache_request_body",
     "_request_contains_cache_control",
     "_request_contains_cached_content",
+    "_ingress_only_prompt_cache_key_families",
     "_request_contains_prompt_cache_key",
+    "_optional_bool",
+    "_prompt_cache_key_presence",
+    "_cached_tokens_field_was_present",
+    "_cached_token_presence",
     "_openai_style_cached_tokens_source",
     "_usage_has_openai_style_cached_tokens_field",
     "_usage_has_gemini_style_cached_content_field",
