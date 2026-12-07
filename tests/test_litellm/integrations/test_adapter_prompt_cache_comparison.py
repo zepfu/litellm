@@ -404,6 +404,42 @@ def test_record_like_rows_produce_one_pair_diagnosis() -> None:
     assert diagnoses[0]["classification"] == "retained"
 
 
+def test_json_string_metadata_keeps_cached_token_counts() -> None:
+    """asyncpg can return the metadata column as a JSON string."""
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        comparison_from_session_rows,
+    )
+
+    prior = {
+        "provider": "zai_coding_plan",
+        "input_tokens": 88_353,
+        "cache_read_input_tokens": 88_256,
+        "is_compact_summary": False,
+        "start_time": 1.0,
+        "end_time": 2.0,
+        "litellm_call_id": "prior-json",
+        "metadata": '{"cached_tokens_state": "positive"}',
+    }
+    current = {
+        "provider": "zai_coding_plan",
+        "input_tokens": 88_480,
+        "cache_read_input_tokens": 0,
+        "is_compact_summary": False,
+        "compact_summary_role": "resume_context",
+        "start_time": 2.4,
+        "end_time": 3.0,
+        "litellm_call_id": "current-json",
+        "metadata": '{"cached_tokens_state": "explicit_zero"}',
+    }
+    diagnosis = comparison_from_session_rows(prior, current)
+    change = diagnosis["token_change"]
+    assert change["prior_cached_tokens"] == 88_256
+    assert change["current_cached_tokens"] == 0
+    assert diagnosis["classification"] == "lost_reuse"
+    assert diagnosis["rapid_cached_token_loss"] is True
+    assert diagnosis["immediate_resume"] is False
+
+
 def test_stored_prefix_fingerprints_compare_without_a_prepared_body() -> None:
     shared = "ab" * 32
     changed = "cd" * 32

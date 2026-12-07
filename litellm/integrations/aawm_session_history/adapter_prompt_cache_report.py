@@ -266,6 +266,20 @@ def _stored_prefix_evidence(metadata: Mapping[str, Any]) -> dict[str, Any] | Non
     return evidence
 
 
+def _metadata_mapping(value: Any) -> dict[str, Any]:
+    """Parse metadata whether the driver returned an object or a JSON string.
+
+    asyncpg can return ``json`` as ``str``. ``_mapping`` already parses a
+    top-level string; this applies the same parse to the nested column.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    return _mapping(value)
+
+
 def comparison_from_session_rows(
     prior: Mapping[str, Any],
     current: Mapping[str, Any],
@@ -276,8 +290,8 @@ def comparison_from_session_rows(
     the next non-compaction row after that event. ``resume_context`` on a
     later call is not enough. Missing usage stays missing.
     """
-    prior_metadata = _mapping(prior.get("metadata"))
-    current_metadata = _mapping(current.get("metadata"))
+    prior_metadata = _metadata_mapping(prior.get("metadata"))
+    current_metadata = _metadata_mapping(current.get("metadata"))
     prior_usage = _cached_state(prior, prior_metadata)
     current_usage = _cached_state(current, current_metadata)
     prior_input = _optional_int(prior.get("input_tokens"))
@@ -441,6 +455,10 @@ def attach_adapter_cache_comparison(
 def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
+        # asyncpg may leave metadata as a JSON string. Parse it once so the
+        # comparison sees cached_tokens_state and stored prefix fingerprints.
+        if isinstance(row.get("metadata"), str):
+            row = {**dict(row), "metadata": _metadata_mapping(row.get("metadata"))}
         session_id = row.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             continue
