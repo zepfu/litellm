@@ -1,0 +1,404 @@
+"""XAI-059 / D1-806 coverage for native Grok cache continuity and reuse shares.
+
+Tests call the shipped functions. They do not reimplement the predicate.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from litellm.integrations.aawm_agent_identity import _build_session_history_record
+from litellm.integrations.aawm_session_history import grok_prompt_cache as grok
+from litellm.integrations.aawm_session_history.grok_prompt_cache_drops import (
+    GROK_PROMPT_CACHE_RECENT_DROPS_SQL,
+    project_grok_drop_row,
+)
+
+# Below the Codex 100k floor. Prior reuse is 90/100 = 90% (>75%).
+# Current reuse is 4/50 = 8% (<10%). Cached-token loss is 86,000 (>=10,000).
+_PRIOR_INPUT = 100_000
+_PRIOR_CACHED = 90_000
+_CURRENT_INPUT = 50_000
+_CURRENT_CACHED = 4_000
+
+
+def _comparison(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "availability": "available",
+        "unavailable_reason": None,
+        "matched_prior_item_count": 2,
+        "relation": "identical",
+        "append_only": True,
+        "first_changed_index": None,
+        "prior_item_type": None,
+        "current_item_type": None,
+        "settings_changed": [],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_should_reuse_d1_802_comparison_for_append_only_prefix() -> None:
+    projected = grok.compare_prefix_and_routing(
+        prior_item_fingerprints=("fp-a", "fp-b"),
+        current_item_fingerprints=("fp-a", "fp-b", "fp-c"),
+        prior_item_types=("message", "message"),
+        current_item_types=("message", "message", "function_call"),
+        prior_route="grok-build",
+        current_route="grok-build",
+        prior_affinity_digest="aff-1",
+        current_affinity_digest="aff-1",
+    )
+    assert projected["availability"] == "available"
+    assert projected["relation"] == "appended"
+    assert projected["append_only"] is True
+    assert projected["settings_changed"] == []
+
+
+def test_should_classify_changed_prefix_through_shared_comparison() -> None:
+    projected = grok.compare_prefix_and_routing(
+        prior_item_fingerprints=("fp-a", "fp-b"),
+        current_item_fingerprints=("fp-a", "fp-CHANGED"),
+        prior_item_types=("message", "message"),
+        current_item_types=("message", "reasoning"),
+    )
+    assert projected["relation"] == "changed"
+    assert projected["append_only"] is False
+    assert projected["first_changed_index"] == 1
+    assert projected["prior_item_type"] == "message"
+    assert projected["current_item_type"] == "reasoning"
+
+
+def test_should_classify_changed_affinity_as_cache_settings_change() -> None:
+    projected = grok.compare_prefix_and_routing(
+        prior_item_fingerprints=("fp-a",),
+        current_item_fingerprints=("fp-a",),
+        prior_affinity_digest="session-a",
+        current_affinity_digest="session-b",
+        prior_route="grok-build",
+        current_route="grok-build",
+    )
+    assert projected["relation"] == "identical"
+    assert projected["append_only"] is True
+    assert projected["settings_changed"] == ["cache_settings"]
+
+
+def test_should_mark_comparison_without_baseline_unavailable() -> None:
+    projected = grok.compare_prefix_and_routing(
+        prior_item_fingerprints=None,
+        current_item_fingerprints=("fp-a",),
+    )
+    assert projected["availability"] == "missing"
+    assert projected["unavailable_reason"] == "no_baseline"
+    assert projected["relation"] is None
+    assert projected["append_only"] is None
+    assert projected["matched_prior_item_count"] is None
+
+
+def test_should_record_continuity_as_digests_and_equality_flags_only() -> None:
+    secret_conv = "conv-SECRET-value"
+    secret_session = "session-SECRET-value"
+    prior = grok.record_forwarded_continuity(
+        forwarded_headers={
+            "x-grok-conv-id": secret_conv,
+            "x-grok-session-id": secret_session,
+            "x-grok-turn-idx": "3",
+        },
+        shaped_body={
+            "model": "grok-build",
+            "prompt_cache_key": "cache-key-SECRET",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [{"type": "message", "content": "RAW PROMPT SECRET"}],
+        },
+        endpoint="/v1/responses",
+        upstream_request_id="req_123",
+        provider_response_id="resp_123",
+    )
+    current = grok.record_forwarded_continuity(
+        forwarded_headers={
+            "x-grok-conv-id": secret_conv,
+            "x-grok-session-id": "other-session",
+            "x-grok-turn-idx": "4",
+        },
+        shaped_body={
+            "prompt_cache_key": "cache-key-SECRET",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+        },
+    )
+    serialized = json.dumps({"prior": prior, "current": current})
+    for secret in (secret_conv, secret_session, "cache-key-SECRET", "RAW PROMPT SECRET", "other-session"):
+        assert secret not in serialized
+    equality = grok.compare_continuity(prior, current)
+    assert equality["availability"] == "available"
+    assert equality["equal"]["x-grok-conv-id"] is True
+    assert equality["equal"]["x-grok-session-id"] is False
+    assert equality["equal"]["x-grok-turn-idx"] is False
+    assert equality["equal"]["requested_cache_key"] is True
+    assert prior["selected_route"] == "grok_cli_chat_proxy"
+    assert prior["upstream_request_id"] == "req_123"
+    assert prior["provider_response_id"] == "resp_123"
+
+
+def test_should_treat_absent_continuity_as_not_equal_and_missing_baseline_as_unavailable() -> None:
+    current = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-conv-id": "conv-1"},
+        shaped_body={"prompt_cache_key": "key-1"},
+    )
+    missing_peer = grok.record_forwarded_continuity(
+        forwarded_headers={},
+        shaped_body={},
+    )
+    equality = grok.compare_continuity(missing_peer, current)
+    assert equality["equal"]["x-grok-conv-id"] is None
+    assert equality["equal"]["requested_cache_key"] is None
+    cold = grok.compare_continuity(None, current)
+    assert cold["availability"] == "missing"
+    assert cold["unavailable_reason"] == "no_baseline"
+    assert cold["equal"] is None
+
+
+def test_should_match_grok_drop_below_codex_input_floor() -> None:
+    matches, failures = grok.evaluate_grok_drop_predicate(
+        prior_input=_PRIOR_INPUT,
+        prior_cached=_PRIOR_CACHED,
+        current_input=_CURRENT_INPUT,
+        current_cached=_CURRENT_CACHED,
+        gap_seconds=10,
+        side_channel=False,
+    )
+    assert matches is True
+    assert failures == []
+    assert _CURRENT_INPUT < 100_000
+
+
+def test_should_reject_same_numbers_when_side_channel() -> None:
+    matches, failures = grok.evaluate_grok_drop_predicate(
+        prior_input=_PRIOR_INPUT,
+        prior_cached=_PRIOR_CACHED,
+        current_input=_CURRENT_INPUT,
+        current_cached=_CURRENT_CACHED,
+        gap_seconds=10,
+        side_channel=True,
+    )
+    assert matches is False
+    assert "side_channel_excluded" in failures
+
+
+def test_should_not_match_or_label_missing_telemetry_as_reported_miss() -> None:
+    matches, failures = grok.evaluate_grok_drop_predicate(
+        prior_input=_PRIOR_INPUT,
+        prior_cached=None,
+        current_input=_CURRENT_INPUT,
+        current_cached=None,
+        gap_seconds=5,
+    )
+    assert matches is False
+    assert "current_usage_missing" in failures
+    assert "predecessor_usage_missing" in failures
+    projected = grok.project_grok_drop(
+        prior_input={"state": "reported", "value": _PRIOR_INPUT},
+        prior_cached={"state": "absent", "value": None},
+        current_input={"state": "reported", "value": _CURRENT_INPUT},
+        current_cached={"state": "invalid", "value": None},
+        gap_seconds=5,
+    )
+    assert projected["matches"] is False
+    assert projected["prior_cached_tokens"] is None
+    assert projected["current_cached_tokens"] is None
+    assert projected["missing_telemetry"] is True
+    assert projected["reported_miss"] is False
+    explicit_zero = grok.project_grok_drop(
+        prior_input=_PRIOR_INPUT,
+        prior_cached=0,
+        current_input=_CURRENT_INPUT,
+        current_cached=0,
+        gap_seconds=5,
+    )
+    assert explicit_zero["prior_cached_tokens"] == 0
+    assert explicit_zero["current_cached_tokens"] == 0
+    assert explicit_zero["missing_telemetry"] is False
+    assert explicit_zero["reported_miss"] is None
+
+
+def test_should_keep_reported_zero_distinct_from_absence_in_cache_read_state() -> None:
+    assert grok.classify_cache_read(12, usage_present=True) == grok.CACHE_READ_STATE_POSITIVE
+    assert grok.classify_cache_read(0, usage_present=True) == grok.CACHE_READ_STATE_EXPLICIT_ZERO
+    assert grok.classify_cache_read(None, usage_present=False) == grok.CACHE_READ_STATE_ABSENT
+    assert grok.classify_cache_read(None, usage_present=True) == grok.CACHE_READ_STATE_ABSENT
+
+
+def test_should_count_partial_hit_as_cache_read_and_not_request_level_miss() -> None:
+    summary = grok.summarize_cache_reuse(
+        [
+            {
+                "input_tokens": 100,
+                "cached_tokens": 40,
+                "provider_cache_miss": True,
+                "provider_cache_miss_reason": "partial_cache_hit",
+            },
+            {
+                "input_tokens": 100,
+                "cached_tokens": 0,
+                "usage_present": True,
+                "provider_cache_miss": True,
+                "provider_cache_miss_reason": "prompt_cache_key_requested_without_hit",
+            },
+            {
+                "input_tokens": None,
+                "cached_tokens": None,
+                "usage_present": False,
+                "usage_state": "absent",
+            },
+            {
+                "input_tokens": 10_000,
+                "cached_tokens": 10_000,
+                "side_channel": True,
+                "provider_cache_miss": True,
+            },
+        ]
+    )
+    assert summary["excluded_side_channel"] == 1
+    assert summary["positive_cache_reads"] == 1
+    assert summary["partial_hits"] == 1
+    assert summary["explicit_zero_cache_reads"] == 1
+    assert summary["absent_usage"] == 1
+    assert summary["reported_usage_requests"] == 2
+    assert summary["requests_with_cache_read_share"] == 0.5
+    assert summary["eligible_input_tokens"] == 200
+    assert summary["cached_input_tokens"] == 40
+    assert summary["eligible_input_tokens_read_share"] == 40 / 200
+    assert summary["request_level_misses"] == 1
+    assert (
+        grok.is_request_level_cache_miss(
+            cache_read_state=grok.CACHE_READ_STATE_POSITIVE,
+            provider_cache_miss=True,
+            provider_cache_miss_reason="partial_cache_hit",
+        )
+        is False
+    )
+    assert grok.is_request_level_cache_miss(cache_read_state=grok.CACHE_READ_STATE_ABSENT) is None
+
+
+def test_should_project_matching_drop_without_raw_identifiers() -> None:
+    prior = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-session-id": "session-SECRET", "x-grok-conv-id": "conv-1"},
+        shaped_body={"prompt_cache_key": "key-1", "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"}},
+    )
+    current = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-session-id": "session-SECRET", "x-grok-conv-id": "conv-1"},
+        shaped_body={"prompt_cache_key": "key-1"},
+    )
+    row = {
+        "litellm_call_id": "call-1",
+        "session_id": "session-SECRET",
+        "model": "grok-build",
+        "litellm_environment": "litellm-dev",
+        "provider_response_id": "resp_1",
+        "input_tokens": _CURRENT_INPUT,
+        "cache_read_input_tokens": _CURRENT_CACHED,
+        "prior_input_tokens": _PRIOR_INPUT,
+        "prior_cached_tokens": _PRIOR_CACHED,
+        "gap_seconds": 9.5,
+        "selected_route": "grok_cli_chat_proxy",
+        "upstream_request_id": "req_1",
+        "provider_diagnostic": "other",
+        "provider_cache_status": "hit",
+        "provider_cache_miss_reason": "partial_cache_hit",
+        "continuity": current,
+        "prior_continuity": prior,
+        "comparison": _comparison(),
+    }
+    projected = project_grok_drop_row(row)
+    assert projected is not None
+    assert projected["matches"] is True
+    assert projected["cached_token_loss"] == _PRIOR_CACHED - _CURRENT_CACHED
+    assert projected["classification"] == "changed"
+    assert projected["continuity"]["equal"]["x-grok-session-id"] is True
+    serialized = json.dumps(projected)
+    assert "session-SECRET" not in serialized
+    assert "session_id" not in projected
+
+
+def test_should_keep_grok_sql_free_of_codex_input_floor() -> None:
+    sql = GROK_PROMPT_CACHE_RECENT_DROPS_SQL
+    assert "prior_cached_tokens - cache_read_input_tokens >= 10000" in sql
+    assert "INTERVAL '10 seconds'" in sql
+    assert "4 * prior_cached_tokens > 3 * prior_input_tokens" in sql
+    assert "10 * cache_read_input_tokens < input_tokens" in sql
+    assert "current_input > $7::int" not in sql
+    assert "100000" not in sql
+    assert "grok_side_channel" in sql
+    assert "LIMIT $4::int" in sql
+
+
+def test_should_persist_sanitized_namespace_through_session_history_allowlist() -> None:
+    """The metadata allowlist drops unknown keys. The builder must copy Grok back."""
+    secret_session = "session-SECRET-allowlist"
+    secret_cache_key = "cache-key-SECRET-allowlist"
+    continuity = grok.record_forwarded_continuity(
+        forwarded_headers={
+            "x-grok-conv-id": "conv-1",
+            "x-grok-session-id": secret_session,
+            "x-grok-turn-idx": "2",
+        },
+        shaped_body={
+            "prompt_cache_key": secret_cache_key,
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+        },
+        upstream_request_id="req_allowlist",
+    )
+    continuity["raw_header_smuggled"] = secret_session
+    continuity["prompt_cache_key"] = secret_cache_key
+    kwargs = {
+        "litellm_call_id": "call-grok-continuity",
+        "model": "grok-build",
+        "custom_llm_provider": "xai",
+        "call_type": "pass_through_endpoint",
+        "litellm_params": {
+            "metadata": {
+                "trace_name": "grok-build",
+                "session_id": "session-row",
+                "passthrough_route_family": "grok_cli_chat_proxy",
+                "client_name": "grok-build",
+                grok.GROK_PROMPT_CACHE_METADATA_KEY: continuity,
+            }
+        },
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+        "passthrough_logging_payload": {"request_body": {"model": "grok-build"}},
+    }
+    result = {
+        "id": "resp-grok-continuity",
+        "usage": {"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22},
+        "choices": [{"message": {"role": "assistant", "content": "ack"}}],
+    }
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result=result,
+        start_time="2026-12-07T12:00:00Z",
+        end_time="2026-12-07T12:00:01Z",
+    )
+    assert record is not None
+    namespace = record["metadata"][grok.GROK_PROMPT_CACHE_METADATA_KEY]
+    assert namespace["continuity_digests"]["x-grok-session-id"]
+    assert namespace["continuity_present"]["requested_cache_key"] is True
+    assert namespace["selected_route"] == "grok_cli_chat_proxy"
+    assert namespace["upstream_request_id"] == "req_allowlist"
+    assert "raw_header_smuggled" not in namespace
+    assert "prompt_cache_key" not in namespace
+    serialized = json.dumps(record["metadata"])
+    assert secret_session not in serialized
+    assert secret_cache_key not in serialized
+
+
+def test_should_attach_continuity_without_copying_raw_headers() -> None:
+    record = grok.record_forwarded_continuity(
+        forwarded_headers={"Authorization": "Bearer SECRET", "x-grok-conv-id": "conv-SECRET"},
+        shaped_body={"prompt_cache_key": "key-SECRET"},
+        side_channel=False,
+    )
+    attached = grok.attach_continuity_metadata({"client_name": "grok-build"}, record)
+    blob = json.dumps(attached)
+    assert "SECRET" not in blob
+    assert attached["client_name"] == "grok-build"
+    assert attached[grok.GROK_PROMPT_CACHE_METADATA_KEY]["continuity_present"]["x-grok-conv-id"] is True

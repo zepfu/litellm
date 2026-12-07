@@ -66,6 +66,9 @@ from litellm.integrations.aawm_session_history.codex_prompt_cache_drops import (
     DEFAULT_TIMEOUT_MS,
     fetch_recent_codex_prompt_cache_drops,
 )
+from litellm.integrations.aawm_session_history.grok_prompt_cache_drops import (
+    fetch_recent_grok_prompt_cache_drops,
+)
 
 
 def _parse_utc_instant(value: str, *, field: str) -> datetime:
@@ -206,12 +209,31 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default="json",
         help="Output format (default json).",
     )
+    parser.add_argument(
+        "--provider",
+        choices=("codex", "grok"),
+        default="codex",
+        help=(
+            "Drop predicate. codex keeps the D1-802 100000-input floor. "
+            "grok uses the XAI-059 cached-token-loss predicate (at least "
+            "10000 previously cached tokens lost within 10s, from above 75%% "
+            "reuse to below 10%%, no input floor) and excludes side-channel rows."
+        ),
+    )
     return parser
 
 
 async def _run_query(args: argparse.Namespace) -> dict[str, Any]:
     since = _parse_utc_instant(args.since, field="since")
     until = _parse_utc_instant(args.until, field="until")
+    if getattr(args, "provider", "codex") == "grok":
+        return await fetch_recent_grok_prompt_cache_drops(
+            since=since,
+            until=until,
+            environment=str(args.environment).strip(),
+            limit=args.limit,
+            timeout_ms=args.timeout_ms,
+        )
     return await fetch_recent_codex_prompt_cache_drops(
         since=since,
         until=until,

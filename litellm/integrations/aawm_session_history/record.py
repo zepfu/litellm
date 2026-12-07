@@ -60,6 +60,10 @@ from litellm.integrations.aawm_session_history.codex_prompt_cache import (
     extract_codex_prompt_cache_receipts,
     sanitized_codex_prompt_cache_metadata,
 )
+from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+    GROK_PROMPT_CACHE_METADATA_KEY,
+    sanitized_grok_prompt_cache_metadata,
+)
 
 
 def _host():
@@ -1687,6 +1691,14 @@ def _build_session_history_record(  # noqa: PLR0915
                 }
             )
         )
+    if metadata.get(GROK_PROMPT_CACHE_METADATA_KEY) is not None:
+        # Same allowlist gap as Codex: rebuild only the closed Grok fields
+        # so a raw header or extra key inside the namespace cannot persist.
+        grok_namespace = sanitized_grok_prompt_cache_metadata(
+            {GROK_PROMPT_CACHE_METADATA_KEY: metadata.get(GROK_PROMPT_CACHE_METADATA_KEY)}
+        ).get(GROK_PROMPT_CACHE_METADATA_KEY)
+        if grok_namespace is not None and isinstance(record.get("metadata"), dict):
+            record["metadata"][GROK_PROMPT_CACHE_METADATA_KEY] = grok_namespace
     if tool_definition_snapshot is not None:
         record[_AAWM_TOOL_DEFINITION_SNAPSHOT_METADATA_KEY] = tool_definition_snapshot
     parsed_codex_review_decisions = kwargs.get(
@@ -1715,6 +1727,11 @@ def _build_session_history_db_payload(record: Dict[str, Any]) -> Tuple[Any, ...]
         sanitized = sanitized_codex_prompt_cache_metadata(record)
         if sanitized is not metadata:
             record["metadata"] = sanitized
+            metadata = record["metadata"]
+    if isinstance(metadata, dict) and GROK_PROMPT_CACHE_METADATA_KEY in metadata:
+        sanitized_grok = sanitized_grok_prompt_cache_metadata(metadata)
+        if sanitized_grok is not metadata:
+            record["metadata"] = sanitized_grok
     return (
         record.get("litellm_call_id"),
         record.get("session_id"),
@@ -2882,6 +2899,10 @@ def _install_record_functions() -> None:
         "extract_codex_prompt_cache_receipts",
         extract_codex_prompt_cache_receipts,
     )
+    # Assign, do not setdefault: a process that imported identity before this
+    # helper existed must still resolve the sanitizer after rebind.
+    host_globals["GROK_PROMPT_CACHE_METADATA_KEY"] = GROK_PROMPT_CACHE_METADATA_KEY
+    host_globals["sanitized_grok_prompt_cache_metadata"] = sanitized_grok_prompt_cache_metadata
     host_globals.setdefault(
         "_AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY",
         _AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY,

@@ -57,6 +57,10 @@ from websockets.exceptions import (
 )
 
 import litellm
+from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+    attach_continuity_metadata,
+    record_forwarded_continuity,
+)
 from litellm.integrations.aawm_session_history.waits import (
     claim_request_call_id,
     wait_for,
@@ -9821,6 +9825,39 @@ async def pass_through_request(  # noqa: PLR0915
                 passthrough_logging_metadata=passthrough_logging_metadata,
             )
         )
+        # XAI-059: continuity is taken from the headers that will be sent,
+        # after forwarding and custom-header merge. Only digests are stored.
+        # Limited to the native Grok CLI chat-proxy route, not every xAI host.
+        _grok_route_metadata = (
+            _parsed_body.get("litellm_metadata") if isinstance(_parsed_body, dict) else None
+        )
+        _grok_route_family = (
+            _grok_route_metadata.get("passthrough_route_family")
+            if isinstance(_grok_route_metadata, dict)
+            else None
+        )
+        if isinstance(_parsed_body, dict) and (
+            _grok_route_family == "grok_cli_chat_proxy"
+            or (
+                _grok_route_metadata is None
+                and str(custom_llm_provider or "").strip().lower() == "xai"
+                and str(getattr(url, "host", "") or "").lower() == "cli-chat-proxy.grok.com"
+            )
+        ):
+            _grok_metadata = _grok_route_metadata
+            _grok_side_channel = (
+                isinstance(_grok_metadata, dict) and _grok_metadata.get("grok_side_channel") is True
+            )
+            _grok_continuity = record_forwarded_continuity(
+                forwarded_headers=headers,
+                shaped_body=_parsed_body,
+                endpoint=str(url),
+                side_channel=_grok_side_channel,
+            )
+            _parsed_body["litellm_metadata"] = attach_continuity_metadata(
+                _grok_metadata if isinstance(_grok_metadata, dict) else None,
+                _grok_continuity,
+            )
         if isinstance(_parsed_body, dict):
             parsed_metadata = _parsed_body.get("metadata")
             client_metadata = (
