@@ -65,6 +65,13 @@ from litellm.integrations.aawm_session_history.grok_prompt_cache import (
     sanitize_grok_prompt_cache_namespace,
     sanitized_grok_prompt_cache_metadata,
 )
+from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+    ADAPTER_PROMPT_CACHE_FAMILIES,
+    ADAPTER_PROMPT_CACHE_METADATA_KEY,
+    ADAPTER_PROMPT_CACHE_PRIOR_KEY,
+    attach_adapter_cache_comparison,
+    comparison_from_session_rows,
+)
 
 
 def _host():
@@ -1714,6 +1721,37 @@ def _build_session_history_record(  # noqa: PLR0915
                 }
                 grok_namespace = sanitize_grok_prompt_cache_namespace(grok_namespace) or grok_namespace
             record["metadata"][GROK_PROMPT_CACHE_METADATA_KEY] = grok_namespace
+    adapter_family = _normalize_provider_cache_family(
+        resolved_provider,
+        resolved_model,
+        metadata,
+    )
+    prior_snapshot = metadata.get(ADAPTER_PROMPT_CACHE_PRIOR_KEY)
+    if (
+        adapter_family in ADAPTER_PROMPT_CACHE_FAMILIES
+        and isinstance(prior_snapshot, dict)
+        and isinstance(record.get("metadata"), dict)
+    ):
+        # The caller that already has the prior row supplies it. This builder
+        # does not query session history. Copy only the sanitized diagnosis,
+        # the same way the Grok namespace is copied after the allowlist.
+        current_snapshot = {
+            "input_tokens": record.get("input_tokens"),
+            "cache_read_input_tokens": record.get("cache_read_input_tokens"),
+            "is_compact_summary": record.get("is_compact_summary"),
+            "compact_summary_role": record.get("compact_summary_role"),
+            "start_time": record.get("start_time"),
+            "end_time": record.get("end_time"),
+            "model": record.get("model"),
+            "provider": record.get("provider"),
+            "provider_response_id": record.get("provider_response_id"),
+            "litellm_call_id": record.get("litellm_call_id"),
+            "metadata": metadata,
+        }
+        attach_adapter_cache_comparison(
+            record["metadata"],
+            comparison_from_session_rows(prior_snapshot, current_snapshot),
+        )
     if tool_definition_snapshot is not None:
         record[_AAWM_TOOL_DEFINITION_SNAPSHOT_METADATA_KEY] = tool_definition_snapshot
     parsed_codex_review_decisions = kwargs.get(
@@ -2919,6 +2957,11 @@ def _install_record_functions() -> None:
     host_globals["GROK_PROMPT_CACHE_METADATA_KEY"] = GROK_PROMPT_CACHE_METADATA_KEY
     host_globals["sanitize_grok_prompt_cache_namespace"] = sanitize_grok_prompt_cache_namespace
     host_globals["sanitized_grok_prompt_cache_metadata"] = sanitized_grok_prompt_cache_metadata
+    host_globals["ADAPTER_PROMPT_CACHE_FAMILIES"] = ADAPTER_PROMPT_CACHE_FAMILIES
+    host_globals["ADAPTER_PROMPT_CACHE_METADATA_KEY"] = ADAPTER_PROMPT_CACHE_METADATA_KEY
+    host_globals["ADAPTER_PROMPT_CACHE_PRIOR_KEY"] = ADAPTER_PROMPT_CACHE_PRIOR_KEY
+    host_globals["attach_adapter_cache_comparison"] = attach_adapter_cache_comparison
+    host_globals["comparison_from_session_rows"] = comparison_from_session_rows
     host_globals.setdefault(
         "_AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY",
         _AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY,

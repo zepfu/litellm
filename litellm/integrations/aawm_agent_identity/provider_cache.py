@@ -322,12 +322,26 @@ def _usage_has_openai_style_cached_tokens_field(usage_obj: Any) -> bool:
     return _openai_style_cached_tokens_source(usage_obj) is not None
 
 
+def _private_cached_tokens_field_present(usage_obj: Any) -> Optional[bool]:
+    """Read presence stored beside the client usage object.
+
+    ``object.__setattr__`` puts this on the instance dict without making it
+    a serialized model field. ``getattr`` still sees it.
+    """
+    present = getattr(usage_obj, "_aawm_cached_tokens_field_present", None)
+    if isinstance(present, bool):
+        return present
+    return None
+
+
 def _cached_tokens_field_was_present(details: Any) -> Optional[bool]:
     """Return whether ``cached_tokens`` was reported before zero-fill.
 
     ``None`` means this object has no pre-normalization evidence. A
     compatibility zero written by the Responses usage transform is then not
-    treated as a provider-reported zero.
+    treated as a provider-reported zero. Prefer the private attribute on the
+    owning usage object. An already-built details object may still carry the
+    field, and historical usage with neither stays unknown.
     """
     if details is None:
         return None
@@ -344,7 +358,9 @@ def _cached_token_presence(usage_obj: Any) -> Dict[str, Any]:
     rewritten into a reported zero.
     """
     details = _extract_prompt_tokens_details(usage_obj)
-    field_present = _cached_tokens_field_was_present(details)
+    field_present = _private_cached_tokens_field_present(usage_obj)
+    if field_present is None:
+        field_present = _cached_tokens_field_was_present(details)
     if field_present is False:
         return {
             "cached_tokens_state": "missing",
@@ -1226,6 +1242,7 @@ _HOST_FUNCTION_NAMES = (
     "_request_contains_prompt_cache_key",
     "_optional_bool",
     "_prompt_cache_key_presence",
+    "_private_cached_tokens_field_present",
     "_cached_tokens_field_was_present",
     "_cached_token_presence",
     "_openai_style_cached_tokens_source",

@@ -216,20 +216,20 @@ def test_cached_token_presence_is_captured_before_compatibility_zero() -> None:
         ),
     }
     assert transformed["positive"].input_tokens_details.cached_tokens == 40
-    assert (
-        transformed["positive"].input_tokens_details.cached_tokens_field_present
-        is True
-    )
     assert transformed["explicit_zero"].input_tokens_details.cached_tokens == 0
-    assert (
-        transformed["explicit_zero"].input_tokens_details.cached_tokens_field_present
-        is True
-    )
     assert transformed["missing"].input_tokens_details.cached_tokens == 0
-    assert (
-        transformed["missing"].input_tokens_details.cached_tokens_field_present
-        is False
-    )
+    for name, expected in (
+        ("positive", True),
+        ("explicit_zero", True),
+        ("missing", False),
+    ):
+        usage = transformed[name]
+        dumped = usage.model_dump()
+        assert "cached_tokens_field_present" not in dumped
+        assert "cached_tokens_field_present" not in dumped.get("input_tokens_details", {})
+        assert "cached_tokens_field_present" not in usage.dict()
+        assert getattr(usage, "_aawm_cached_tokens_field_present") is expected
+        assert not hasattr(usage.input_tokens_details, "cached_tokens_field_present")
 
     states = {
         name: _resolve_provider_cache_state(

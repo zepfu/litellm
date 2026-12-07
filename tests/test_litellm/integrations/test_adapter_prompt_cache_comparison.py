@@ -9,6 +9,10 @@ import pytest
 from litellm.integrations.aawm_session_history.adapter_prompt_cache import (
     compare_adapter_prompt_cache,
 )
+from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+    attach_adapter_cache_comparison,
+    comparison_from_session_rows,
+)
 from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
     PromptCacheKeyConfig,
     SessionScope,
@@ -242,3 +246,122 @@ def test_prefix_comparison_reuses_keyed_fingerprint_without_raw_content() -> Non
     for marker in _SECRET_MARKERS:
         assert marker not in rendered
     assert "session-header-secret" not in rendered
+
+
+def test_session_rows_mark_compaction_then_immediate_resume() -> None:
+    compaction = {
+        "input_tokens": 12_000,
+        "cache_read_input_tokens": 0,
+        "is_compact_summary": True,
+        "compact_summary_role": "event",
+        "start_time": 10.0,
+        "end_time": 11.0,
+        "provider": "kimi_code",
+        "provider_response_id": "resp-compact",
+        "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+    }
+    resume = {
+        "input_tokens": 12_400,
+        "cache_read_input_tokens": 12_000,
+        "is_compact_summary": False,
+        "compact_summary_role": None,
+        "start_time": 11.2,
+        "end_time": 12.0,
+        "provider": "kimi_code",
+        "provider_response_id": "resp-resume",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 12_000},
+    }
+    prior = {
+        "input_tokens": 90_000,
+        "cache_read_input_tokens": 80_000,
+        "is_compact_summary": False,
+        "compact_summary_role": None,
+        "start_time": 8.0,
+        "end_time": 9.0,
+        "provider": "kimi_code",
+        "provider_response_id": "resp-prior",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 80_000},
+    }
+    event = comparison_from_session_rows(prior, compaction)
+    follow = comparison_from_session_rows(compaction, resume)
+    assert event["compaction"] is True
+    assert event["immediate_resume"] is False
+    assert event["token_change"]["prior_cached_tokens"] == 80_000
+    assert event["token_change"]["current_cached_tokens"] == 0
+    assert event["token_change"]["current_input_tokens"] == 12_000
+    assert follow["immediate_resume"] is True
+    assert follow["compaction"] is False
+    assert follow["token_change"]["classification"] == "unavailable"
+
+
+def test_zai_session_rows_report_rapid_loss_without_the_header_value() -> None:
+    digest = "a" * 64
+    header_value = "session-header-secret"
+    diagnosis = comparison_from_session_rows(
+        {
+            "input_tokens": 96_448,
+            "cache_read_input_tokens": 96_448,
+            "is_compact_summary": False,
+            "start_time": 1.0,
+            "end_time": 2.0,
+            "provider": "zai_coding_plan",
+            "provider_response_id": "resp-prior",
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 96_448,
+                "zcode_session_header_present": True,
+                "zcode_session_header_digest": digest,
+                "x-session-id": header_value,
+            },
+        },
+        {
+            "input_tokens": 90_000,
+            "cache_read_input_tokens": 0,
+            "is_compact_summary": False,
+            "start_time": 2.5,
+            "end_time": 3.0,
+            "provider": "zai_coding_plan",
+            "provider_response_id": "resp-current",
+            "metadata": {
+                "cached_tokens_state": "explicit_zero",
+                "cached_tokens": 0,
+                "zcode_session_header_present": True,
+                "zcode_session_header_digest": digest,
+                "x-session-id": header_value,
+            },
+        },
+    )
+    assert diagnosis["rapid_cached_token_loss"] is True
+    assert diagnosis["zcode_session_header_stable"] is True
+    rendered = str(diagnosis)
+    assert header_value not in rendered
+    assert "x-session-id" not in rendered
+
+
+def test_attach_drops_smuggled_body_and_session_header() -> None:
+    metadata: dict = {}
+    stored = attach_adapter_cache_comparison(
+        metadata,
+        {
+            "availability": "available",
+            "classification": "retained",
+            "rapid_cached_token_loss": False,
+            "prepared_body": {"input": "do not persist this prompt"},
+            "x-session-id": "session-header-secret",
+            "prefix_comparison": {
+                "availability": "available",
+                "relation": "equal",
+                "append_only": True,
+                "settings_changed": [],
+                "prepared_body": {"input": "do not persist this prompt"},
+            },
+        },
+    )
+    rendered = str(metadata["adapter_prompt_cache_v1"])
+    assert stored is metadata["adapter_prompt_cache_v1"]
+    assert "prepared_body" not in stored
+    assert "x-session-id" not in stored
+    assert "do not persist this prompt" not in rendered
+    assert "session-header-secret" not in rendered
+    assert stored["prefix_comparison"]["relation"] == "equal"
+    assert stored["prefix_comparison"]["append_only"] is True

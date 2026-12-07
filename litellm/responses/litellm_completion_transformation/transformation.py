@@ -2438,13 +2438,13 @@ class LiteLLMCompletionResponsesConfig:
             prompt_details = usage.prompt_tokens_details
             input_details_dict: Dict[str, Any] = {}
             # Capture presence before the compatibility zero fill. The wire
-            # value stays 0 for clients that depend on it; session history
-            # reads cached_tokens_field_present instead of that fill.
+            # value stays 0 for clients that depend on it. Presence is not a
+            # client field: InputTokensDetails allows extras, so the marker
+            # lives on the usage object and is invisible to model_dump/dict.
             cached_tokens_reported = (
                 hasattr(prompt_details, "cached_tokens")
                 and prompt_details.cached_tokens is not None
             )
-            input_details_dict["cached_tokens_field_present"] = cached_tokens_reported
             if cached_tokens_reported:
                 input_details_dict["cached_tokens"] = prompt_details.cached_tokens
             else:
@@ -2500,6 +2500,16 @@ class LiteLLMCompletionResponsesConfig:
                 response_usage.output_tokens_details = OutputTokensDetails(
                     **output_details_dict
                 )
+
+        if (
+            hasattr(usage, "prompt_tokens_details")
+            and usage.prompt_tokens_details is not None
+        ):
+            object.__setattr__(
+                response_usage,
+                "_aawm_cached_tokens_field_present",
+                cached_tokens_reported,
+            )
 
         return response_usage
 
