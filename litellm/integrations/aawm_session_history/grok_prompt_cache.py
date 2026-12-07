@@ -110,11 +110,20 @@ def _prefix_evidence(body: Mapping[str, Any] | None) -> dict[str, Any]:
         canonical = json.dumps(item, sort_keys=True, separators=(",", ":"), default=str)
         digest = _digest(canonical)
         fingerprints.append(digest if digest is not None else _digest(repr(item)) or "")
-    return {
+    evidence: dict[str, Any] = {
         "prefix_item_types": types,
         "prefix_item_fingerprints": fingerprints,
         "prefix_truncated": truncated,
     }
+    # Outbound tools and model are part of the final request. Digests only.
+    # A tool change must not leave the message fingerprints identical.
+    model_digest = _digest(_model_name(body))
+    tools_digest = _digest(_tools_canonical(body))
+    if model_digest is not None:
+        evidence["model_digest"] = model_digest
+    if tools_digest is not None:
+        evidence["tools_digest"] = tools_digest
+    return evidence
 
 
 def _header_value(headers: Mapping[str, Any] | None, name: str) -> str | None:

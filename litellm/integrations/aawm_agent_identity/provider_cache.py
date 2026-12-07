@@ -278,6 +278,29 @@ def _prompt_cache_key_presence(
     }
 
 
+def _provider_set_cached_tokens(details: Any) -> bool:
+    """True when the provider usage object itself carried the counter.
+
+    Chat Completions ``PromptTokensDetails`` exposes ``cached_tokens`` even
+    when the payload omitted it. ``model_fields_set`` records the fields the
+    constructor received. A dict key is the same evidence. A model with no
+    set-tracking still counts as present so older objects keep working.
+    """
+    if details is None:
+        return False
+    fields_set = getattr(details, "model_fields_set", None)
+    if fields_set is None:
+        fields_set = getattr(details, "__fields_set__", None)
+    if isinstance(fields_set, set):
+        return "cached_tokens" in fields_set or "cachedTokens" in fields_set
+    # A plain dict has no set-tracking. Stored session-history blobs use
+    # that shape, and a zero there is the column default unless a presence
+    # flag says otherwise. Do not treat the key as a live provider counter.
+    if isinstance(details, dict):
+        return False
+    return _maybe_get(details, "cached_tokens") is not None or _maybe_get(details, "cachedTokens") is not None
+
+
 def _openai_style_cached_tokens_source(usage_obj: Any) -> Optional[str]:
     for path, source in (
         (
@@ -313,7 +336,9 @@ def _openai_style_cached_tokens_source(usage_obj: Any) -> Optional[str]:
             "usage.inputTokensDetails.cachedTokens",
         ),
     ):
-        if _has_nested_path(usage_obj, *path):
+        if _has_nested_path(usage_obj, *path) and _provider_set_cached_tokens(
+            _maybe_get(usage_obj, path[0])
+        ):
             return source
     return None
 
@@ -390,15 +415,23 @@ def _cached_token_presence(usage_obj: Any) -> Dict[str, Any]:
         if prompt_tokens is not None and prompt_tokens > 0:
             return {"cached_tokens_state": "missing", "cached_tokens": None}
     if _openai_style_cached_tokens_source(usage_obj) is None:
+        if (
+            details is not None
+            and not isinstance(details, dict)
+            and not _provider_set_cached_tokens(details)
+        ):
+            # A live details object exists, but the provider did not send
+            # the counter. A plain dict is stored history and stays unknown.
+            return {"cached_tokens_state": "missing", "cached_tokens": None}
         return {"cached_tokens_state": "unknown", "cached_tokens": None}
     value = _safe_int(_maybe_get(details, "cached_tokens"))
     if value is None:
         value = _safe_int(_maybe_get(details, "cachedTokens"))
     if value is None:
-        return {"cached_tokens_state": "unknown", "cached_tokens": None}
+        return {"cached_tokens_state": "missing", "cached_tokens": None}
     if value > 0:
         return {"cached_tokens_state": "positive", "cached_tokens": value}
-    return {"cached_tokens_state": "unknown", "cached_tokens": value}
+    return {"cached_tokens_state": "explicit_zero", "cached_tokens": 0}
 
 
 def _usage_has_gemini_style_cached_content_field(usage_obj: Any) -> bool:
@@ -1259,6 +1292,7 @@ _HOST_FUNCTION_NAMES = (
     "_private_cached_tokens_field_present",
     "_cached_tokens_field_was_present",
     "_cached_token_presence",
+    "_provider_set_cached_tokens",
     "_openai_style_cached_tokens_source",
     "_usage_has_openai_style_cached_tokens_field",
     "_usage_has_gemini_style_cached_content_field",

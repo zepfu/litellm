@@ -455,6 +455,70 @@ def test_json_string_metadata_keeps_cached_token_counts() -> None:
     assert reported["rapid_cached_token_loss"] is True
 
 
+def test_changed_outbound_tools_change_the_stored_fingerprint() -> None:
+    """Identical messages with different outbound tools must not compare identical."""
+    from litellm.llms.zai_coding_plan.adapters.adapter import (
+        _store_final_request_prefix,
+    )
+
+    messages = [{"role": "user", "content": "same"}]
+    first: dict = {}
+    second: dict = {}
+    _store_final_request_prefix(
+        first,
+        None,
+        messages,
+        tools=[{"type": "function", "function": {"name": "pwd"}}],
+        model="glm-5.3-flash",
+    )
+    _store_final_request_prefix(
+        second,
+        None,
+        messages,
+        tools=[{"type": "function", "function": {"name": "ls"}}],
+        model="glm-5.3-flash",
+    )
+    assert first["prefix_item_fingerprints"] == second["prefix_item_fingerprints"]
+    assert first["tools_digest"] != second["tools_digest"]
+    assert "pwd" not in str(first["tools_digest"])
+    diagnosis = comparison_from_session_rows(
+        {
+            "provider": "zai_coding_plan",
+            "input_tokens": 100,
+            "cache_read_input_tokens": 80,
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 80,
+                **{key: first[key] for key in (
+                    "prefix_item_types",
+                    "prefix_item_fingerprints",
+                    "model_digest",
+                    "tools_digest",
+                )},
+            },
+        },
+        {
+            "provider": "zai_coding_plan",
+            "input_tokens": 100,
+            "cache_read_input_tokens": 80,
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 80,
+                **{key: second[key] for key in (
+                    "prefix_item_types",
+                    "prefix_item_fingerprints",
+                    "model_digest",
+                    "tools_digest",
+                )},
+            },
+        },
+    )
+    assert diagnosis["prefix_comparison"]["settings_changed"] == ["tools"]
+    # Ordered messages are identical. The tool change is a settings change,
+    # which compare_snapshots reports beside the item relation.
+    assert diagnosis["prefix_comparison"]["relation"] == "identical"
+
+
 def test_stored_prefix_fingerprints_compare_without_a_prepared_body() -> None:
     shared = "ab" * 32
     changed = "cd" * 32

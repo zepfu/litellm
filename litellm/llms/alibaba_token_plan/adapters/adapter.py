@@ -489,17 +489,31 @@ def _store_final_request_prefix(
     litellm_metadata: dict[str, Any],
     request_input: Any,
     messages: Any,
+    tools: Any = None,
+    model: Any = None,
 ) -> None:
     """Store closed prefix types and fingerprints, never the items.
 
     Codex bodies carry ``input``. Chat-completion egress carries
-    ``messages``; the shared helper still reads ``input``.
+    ``messages``; the shared helper still reads ``input``. Outbound
+    ``tools`` and ``model`` are digested with the messages.
     """
     source = request_input if isinstance(request_input, list) else messages
     if not isinstance(source, list):
         return
-    evidence = _prefix_evidence({"input": source})
-    for key in ("prefix_item_types", "prefix_item_fingerprints", "prefix_truncated"):
+    body: dict[str, Any] = {"input": source}
+    if isinstance(tools, list) and tools:
+        body["tools"] = tools
+    if isinstance(model, str) and model.strip():
+        body["model"] = model
+    evidence = _prefix_evidence(body)
+    for key in (
+        "prefix_item_types",
+        "prefix_item_fingerprints",
+        "prefix_truncated",
+        "model_digest",
+        "tools_digest",
+    ):
         if key in evidence:
             litellm_metadata[key] = evidence[key]
 
@@ -522,6 +536,8 @@ def _drop_inbound_prompt_cache_key(
         litellm_metadata,
         responses_api_request.get("input"),
         completion_kwargs.get("messages"),
+        tools=completion_kwargs.get("tools"),
+        model=completion_kwargs.get("model"),
     )
 
 

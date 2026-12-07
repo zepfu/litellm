@@ -135,6 +135,10 @@ def _prefix_comparison(
             and current_types is None
         ):
             return {"availability": "not_supplied"}
+        def _digest_field(side: Mapping[str, Any], field: str) -> str | None:
+            value = side.get(field)
+            return value if isinstance(value, str) else None
+
         return compare_prefix_and_routing(
             prior_item_fingerprints=prior_fingerprints,
             current_item_fingerprints=current_fingerprints,
@@ -142,6 +146,10 @@ def _prefix_comparison(
             current_item_types=current_types,
             prior_route=prior.get("route") if isinstance(prior.get("route"), str) else None,
             current_route=current.get("route") if isinstance(current.get("route"), str) else None,
+            prior_model_digest=_digest_field(prior, "model_digest"),
+            current_model_digest=_digest_field(current, "model_digest"),
+            prior_tools_digest=_digest_field(prior, "tools_digest"),
+            current_tools_digest=_digest_field(current, "tools_digest"),
         )
     key_config = current.get("fingerprint_key_config") or prior.get(
         "fingerprint_key_config"

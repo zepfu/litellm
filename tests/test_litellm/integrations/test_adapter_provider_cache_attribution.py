@@ -183,6 +183,24 @@ class _FreshUsage:
         self.prompt_tokens_details = None
 
 
+def test_chat_completions_explicit_zero_is_not_an_omitted_counter() -> None:
+    """A details object exists in both cases. Only a set counter is a report."""
+    explicit = Usage(
+        prompt_tokens=100,
+        completion_tokens=1,
+        total_tokens=101,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=0),
+    )
+    omitted = Usage(prompt_tokens=100, completion_tokens=1, total_tokens=101)
+    omitted.prompt_tokens_details = PromptTokensDetailsWrapper()
+    explicit_state = _cached_token_presence(explicit)
+    omitted_state = _cached_token_presence(omitted)
+    assert explicit_state["cached_tokens_state"] == "explicit_zero"
+    assert explicit_state["cached_tokens"] == 0
+    assert omitted_state["cached_tokens_state"] == "missing"
+    assert omitted_state["cached_tokens"] is None
+
+
 def test_fresh_usage_without_token_details_is_missing_not_unknown() -> None:
     fresh = _cached_token_presence(_FreshUsage())
     assert fresh["cached_tokens_state"] == "missing"

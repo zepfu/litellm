@@ -209,6 +209,8 @@ _AAWM_SESSION_HISTORY_METADATA_KEYS = (
     "prefix_item_types",
     "prefix_item_fingerprints",
     "prefix_truncated",
+    "model_digest",
+    "tools_digest",
     "openai_prompt_cache_key_present",
     "anthropic_adapter_cache_control_present",
     "anthropic_adapter_unsupported_hosted_tools",
