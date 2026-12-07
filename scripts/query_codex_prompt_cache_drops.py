@@ -66,6 +66,9 @@ from litellm.integrations.aawm_session_history.codex_prompt_cache_drops import (
     DEFAULT_TIMEOUT_MS,
     fetch_recent_codex_prompt_cache_drops,
 )
+from litellm.integrations.aawm_session_history.grok_cache_reuse import (
+    report_grok_cache_reuse,
+)
 from litellm.integrations.aawm_session_history.grok_prompt_cache_drops import (
     fetch_recent_grok_prompt_cache_drops,
 )
@@ -220,6 +223,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "reuse to below 10%%, no input floor) and excludes side-channel rows."
         ),
     )
+    parser.add_argument(
+        "--report",
+        choices=("drops", "shares"),
+        default="drops",
+        help=(
+            "drops (default) lists the provider drop predicate. "
+            "shares is only valid with --provider grok and prints the "
+            "D1-806 cache-reuse share summary as JSON."
+        ),
+    )
     return parser
 
 
@@ -227,6 +240,13 @@ async def _run_query(args: argparse.Namespace) -> dict[str, Any]:
     since = _parse_utc_instant(args.since, field="since")
     until = _parse_utc_instant(args.until, field="until")
     if getattr(args, "provider", "codex") == "grok":
+        if getattr(args, "report", "drops") == "shares":
+            return await report_grok_cache_reuse(
+                since=since,
+                until=until,
+                environment=str(args.environment).strip(),
+                timeout_ms=args.timeout_ms,
+            )
         return await fetch_recent_grok_prompt_cache_drops(
             since=since,
             until=until,
@@ -234,6 +254,8 @@ async def _run_query(args: argparse.Namespace) -> dict[str, Any]:
             limit=args.limit,
             timeout_ms=args.timeout_ms,
         )
+    if getattr(args, "report", "drops") == "shares":
+        raise ValueError("--report shares requires --provider grok")
     return await fetch_recent_codex_prompt_cache_drops(
         since=since,
         until=until,
