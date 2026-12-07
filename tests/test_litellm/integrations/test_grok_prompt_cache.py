@@ -6,6 +6,7 @@ Tests call the shipped functions. They do not reimplement the predicate.
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Any
 
 from litellm.integrations.aawm_agent_identity import _build_session_history_record
@@ -268,10 +269,12 @@ def test_should_count_partial_hit_as_cache_read_and_not_request_level_miss() -> 
         ]
     )
     assert summary["excluded_side_channel"] == 1
+    assert summary["excluded_non_inference"] == 1
+    assert summary["inference_requests"] == 2
     assert summary["positive_cache_reads"] == 1
     assert summary["partial_hits"] == 1
     assert summary["explicit_zero_cache_reads"] == 1
-    assert summary["absent_usage"] == 1
+    assert summary["absent_usage"] == 0
     assert summary["reported_usage_requests"] == 2
     assert summary["requests_with_cache_read_share"] == 0.5
     assert summary["eligible_input_tokens"] == 200
@@ -496,7 +499,8 @@ def test_should_keep_grok_sql_free_of_codex_input_floor() -> None:
     cte, _, outer = sql.partition("FROM ordered")
     _select, _, cte_where = cte.partition("FROM public.session_history")
     assert "LAG(" in _select
-    assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" in cte_where
+    assert "end_time >= $1::timestamptz - INTERVAL '10 seconds'" in cte_where
+    assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" not in cte_where
     assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" not in outer
     assert "start_time >= $1::timestamptz" in outer
 
@@ -602,11 +606,71 @@ def test_should_count_select_shaped_rows_through_the_reuse_adapter() -> None:
     direct = grok.summarize_cache_reuse(adapted)
     assert summary == direct
     assert summary["excluded_side_channel"] == 1
+    assert summary["excluded_non_inference"] == 1
+    assert summary["inference_requests"] == 2
     assert summary["positive_cache_reads"] == 1
     assert summary["partial_hits"] == 1
     assert summary["explicit_zero_cache_reads"] == 1
-    assert summary["absent_usage"] == 1
+    assert summary["absent_usage"] == 0
+    assert summary["reported_usage_requests"] == 2
     assert summary["request_level_misses"] == 1
+
+
+def test_should_match_decimal_gap_from_extract_epoch() -> None:
+    """PostgreSQL EXTRACT(EPOCH) arrives through asyncpg as Decimal."""
+    prior_input = 77366
+    prior_cached = 77056
+    current_input = 77736
+    current_cached = 1152
+    row = {
+        "litellm_call_id": "call-decimal-gap",
+        "model": "grok-build",
+        "litellm_environment": "litellm-dev",
+        "provider_response_id": "resp-decimal-gap",
+        "input_tokens": current_input,
+        "cache_read_input_tokens": current_cached,
+        "prior_input_tokens": prior_input,
+        "prior_cached_tokens": prior_cached,
+        "gap_seconds": Decimal("6.372242"),
+        "selected_route": "grok_cli_chat_proxy",
+        "continuity": {},
+        "prior_continuity": {},
+        "comparison": _comparison(relation="changed", append_only=False, settings_changed=["prefix"]),
+    }
+    projected = project_grok_drop_row(row)
+    assert projected is not None
+    assert projected["matches"] is True
+    assert projected["gap_seconds"] == float(Decimal("6.372242"))
+    assert projected["cached_token_loss"] == prior_cached - current_cached
+
+
+def test_should_exclude_zero_input_rows_from_reuse_share() -> None:
+    rows = [
+        {
+            "input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        },
+        {
+            "input_tokens": 100,
+            "cache_read_input_tokens": 40,
+            "provider_cache_miss": True,
+            "provider_cache_miss_reason": "partial_cache_hit",
+        },
+    ]
+    adapted = [row_to_reuse_summary_input(row) for row in rows]
+    assert adapted[0]["input_tokens"] == 0
+    assert adapted[0]["cached_tokens"] == 0
+    summary = rows_to_reuse_summary(rows)
+    assert summary == grok.summarize_cache_reuse(adapted)
+    assert summary["excluded_non_inference"] == 1
+    assert summary["inference_requests"] == 1
+    assert summary["reported_usage_requests"] == 1
+    assert summary["positive_cache_reads"] == 1
+    assert summary["partial_hits"] == 1
+    assert summary["request_level_misses"] == 0
+    assert summary["requests_with_cache_read_share"] == 1.0
+    assert summary["eligible_input_tokens"] == 100
+    assert summary["cached_input_tokens"] == 40
 
 
 def test_should_attach_continuity_without_copying_raw_headers() -> None:

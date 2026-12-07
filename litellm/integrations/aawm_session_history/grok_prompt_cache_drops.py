@@ -20,8 +20,10 @@ Continuity is equality flags and keyed digests already stored under
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from litellm.integrations.aawm_session_history.codex_prompt_cache_drops import (
@@ -41,9 +43,11 @@ from litellm.integrations.aawm_session_history.writer import (
 # Parameters: $1 since, $2 until, $3 environment, $4 limit.
 # The loss and share bounds are inlined as integer literals matching the
 # pure predicate. NULL usage fails the comparisons and is not coerced to 0.
-# The predecessor window is applied before LAG. A predecessor that ended
-# more than 10 seconds before the requested window cannot satisfy the gap
-# predicate, so rows older than ``since - 10 seconds`` are not scanned.
+# The predecessor window is applied before LAG. The gap predicate only
+# needs the predecessor's ``end_time`` to be at least ``since - 10 seconds``.
+# Filtering on ``start_time`` drops a long request that started before the
+# lookbehind and ended inside it, so the CTE bounds ``end_time`` instead.
+# The outer filter still returns only current rows inside ``[since, until)``.
 GROK_PROMPT_CACHE_RECENT_DROPS_SQL = """
 WITH ordered AS (
     SELECT
@@ -79,7 +83,7 @@ WITH ordered AS (
         ) AS prior_continuity
     FROM public.session_history AS sh
     WHERE sh.litellm_environment = $3::text
-      AND sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
+      AND sh.end_time >= $1::timestamptz - INTERVAL '10 seconds'
       AND sh.start_time < $2::timestamptz
       AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
       AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
@@ -134,11 +138,26 @@ LIMIT $4::int
 
 
 def _gap_seconds(value: Any) -> float | None:
+    """Gap from SQL ``EXTRACT(EPOCH FROM ...)``.
+
+    asyncpg returns that expression as ``decimal.Decimal``. Any finite
+    ``__float__`` is accepted, including ``int`` and ``float``. ``bool``
+    is numeric in Python but is not a gap. Non-numeric values stay ``None``.
+    """
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
+    if isinstance(value, (int, float, Decimal)):
+        candidate = float(value)
+    elif hasattr(value, "__float__"):
+        try:
+            candidate = float(value)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if not math.isfinite(candidate):
+        return None
+    return candidate
 
 
 def _json_object(value: Any) -> dict[str, Any] | None:
