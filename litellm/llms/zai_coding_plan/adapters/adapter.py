@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Optional, cast
 
+from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+    _prefix_evidence,
+)
 from litellm.llms.zai_coding_plan.chat.transformation import (
     ZAI_CODING_PLAN_API_BASE,
     ZAI_CODING_PLAN_CHAT_COMPLETIONS_URL,
@@ -314,6 +317,25 @@ def _restore_codex_agent_message_payloads(
     }
 
 
+def _store_final_request_prefix(
+    litellm_metadata: dict[str, Any],
+    request_input: Any,
+    messages: Any,
+) -> None:
+    """Store closed prefix types and fingerprints, never the items.
+
+    Codex bodies carry ``input``. Chat-completion egress carries
+    ``messages``; the shared helper still reads ``input``.
+    """
+    source = request_input if isinstance(request_input, list) else messages
+    if not isinstance(source, list):
+        return
+    evidence = _prefix_evidence({"input": source})
+    for key in ("prefix_item_types", "prefix_item_fingerprints", "prefix_truncated"):
+        if key in evidence:
+            litellm_metadata[key] = evidence[key]
+
+
 def _drop_inbound_prompt_cache_key(
     responses_api_request: dict[str, Any],
     completion_kwargs: dict[str, Any],
@@ -329,6 +351,11 @@ def _drop_inbound_prompt_cache_key(
     inbound_present = isinstance(inbound_key, str) and bool(inbound_key.strip())
     litellm_metadata["prompt_cache_key_present_at_ingress"] = inbound_present
     litellm_metadata["prompt_cache_key_present_on_final_provider_body"] = False
+    _store_final_request_prefix(
+        litellm_metadata,
+        responses_api_request.get("input"),
+        completion_kwargs.get("messages"),
+    )
 
 
 def _apply_coding_plan_reasoning_effort(

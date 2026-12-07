@@ -10,6 +10,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Optional
 
+from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+    compare_prefix_and_routing,
+)
 from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
     ComparisonUnavailableReason,
     PromptCacheKeyConfig,
@@ -94,6 +97,21 @@ def _zcode_session_flags(
     }
 
 
+def _string_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return None
+    return list(value)
+
+
+def _stored_prefix_lists(
+    side: Mapping[str, Any],
+) -> tuple[list[str] | None, list[str] | None]:
+    return (
+        _string_list(side.get("prefix_item_fingerprints")),
+        _string_list(side.get("prefix_item_types")),
+    )
+
+
 def _prefix_comparison(
     prior: Mapping[str, Any],
     current: Mapping[str, Any],
@@ -101,12 +119,30 @@ def _prefix_comparison(
     """Reuse the keyed fingerprint comparison when both bodies are supplied.
 
     Missing bodies are not a failure: the caller may diagnose from usage
-    alone. An unbuildable body returns the comparison's unavailable marker.
+    alone. Stored prefix fingerprints, when present and bodies are absent,
+    reuse the Grok prefix comparison. An unbuildable body returns the
+    comparison's unavailable marker. Missing lists stay ``not_supplied``.
     """
     prior_body = prior.get("prepared_body")
     current_body = current.get("prepared_body")
     if prior_body is None and current_body is None:
-        return {"availability": "not_supplied"}
+        prior_fingerprints, prior_types = _stored_prefix_lists(prior)
+        current_fingerprints, current_types = _stored_prefix_lists(current)
+        if (
+            prior_fingerprints is None
+            and current_fingerprints is None
+            and prior_types is None
+            and current_types is None
+        ):
+            return {"availability": "not_supplied"}
+        return compare_prefix_and_routing(
+            prior_item_fingerprints=prior_fingerprints,
+            current_item_fingerprints=current_fingerprints,
+            prior_item_types=prior_types,
+            current_item_types=current_types,
+            prior_route=prior.get("route") if isinstance(prior.get("route"), str) else None,
+            current_route=current.get("route") if isinstance(current.get("route"), str) else None,
+        )
     key_config = current.get("fingerprint_key_config") or prior.get(
         "fingerprint_key_config"
     )

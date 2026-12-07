@@ -7,6 +7,7 @@ import pytest
 from litellm.integrations.aawm_agent_identity import (
     _build_session_history_metadata,
     _build_session_history_record,
+    _cached_token_presence,
     _normalize_provider_cache_family,
     _resolve_provider_cache_state,
     _session_history_provider_from_route_family,
@@ -174,6 +175,23 @@ def test_native_openai_prompt_cache_key_attempt_is_unchanged() -> None:
         record["provider_cache_miss_reason"]
         == "prompt_cache_key_requested_without_hit"
     )
+
+
+class _FreshUsage:
+    def __init__(self) -> None:
+        self.prompt_tokens = 10
+        self.prompt_tokens_details = None
+
+
+def test_fresh_usage_without_token_details_is_missing_not_unknown() -> None:
+    fresh = _cached_token_presence(_FreshUsage())
+    assert fresh["cached_tokens_state"] == "missing"
+    assert fresh["cached_tokens"] is None
+
+    historical = _cached_token_presence(
+        {"prompt_tokens_details": {"cached_tokens": 0}}
+    )
+    assert historical["cached_tokens_state"] == "unknown"
 
 
 def test_cached_token_presence_is_captured_before_compatibility_zero() -> None:

@@ -15,6 +15,9 @@ from typing import Any, AsyncIterator, Iterable, Optional, cast
 
 from fastapi import HTTPException
 
+from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+    _prefix_evidence,
+)
 from litellm.llms.kimi_code import (
     KimiCodeManagedEndpoint,
     classify_kimi_code_exception,
@@ -893,6 +896,25 @@ def _capture_kimi_responses_output_limit(
     return _validated_kimi_responses_output_limit(request_body.get("max_output_tokens"))
 
 
+def _store_final_request_prefix(
+    litellm_metadata: dict[str, Any],
+    request_input: Any,
+    messages: Any,
+) -> None:
+    """Store closed prefix types and fingerprints, never the items.
+
+    Codex bodies carry ``input``. Chat-completion egress carries
+    ``messages``; the shared helper still reads ``input``.
+    """
+    source = request_input if isinstance(request_input, list) else messages
+    if not isinstance(source, list):
+        return
+    evidence = _prefix_evidence({"input": source})
+    for key in ("prefix_item_types", "prefix_item_fingerprints", "prefix_truncated"):
+        if key in evidence:
+            litellm_metadata[key] = evidence[key]
+
+
 def _drop_inbound_prompt_cache_key(
     responses_api_request: dict[str, Any],
     completion_kwargs: dict[str, Any],
@@ -977,7 +999,6 @@ async def prepare_codex_kimi_chat_completions_adapter_route(
         completion_kwargs,
         litellm_metadata,
     )
-    request_body["litellm_metadata"] = litellm_metadata
     completion_kwargs["metadata"] = litellm_metadata
     completion_kwargs["custom_llm_provider"] = "kimi_code"
     completion_kwargs["num_retries"] = 0
@@ -1011,6 +1032,9 @@ async def prepare_codex_kimi_chat_completions_adapter_route(
         normalized_messages
     )
     completion_kwargs["messages"] = normalized_messages
+    _store_final_request_prefix(litellm_metadata, None, normalized_messages)
+    request_body["litellm_metadata"] = litellm_metadata
+    completion_kwargs["metadata"] = litellm_metadata
     if sanitization_changes:
         litellm_metadata.update(sanitization_changes)
         request_body["litellm_metadata"] = litellm_metadata

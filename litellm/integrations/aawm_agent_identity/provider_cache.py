@@ -355,7 +355,8 @@ def _cached_token_presence(usage_obj: Any) -> Dict[str, Any]:
     """Classify cached tokens as positive, explicit zero, or missing.
 
     Historical usage with no source flag stays ``unknown`` and is not
-    rewritten into a reported zero.
+    rewritten into a reported zero. A fresh usage object that has prompt
+    tokens and no token-details object is missing cached-token usage.
     """
     details = _extract_prompt_tokens_details(usage_obj)
     field_present = _private_cached_tokens_field_present(usage_obj)
@@ -375,6 +376,19 @@ def _cached_token_presence(usage_obj: Any) -> Dict[str, Any]:
         if value > 0:
             return {"cached_tokens_state": "positive", "cached_tokens": value}
         return {"cached_tokens_state": "explicit_zero", "cached_tokens": 0}
+    # A fresh usage object with prompt tokens and no details object is
+    # missing cached-token usage. No usage object stays unknown. A stored
+    # session-history dict that already carries ``cached_tokens`` and no
+    # presence flag is historical and stays unknown.
+    historical_cached_count = isinstance(usage_obj, dict) and (
+        "cached_tokens" in usage_obj or "cachedTokens" in usage_obj
+    )
+    if usage_obj is not None and details is None and not historical_cached_count:
+        prompt_tokens = _safe_int(_maybe_get(usage_obj, "prompt_tokens"))
+        if prompt_tokens is None:
+            prompt_tokens = _safe_int(_maybe_get(usage_obj, "input_tokens"))
+        if prompt_tokens is not None and prompt_tokens > 0:
+            return {"cached_tokens_state": "missing", "cached_tokens": None}
     if _openai_style_cached_tokens_source(usage_obj) is None:
         return {"cached_tokens_state": "unknown", "cached_tokens": None}
     value = _safe_int(_maybe_get(details, "cached_tokens"))

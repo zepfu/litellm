@@ -10,6 +10,7 @@ from litellm.integrations.aawm_session_history.adapter_prompt_cache import (
     compare_adapter_prompt_cache,
 )
 from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+    _mapping,
     attach_adapter_cache_comparison,
     comparison_from_session_rows,
 )
@@ -293,6 +294,17 @@ def test_session_rows_mark_compaction_then_immediate_resume() -> None:
     assert follow["compaction"] is False
     assert follow["token_change"]["classification"] == "unavailable"
 
+    later = {
+        **resume,
+        "compact_summary_role": "resume_context",
+        "provider_response_id": "resp-later",
+        "start_time": 13.0,
+        "end_time": 14.0,
+    }
+    carried = comparison_from_session_rows(resume, later)
+    assert carried["immediate_resume"] is False
+    assert carried["compaction"] is False
+
 
 def test_zai_session_rows_report_rapid_loss_without_the_header_value() -> None:
     digest = "a" * 64
@@ -336,6 +348,104 @@ def test_zai_session_rows_report_rapid_loss_without_the_header_value() -> None:
     rendered = str(diagnosis)
     assert header_value not in rendered
     assert "x-session-id" not in rendered
+
+
+class _Record:
+    """Mapping-like row that is not a dict. ``dict(record)`` is not used."""
+
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def keys(self):
+        return self._payload.keys()
+
+    def __getitem__(self, key: str):
+        return self._payload[key]
+
+    def items(self):
+        return self._payload.items()
+
+
+def test_record_like_rows_produce_one_pair_diagnosis() -> None:
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        _pair_diagnoses,
+    )
+
+    prior = _Record(
+        {
+            "session_id": "session-record",
+            "input_tokens": 90_000,
+            "cache_read_input_tokens": 80_000,
+            "is_compact_summary": False,
+            "start_time": 1.0,
+            "end_time": 2.0,
+            "provider": "zai_coding_plan",
+            "litellm_call_id": "call-prior",
+            "provider_response_id": "resp-prior",
+            "metadata": {"cached_tokens_state": "positive", "cached_tokens": 80_000},
+        }
+    )
+    current = _Record(
+        {
+            "session_id": "session-record",
+            "input_tokens": 90_000,
+            "cache_read_input_tokens": 80_000,
+            "is_compact_summary": False,
+            "start_time": 3.0,
+            "end_time": 4.0,
+            "provider": "zai_coding_plan",
+            "litellm_call_id": "call-current",
+            "provider_response_id": "resp-current",
+            "metadata": {"cached_tokens_state": "positive", "cached_tokens": 80_000},
+        }
+    )
+    diagnoses = _pair_diagnoses([_mapping(prior), _mapping(current)])
+    assert len(diagnoses) == 1
+    assert diagnoses[0]["classification"] == "retained"
+
+
+def test_stored_prefix_fingerprints_compare_without_a_prepared_body() -> None:
+    shared = "ab" * 32
+    changed = "cd" * 32
+    message = "do not persist this prompt"
+    diagnosis = comparison_from_session_rows(
+        {
+            "input_tokens": 90_000,
+            "cache_read_input_tokens": 80_000,
+            "is_compact_summary": False,
+            "start_time": 1.0,
+            "end_time": 2.0,
+            "provider": "zai_coding_plan",
+            "provider_response_id": "resp-prior",
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 80_000,
+                "prefix_item_types": ["message"],
+                "prefix_item_fingerprints": [shared],
+                "message_text": message,
+            },
+        },
+        {
+            "input_tokens": 91_000,
+            "cache_read_input_tokens": 80_000,
+            "is_compact_summary": False,
+            "start_time": 3.0,
+            "end_time": 4.0,
+            "provider": "zai_coding_plan",
+            "provider_response_id": "resp-current",
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 80_000,
+                "prefix_item_types": ["message", "message"],
+                "prefix_item_fingerprints": [shared, changed],
+            },
+        },
+    )
+    prefix = diagnosis["prefix_comparison"]
+    assert prefix["availability"] == "available"
+    assert prefix["relation"] == "appended"
+    assert prefix["append_only"] is True
+    assert message not in str(diagnosis)
 
 
 def test_attach_drops_smuggled_body_and_session_header() -> None:
