@@ -196,8 +196,9 @@ def _cached_state(row: Mapping[str, Any], metadata: Mapping[str, Any]) -> dict[s
         elif cached > 0:
             state = "positive"
         else:
-            state = "unknown"
-            cached = None
+            # A stored 0 is a provider-reported zero. Missing usage is NULL,
+            # not a zero column. Historical rows have no presence flag.
+            state = "explicit_zero"
         return {"cached_tokens": cached, "cached_tokens_state": state}
     cached = _optional_int(metadata.get("cached_tokens"))
     if cached is None:

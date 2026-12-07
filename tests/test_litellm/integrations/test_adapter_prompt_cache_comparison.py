@@ -429,7 +429,7 @@ def test_json_string_metadata_keeps_cached_token_counts() -> None:
         "start_time": 2.4,
         "end_time": 3.0,
         "litellm_call_id": "current-json",
-        "metadata": '{"cached_tokens_state": "explicit_zero"}',
+        "metadata": "{}",
     }
     diagnosis = comparison_from_session_rows(prior, current)
     change = diagnosis["token_change"]
