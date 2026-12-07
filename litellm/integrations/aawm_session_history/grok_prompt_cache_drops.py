@@ -147,6 +147,67 @@ def _json_object(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _prefix_lists(continuity: Mapping[str, Any] | None) -> tuple[list[str] | None, list[str] | None]:
+    if not isinstance(continuity, Mapping):
+        return None, None
+    fingerprints = continuity.get("prefix_item_fingerprints")
+    types = continuity.get("prefix_item_types")
+    if not isinstance(fingerprints, list):
+        return None, None
+    return [item for item in fingerprints if isinstance(item, str)], (
+        [item for item in types if isinstance(item, str)] if isinstance(types, list) else None
+    )
+
+
+def _affinity_digest(continuity: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(continuity, Mapping):
+        return None
+    digests = continuity.get("continuity_digests")
+    if not isinstance(digests, Mapping):
+        return None
+    value = digests.get("requested_cache_key")
+    return value if isinstance(value, str) else None
+
+
+def _route_from_continuity(continuity: Mapping[str, Any] | None, *, fallback: str | None) -> str | None:
+    if isinstance(continuity, Mapping):
+        route = continuity.get("selected_route")
+        if isinstance(route, str) and route.strip():
+            return route.strip()
+    return fallback
+
+
+def _comparison_from_continuity(
+    prior: Mapping[str, Any] | None,
+    current: Mapping[str, Any] | None,
+    *,
+    current_route: str | None,
+) -> dict[str, Any] | None:
+    """Build prefix comparison when the row did not already carry one.
+
+    No prior prefix list stays a missing baseline. ``compare_prefix_and_routing``
+    owns that cold state; this helper does not invent a relation.
+    """
+    from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+        compare_prefix_and_routing,
+    )
+
+    prior_fingerprints, prior_types = _prefix_lists(prior)
+    current_fingerprints, current_types = _prefix_lists(current)
+    if prior_fingerprints is None and current_fingerprints is None:
+        return None
+    return compare_prefix_and_routing(
+        prior_item_fingerprints=prior_fingerprints,
+        current_item_fingerprints=current_fingerprints,
+        prior_item_types=prior_types,
+        current_item_types=current_types,
+        prior_route=_route_from_continuity(prior, fallback=None),
+        current_route=_route_from_continuity(current, fallback=current_route),
+        prior_affinity_digest=_affinity_digest(prior),
+        current_affinity_digest=_affinity_digest(current),
+    )
+
+
 def project_grok_drop_row(record: Mapping[str, Any]) -> dict[str, Any] | None:
     """Re-validate one fetched row with the pure predicate.
 
@@ -159,6 +220,12 @@ def project_grok_drop_row(record: Mapping[str, Any]) -> dict[str, Any] | None:
     side_channel = False
     if isinstance(continuity, Mapping) and continuity.get("side_channel") is True:
         side_channel = True
+    supplied_comparison = record.get("comparison") if isinstance(record.get("comparison"), Mapping) else None
+    comparison = supplied_comparison or _comparison_from_continuity(
+        prior_continuity,
+        continuity,
+        current_route=record.get("selected_route") if isinstance(record.get("selected_route"), str) else None,
+    )
     projected = project_grok_drop(
         prior_input=record.get("prior_input_tokens"),
         prior_cached=record.get("prior_cached_tokens"),
@@ -166,7 +233,7 @@ def project_grok_drop_row(record: Mapping[str, Any]) -> dict[str, Any] | None:
         current_cached=record.get("cache_read_input_tokens"),
         gap_seconds=_gap_seconds(record.get("gap_seconds")),
         side_channel=side_channel,
-        comparison=record.get("comparison") if isinstance(record.get("comparison"), Mapping) else None,
+        comparison=comparison,
         continuity=None,
         provider_diagnostic=record.get("provider_diagnostic")
         if isinstance(record.get("provider_diagnostic"), str)

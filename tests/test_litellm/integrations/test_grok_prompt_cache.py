@@ -319,10 +319,85 @@ def test_should_project_matching_drop_without_raw_identifiers() -> None:
     assert projected["matches"] is True
     assert projected["cached_token_loss"] == _PRIOR_CACHED - _CURRENT_CACHED
     assert projected["classification"] == "changed"
+    assert projected["provider_response_id"] == "resp_1"
     assert projected["continuity"]["equal"]["x-grok-session-id"] is True
     serialized = json.dumps(projected)
     assert "session-SECRET" not in serialized
     assert "session_id" not in projected
+
+
+def _drop_row_from_continuity(
+    *,
+    prior: dict[str, Any],
+    current: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "litellm_call_id": "call-prefix",
+        "model": "grok-build",
+        "litellm_environment": "litellm-dev",
+        "provider_response_id": "resp_prefix",
+        "input_tokens": _CURRENT_INPUT,
+        "cache_read_input_tokens": _CURRENT_CACHED,
+        "prior_input_tokens": _PRIOR_INPUT,
+        "prior_cached_tokens": _PRIOR_CACHED,
+        "gap_seconds": 4,
+        "selected_route": "grok_cli_chat_proxy",
+        "continuity": current,
+        "prior_continuity": prior,
+    }
+
+
+def test_should_classify_append_only_prefix_without_a_supplied_comparison() -> None:
+    shared = {"type": "message", "role": "user", "content": "same first item"}
+    prior = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-conv-id": "conv-1"},
+        shaped_body={
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [shared],
+        },
+    )
+    current = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-conv-id": "conv-1"},
+        shaped_body={
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [shared, {"type": "message", "role": "user", "content": "added"}],
+        },
+    )
+    assert "same first item" not in json.dumps(prior)
+    assert "prefix_item_fingerprints" in prior
+    projected = project_grok_drop_row(_drop_row_from_continuity(prior=prior, current=current))
+    assert projected is not None
+    assert "comparison" not in _drop_row_from_continuity(prior=prior, current=current)
+    assert projected["classification"] == "unchanged_unexplained"
+    assert projected["comparison"]["relation"] == "appended"
+    assert projected["comparison"]["append_only"] is True
+
+
+def test_should_classify_changed_prefix_without_a_supplied_comparison() -> None:
+    prior = grok.record_forwarded_continuity(
+        forwarded_headers={},
+        shaped_body={
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [{"type": "message", "content": "original first item"}],
+        },
+    )
+    current = grok.record_forwarded_continuity(
+        forwarded_headers={},
+        shaped_body={
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [{"type": "message", "content": "different first item"}],
+        },
+    )
+    projected = project_grok_drop_row(_drop_row_from_continuity(prior=prior, current=current))
+    assert projected is not None
+    assert projected["classification"] == "changed"
+    assert projected["comparison"]["relation"] == "changed"
+    assert "original first item" not in json.dumps(projected)
+    assert "different first item" not in json.dumps(projected)
 
 
 def test_should_keep_grok_sql_free_of_codex_input_floor() -> None:
@@ -389,6 +464,7 @@ def test_should_persist_sanitized_namespace_through_session_history_allowlist() 
     assert namespace["continuity_present"]["requested_cache_key"] is True
     assert namespace["selected_route"] == "grok_cli_chat_proxy"
     assert namespace["upstream_request_id"] == "req_allowlist"
+    assert namespace["provider_response_id"] == "resp-grok-continuity"
     assert "raw_header_smuggled" not in namespace
     assert "prompt_cache_key" not in namespace
     serialized = json.dumps(record["metadata"])

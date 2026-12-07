@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -39,6 +40,7 @@ from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache.types import (
     InputItemType,
     PromptSnapshot,
     SessionScope,
+    classify_input_item_type,
     comparison_from_safe_dict,
 )
 
@@ -48,6 +50,10 @@ GROK_PROMPT_CACHE_SUPPORTED_VERSION = PROMPT_CACHE_METADATA_VERSION
 # Keyed digest domain. Not a secret and not a credential; it only stops a
 # raw session id or cache key from being recoverable by a naked SHA-256.
 _DIGEST_DOMAIN = b"aawm.grok_prompt_cache.v1"
+_PREFIX_ITEM_CAP = 512
+_ITEM_TYPE_VALUES = frozenset(
+    item.value for item in InputItemType if item is not InputItemType.END_OF_INPUT
+)
 
 CONTINUITY_FIELDS: tuple[str, ...] = (
     "x-grok-conv-id",
@@ -86,6 +92,31 @@ def _digest(value: str | None) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     return hmac.new(_DIGEST_DOMAIN, value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _prefix_evidence(body: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Closed prefix types and keyed item digests. Item text is not stored.
+
+    Absent input omits the lists. An empty list is a real empty prefix and
+    is stored. Input longer than 512 items keeps the first 512 and sets
+    ``prefix_truncated``.
+    """
+    if not isinstance(body, Mapping) or not isinstance(body.get("input"), list):
+        return {}
+    items = body["input"]
+    truncated = len(items) > _PREFIX_ITEM_CAP
+    types: list[str] = []
+    fingerprints: list[str] = []
+    for item in items[:_PREFIX_ITEM_CAP]:
+        types.append(classify_input_item_type(item).value)
+        canonical = json.dumps(item, sort_keys=True, separators=(",", ":"), default=str)
+        digest = _digest(canonical)
+        fingerprints.append(digest if digest is not None else _digest(repr(item)) or "")
+    return {
+        "prefix_item_types": types,
+        "prefix_item_fingerprints": fingerprints,
+        "prefix_truncated": truncated,
+    }
 
 
 def _header_value(headers: Mapping[str, Any] | None, name: str) -> str | None:
@@ -188,7 +219,7 @@ def record_forwarded_continuity(
         "x-grok-turn-idx": _digest(turn_idx),
         "requested_cache_key": _digest(cache_key),
     }
-    return {
+    recorded = {
         "version": GROK_PROMPT_CACHE_SUPPORTED_VERSION,
         "side_channel": side_channel is True,
         "selected_route": _selected_route(shaped_body, endpoint=endpoint),
@@ -198,6 +229,8 @@ def record_forwarded_continuity(
         "continuity_digests": digests,
         "provider_diagnostic": None,
     }
+    recorded.update(_prefix_evidence(shaped_body))
+    return recorded
 
 
 def compare_continuity(
@@ -670,7 +703,7 @@ def sanitize_grok_prompt_cache_namespace(value: Any) -> dict[str, Any] | None:
             else:
                 safe_digests[field] = None
     route = value.get("selected_route")
-    return {
+    sanitized = {
         "version": value.get("version")
         if value.get("version") == GROK_PROMPT_CACHE_SUPPORTED_VERSION
         else GROK_PROMPT_CACHE_SUPPORTED_VERSION,
@@ -682,6 +715,44 @@ def sanitize_grok_prompt_cache_namespace(value: Any) -> dict[str, Any] | None:
         "continuity_digests": safe_digests,
         "provider_diagnostic": _provider_diagnostic(value.get("provider_diagnostic")),
     }
+    prefix = _sanitized_prefix(value)
+    if prefix is not None:
+        sanitized.update(prefix)
+    return sanitized
+
+
+def _hex_digest(value: Any) -> str | None:
+    if isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value):
+        return value
+    return None
+
+
+def _sanitized_prefix(value: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Keep prefix lists only when both are present and each entry is closed.
+
+    A raw prompt string is not a 64-hex digest and is dropped. Types outside
+    the D1-802 item vocabulary, including ``end_of_input``, are dropped.
+    Order of surviving pairs is preserved. Absent lists stay omitted.
+    """
+    raw_types = value.get("prefix_item_types")
+    raw_fingerprints = value.get("prefix_item_fingerprints")
+    if not isinstance(raw_types, list) or not isinstance(raw_fingerprints, list):
+        return None
+    types: list[str] = []
+    fingerprints: list[str] = []
+    for raw_type, raw_fingerprint in zip(raw_types, raw_fingerprints, strict=False):
+        digest = _hex_digest(raw_fingerprint)
+        if digest is None or not isinstance(raw_type, str) or raw_type not in _ITEM_TYPE_VALUES:
+            continue
+        types.append(raw_type)
+        fingerprints.append(digest)
+    sanitized: dict[str, Any] = {
+        "prefix_item_types": types,
+        "prefix_item_fingerprints": fingerprints,
+    }
+    if value.get("prefix_truncated") is True:
+        sanitized["prefix_truncated"] = True
+    return sanitized
 
 
 def attach_continuity_metadata(
