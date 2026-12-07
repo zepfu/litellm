@@ -478,6 +478,13 @@ def _derive_session_history_provider_cache_fields(
                 response_cost_usd=response_cost_usd,
             )
         )
+        for presence_key in (
+            "prompt_cache_key_present_at_ingress",
+            "prompt_cache_key_present_on_final_provider_body",
+            "cached_tokens_state",
+        ):
+            if presence_key in provider_cache_state:
+                metadata[presence_key] = provider_cache_state[presence_key]
     return {
         "provider_cache_state": provider_cache_state,
         "provider_cache_attempted": bool(

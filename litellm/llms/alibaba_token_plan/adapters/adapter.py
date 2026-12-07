@@ -482,6 +482,22 @@ def normalize_alibaba_token_plan_custom_tool_outputs(
     return updated_body
 
 
+def _drop_inbound_prompt_cache_key(
+    responses_api_request: dict[str, Any],
+    completion_kwargs: dict[str, Any],
+    litellm_metadata: dict[str, Any],
+) -> None:
+    """Drop the Codex prompt_cache_key before Token Plan egress.
+
+    Records presence only. The key value is never copied into metadata.
+    """
+    inbound_key = responses_api_request.pop("prompt_cache_key", None)
+    completion_kwargs.pop("prompt_cache_key", None)
+    inbound_present = isinstance(inbound_key, str) and bool(inbound_key.strip())
+    litellm_metadata["prompt_cache_key_present_at_ingress"] = inbound_present
+    litellm_metadata["prompt_cache_key_present_on_final_provider_body"] = False
+
+
 def _restore_codex_agent_message_payloads(
     request_body: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -539,6 +555,12 @@ async def prepare_codex_alibaba_token_plan_adapter_route(
         stream=bool(request_body.get("stream")),
         metadata=litellm_metadata,
     )
+    _drop_inbound_prompt_cache_key(
+        responses_api_request,
+        completion_kwargs,
+        litellm_metadata,
+    )
+    request_body["litellm_metadata"] = litellm_metadata
     is_auto_review = _is_codex_auto_review_request(request_body)
     auto_review_schema = _codex_auto_review_response_schema(request_body)
     if is_auto_review:

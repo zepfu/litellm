@@ -2436,12 +2436,16 @@ class LiteLLMCompletionResponsesConfig:
             and usage.prompt_tokens_details is not None
         ):
             prompt_details = usage.prompt_tokens_details
-            input_details_dict: Dict[str, int] = {}
-
-            if (
+            input_details_dict: Dict[str, Any] = {}
+            # Capture presence before the compatibility zero fill. The wire
+            # value stays 0 for clients that depend on it; session history
+            # reads cached_tokens_field_present instead of that fill.
+            cached_tokens_reported = (
                 hasattr(prompt_details, "cached_tokens")
                 and prompt_details.cached_tokens is not None
-            ):
+            )
+            input_details_dict["cached_tokens_field_present"] = cached_tokens_reported
+            if cached_tokens_reported:
                 input_details_dict["cached_tokens"] = prompt_details.cached_tokens
             else:
                 input_details_dict["cached_tokens"] = 0
