@@ -499,6 +499,14 @@ def test_should_keep_grok_sql_free_of_codex_input_floor() -> None:
     before_window = sql[: sql.index("LAG(")]
     assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" in before_window
     assert "end_time >=" not in before_window
+    # The session seed is not the only eligibility gate. Rows that enter
+    # LAG must repeat the Grok and side-channel checks, or a non-Grok or
+    # side-channel neighbor in the same session becomes the predecessor.
+    ordered_where = sql.split("WHERE sh.session_id IN (SELECT session_id FROM session_ids)", 1)[1]
+    ordered_where = ordered_where.split("SELECT", 1)[0]
+    assert "grok_side_channel" in ordered_where
+    assert "grok_cli_chat_proxy" in ordered_where
+    assert "client_name = 'grok-build'" in ordered_where
     assert "INTERVAL '30 minutes'" in sql
     _, _, outer = sql.partition("FROM ordered")
     assert "start_time >= $1::timestamptz" in outer

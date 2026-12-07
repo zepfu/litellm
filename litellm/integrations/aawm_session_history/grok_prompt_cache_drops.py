@@ -122,6 +122,13 @@ ordered AS (
       AND sh.start_time >= $1::timestamptz - INTERVAL '30 minutes'
       AND sh.start_time < $2::timestamptz
       AND sh.litellm_environment = $3::text
+      AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
+      AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
+      AND (
+            sh.client_name = 'grok-build'
+         OR sh.metadata ->> 'passthrough_route_family' = 'grok_cli_chat_proxy'
+         OR sh.metadata -> 'grok_prompt_cache_v1' IS NOT NULL
+      )
 )
 SELECT
     row_id,
