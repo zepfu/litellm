@@ -650,6 +650,13 @@ def summarize_cache_reuse(
     ``provider_cache_miss_reason``. Side-channel rows are excluded from
     both shares. Token totals are the measured sums, not rescaled.
 
+    A row whose ``input_tokens`` is not a positive ``int`` is not an
+    inference request. Zero-input and missing-input rows are counted only
+    as ``excluded_non_inference`` and do not enter either share
+    denominator. A positive input with an explicit cached zero remains a
+    request-level miss. A positive input with a positive cache read,
+    including ``partial_cache_hit``, remains a hit.
+
     ``requests_with_cache_read_share`` is positive reads over inference
     requests that reported usage. ``eligible_input_tokens_read_share`` is
     cached tokens over input tokens on those same reported rows. A
@@ -666,9 +673,14 @@ def summarize_cache_reuse(
     input_tokens = 0
     cached_tokens = 0
     excluded_side_channel = 0
+    excluded_non_inference = 0
     for row in rows:
         if row.get("side_channel") is True or row.get("grok_side_channel") is True:
             excluded_side_channel += 1
+            continue
+        raw_input = row.get("input_tokens")
+        if type(raw_input) is not int or raw_input <= 0:
+            excluded_non_inference += 1
             continue
         inference_requests += 1
         raw_cached = row.get("cached_tokens", row.get("cache_read_input_tokens"))
@@ -712,6 +724,7 @@ def summarize_cache_reuse(
         "partial_hits": partial_hits,
         "request_level_misses": request_level_misses,
         "excluded_side_channel": excluded_side_channel,
+        "excluded_non_inference": excluded_non_inference,
         "requests_with_cache_read_share": (positive_reads / reported_requests if reported_requests else None),
         "eligible_input_tokens": input_tokens,
         "cached_input_tokens": cached_tokens,
