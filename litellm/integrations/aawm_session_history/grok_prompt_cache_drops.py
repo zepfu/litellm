@@ -41,6 +41,9 @@ from litellm.integrations.aawm_session_history.writer import (
 # Parameters: $1 since, $2 until, $3 environment, $4 limit.
 # The loss and share bounds are inlined as integer literals matching the
 # pure predicate. NULL usage fails the comparisons and is not coerced to 0.
+# The predecessor window is applied before LAG. A predecessor that ended
+# more than 10 seconds before the requested window cannot satisfy the gap
+# predicate, so rows older than ``since - 10 seconds`` are not scanned.
 GROK_PROMPT_CACHE_RECENT_DROPS_SQL = """
 WITH ordered AS (
     SELECT
@@ -76,6 +79,8 @@ WITH ordered AS (
         ) AS prior_continuity
     FROM public.session_history AS sh
     WHERE sh.litellm_environment = $3::text
+      AND sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
+      AND sh.start_time < $2::timestamptz
       AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
       AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
       AND (
@@ -169,6 +174,14 @@ def _affinity_digest(continuity: Mapping[str, Any] | None) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _setting_digest(continuity: Mapping[str, Any] | None, field: str) -> str | None:
+    """Keyed model or tools digest stored on the continuity record. Absent is ``None``."""
+    if not isinstance(continuity, Mapping):
+        return None
+    value = continuity.get(field)
+    return value if isinstance(value, str) else None
+
+
 def _route_from_continuity(continuity: Mapping[str, Any] | None, *, fallback: str | None) -> str | None:
     if isinstance(continuity, Mapping):
         route = continuity.get("selected_route")
@@ -205,6 +218,10 @@ def _comparison_from_continuity(
         current_route=_route_from_continuity(current, fallback=current_route),
         prior_affinity_digest=_affinity_digest(prior),
         current_affinity_digest=_affinity_digest(current),
+        prior_model_digest=_setting_digest(prior, "model_digest"),
+        current_model_digest=_setting_digest(current, "model_digest"),
+        prior_tools_digest=_setting_digest(prior, "tools_digest"),
+        current_tools_digest=_setting_digest(current, "tools_digest"),
     )
 
 

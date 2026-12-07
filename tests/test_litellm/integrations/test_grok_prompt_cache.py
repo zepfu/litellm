@@ -10,6 +10,10 @@ from typing import Any
 
 from litellm.integrations.aawm_agent_identity import _build_session_history_record
 from litellm.integrations.aawm_session_history import grok_prompt_cache as grok
+from litellm.integrations.aawm_session_history.grok_cache_reuse import (
+    row_to_reuse_summary_input,
+    rows_to_reuse_summary,
+)
 from litellm.integrations.aawm_session_history.grok_prompt_cache_drops import (
     GROK_PROMPT_CACHE_RECENT_DROPS_SQL,
     project_grok_drop_row,
@@ -288,7 +292,10 @@ def test_should_count_partial_hit_as_cache_read_and_not_request_level_miss() -> 
 def test_should_project_matching_drop_without_raw_identifiers() -> None:
     prior = grok.record_forwarded_continuity(
         forwarded_headers={"x-grok-session-id": "session-SECRET", "x-grok-conv-id": "conv-1"},
-        shaped_body={"prompt_cache_key": "key-1", "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"}},
+        shaped_body={
+            "prompt_cache_key": "key-1",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+        },
     )
     current = grok.record_forwarded_continuity(
         forwarded_headers={"x-grok-session-id": "session-SECRET", "x-grok-conv-id": "conv-1"},
@@ -375,6 +382,82 @@ def test_should_classify_append_only_prefix_without_a_supplied_comparison() -> N
     assert projected["comparison"]["append_only"] is True
 
 
+def test_should_classify_model_and_tools_change_without_a_supplied_comparison() -> None:
+    shared = {"type": "message", "role": "user", "content": "same first item"}
+    tool_schema = {
+        "type": "function",
+        "name": "run_secret_tool",
+        "parameters": {"secret_field": "RAW TOOL SCHEMA"},
+    }
+    other_tool = {
+        "type": "function",
+        "name": "other_tool",
+        "parameters": {"secret_field": "OTHER RAW TOOL SCHEMA"},
+    }
+    prior = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-conv-id": "conv-1"},
+        shaped_body={
+            "model": "grok-4",
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [shared],
+            "tools": [tool_schema],
+        },
+    )
+    current = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-conv-id": "conv-1"},
+        shaped_body={
+            "model": "grok-4-fast",
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [shared],
+            "tools": [other_tool],
+        },
+    )
+    serialized = json.dumps({"prior": prior, "current": current})
+    assert "RAW TOOL SCHEMA" not in serialized
+    assert "OTHER RAW TOOL SCHEMA" not in serialized
+    assert "run_secret_tool" not in serialized
+    assert prior["model_digest"] != current["model_digest"]
+    assert prior["tools_digest"] != current["tools_digest"]
+    assert prior["selected_route"] == current["selected_route"] == "grok_cli_chat_proxy"
+    projected = project_grok_drop_row(_drop_row_from_continuity(prior=prior, current=current))
+    assert projected is not None
+    assert projected["classification"] == "changed"
+    assert projected["comparison"]["settings_changed"] == ["model", "tools"]
+    append_only_current = grok.record_forwarded_continuity(
+        forwarded_headers={"x-grok-conv-id": "conv-1"},
+        shaped_body={
+            "model": "grok-4",
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [shared, {"type": "message", "role": "user", "content": "added"}],
+            "tools": [tool_schema],
+        },
+    )
+    unchanged = project_grok_drop_row(_drop_row_from_continuity(prior=prior, current=append_only_current))
+    assert unchanged is not None
+    assert unchanged["classification"] == "unchanged_unexplained"
+    assert unchanged["comparison"]["relation"] == "appended"
+    assert unchanged["comparison"]["settings_changed"] == []
+    absent_model = grok.record_forwarded_continuity(
+        forwarded_headers={},
+        shaped_body={
+            "prompt_cache_key": "same-key",
+            "litellm_metadata": {"passthrough_route_family": "grok_cli_chat_proxy"},
+            "input": [shared],
+        },
+    )
+    assert absent_model["model_digest"] is None
+    assert absent_model["tools_digest"] is None
+    sanitized = grok.sanitize_grok_prompt_cache_namespace(
+        {**prior, "model_digest": "not-hex", "tools_digest": "RAW TOOL SCHEMA"}
+    )
+    assert sanitized is not None
+    assert sanitized["model_digest"] is None
+    assert sanitized["tools_digest"] is None
+
+
 def test_should_classify_changed_prefix_without_a_supplied_comparison() -> None:
     prior = grok.record_forwarded_continuity(
         forwarded_headers={},
@@ -410,6 +493,12 @@ def test_should_keep_grok_sql_free_of_codex_input_floor() -> None:
     assert "100000" not in sql
     assert "grok_side_channel" in sql
     assert "LIMIT $4::int" in sql
+    cte, _, outer = sql.partition("FROM ordered")
+    _select, _, cte_where = cte.partition("FROM public.session_history")
+    assert "LAG(" in _select
+    assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" in cte_where
+    assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" not in outer
+    assert "start_time >= $1::timestamptz" in outer
 
 
 def test_should_persist_sanitized_namespace_through_session_history_allowlist() -> None:
@@ -470,6 +559,54 @@ def test_should_persist_sanitized_namespace_through_session_history_allowlist() 
     serialized = json.dumps(record["metadata"])
     assert secret_session not in serialized
     assert secret_cache_key not in serialized
+
+
+def test_should_count_select_shaped_rows_through_the_reuse_adapter() -> None:
+    rows = [
+        {
+            "input_tokens": 100,
+            "cache_read_input_tokens": 40,
+            "provider_cache_miss": True,
+            "provider_cache_miss_reason": "partial_cache_hit",
+            "side_channel": False,
+        },
+        {
+            "input_tokens": 100,
+            "cache_read_input_tokens": 0,
+            "provider_cache_miss": True,
+            "provider_cache_miss_reason": "prompt_cache_key_requested_without_hit",
+            "side_channel": False,
+        },
+        {
+            "input_tokens": None,
+            "cache_read_input_tokens": None,
+            "provider_cache_miss": None,
+            "provider_cache_miss_reason": None,
+            "side_channel": False,
+        },
+        {
+            "input_tokens": 10_000,
+            "cache_read_input_tokens": 10_000,
+            "provider_cache_miss": True,
+            "provider_cache_miss_reason": None,
+            "side_channel": True,
+        },
+    ]
+    adapted = [row_to_reuse_summary_input(row) for row in rows]
+    assert adapted[0]["cached_tokens"] == 40
+    assert adapted[0]["usage_present"] is True
+    assert adapted[1]["cached_tokens"] == 0
+    assert adapted[2]["usage_present"] is False
+    assert adapted[3]["side_channel"] is True
+    summary = rows_to_reuse_summary(rows)
+    direct = grok.summarize_cache_reuse(adapted)
+    assert summary == direct
+    assert summary["excluded_side_channel"] == 1
+    assert summary["positive_cache_reads"] == 1
+    assert summary["partial_hits"] == 1
+    assert summary["explicit_zero_cache_reads"] == 1
+    assert summary["absent_usage"] == 1
+    assert summary["request_level_misses"] == 1
 
 
 def test_should_attach_continuity_without_copying_raw_headers() -> None:

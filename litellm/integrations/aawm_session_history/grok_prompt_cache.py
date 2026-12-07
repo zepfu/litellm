@@ -51,9 +51,7 @@ GROK_PROMPT_CACHE_SUPPORTED_VERSION = PROMPT_CACHE_METADATA_VERSION
 # raw session id or cache key from being recoverable by a naked SHA-256.
 _DIGEST_DOMAIN = b"aawm.grok_prompt_cache.v1"
 _PREFIX_ITEM_CAP = 512
-_ITEM_TYPE_VALUES = frozenset(
-    item.value for item in InputItemType if item is not InputItemType.END_OF_INPUT
-)
+_ITEM_TYPE_VALUES = frozenset(item.value for item in InputItemType if item is not InputItemType.END_OF_INPUT)
 
 CONTINUITY_FIELDS: tuple[str, ...] = (
     "x-grok-conv-id",
@@ -132,6 +130,30 @@ def _header_value(headers: Mapping[str, Any] | None, name: str) -> str | None:
     return None
 
 
+def _model_name(body: Mapping[str, Any] | None) -> str | None:
+    """Shaped-body model. Absent or blank is ``None`` so the digest stays absent."""
+    if not isinstance(body, Mapping):
+        return None
+    model = body.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return None
+
+
+def _tools_canonical(body: Mapping[str, Any] | None) -> str | None:
+    """Canonical JSON of a non-empty tools list. The schema text is not stored.
+
+    Absent or empty tools return ``None``. The caller digests this string
+    and discards it.
+    """
+    if not isinstance(body, Mapping):
+        return None
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return None
+    return json.dumps(tools, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def _requested_cache_key(body: Mapping[str, Any] | None) -> str | None:
     """Read the cache key from the shaped body. Never returns the raw key."""
     if not isinstance(body, Mapping):
@@ -203,6 +225,8 @@ def record_forwarded_continuity(
     session_id = _header_value(forwarded_headers, "x-grok-session-id")
     turn_idx = _header_value(forwarded_headers, "x-grok-turn-idx")
     cache_key = _requested_cache_key(shaped_body)
+    model_digest = _digest(_model_name(shaped_body))
+    tools_digest = _digest(_tools_canonical(shaped_body))
     if upstream_request_id is None:
         upstream_request_id = _header_value(forwarded_headers, "x-grok-req-id") or _header_value(
             forwarded_headers, "x-request-id"
@@ -227,6 +251,8 @@ def record_forwarded_continuity(
         "provider_response_id": _bounded_id(provider_response_id),
         "continuity_present": present,
         "continuity_digests": digests,
+        "model_digest": model_digest,
+        "tools_digest": tools_digest,
         "provider_diagnostic": None,
     }
     recorded.update(_prefix_evidence(shaped_body))
@@ -283,13 +309,16 @@ def _snapshot_from_prefix(
     item_types: Sequence[str],
     route: str | None,
     affinity_digest: str | None,
+    model_digest: str | None = None,
+    tools_digest: str | None = None,
 ) -> PromptSnapshot | None:
     """Project a Grok prefix onto the D1-802 snapshot shape.
 
     Item fingerprints are already keyed digests (hex), never raw prompt
-    text. Route and affinity become the model and cache-settings domains
-    so ``build_comparison`` reports a changed prefix or changed affinity
-    without a second algorithm.
+    text. The model digest and the route stay separate domains: the model
+    digest is ``MODEL`` and the route is ``SERVICE_TIER``. Tools occupy
+    ``TOOLS``. Affinity stays ``CACHE_SETTINGS``. A digest present on only
+    one side differs from a missing digest; both missing is not a change.
     """
     if len(item_fingerprints) != len(item_types):
         return None
@@ -307,8 +336,12 @@ def _snapshot_from_prefix(
         typed.append(item_type)
         fingerprints.append(_fingerprint(raw_fingerprint))
     settings: list[tuple[FingerprintDomain, bytes]] = []
+    if model_digest is not None:
+        settings.append((FingerprintDomain.MODEL, _fingerprint(model_digest)))
     if route is not None:
-        settings.append((FingerprintDomain.MODEL, _fingerprint(route)))
+        settings.append((FingerprintDomain.SERVICE_TIER, _fingerprint(route)))
+    if tools_digest is not None:
+        settings.append((FingerprintDomain.TOOLS, _fingerprint(tools_digest)))
     if affinity_digest is not None:
         settings.append((FingerprintDomain.CACHE_SETTINGS, _fingerprint(affinity_digest)))
     return PromptSnapshot(
@@ -332,6 +365,10 @@ def compare_prefix_and_routing(
     current_route: str | None = None,
     prior_affinity_digest: str | None = None,
     current_affinity_digest: str | None = None,
+    prior_model_digest: str | None = None,
+    current_model_digest: str | None = None,
+    prior_tools_digest: str | None = None,
+    current_tools_digest: str | None = None,
     prior_unavailable_reason: str | None = None,
 ) -> dict[str, Any]:
     """Compare prefix and routing through D1-802 ``build_comparison``.
@@ -355,12 +392,16 @@ def compare_prefix_and_routing(
             item_types=prior_item_types or ("message",) * len(prior_item_fingerprints or ()),
             route=prior_route,
             affinity_digest=prior_affinity_digest,
+            model_digest=prior_model_digest,
+            tools_digest=prior_tools_digest,
         )
         current = _snapshot_from_prefix(
             item_fingerprints=current_item_fingerprints or (),
             item_types=current_item_types or ("message",) * len(current_item_fingerprints or ()),
             route=current_route,
             affinity_digest=current_affinity_digest,
+            model_digest=current_model_digest,
+            tools_digest=current_tools_digest,
         )
         if prior is None or current is None:
             reason = ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE
@@ -671,9 +712,7 @@ def summarize_cache_reuse(
         "partial_hits": partial_hits,
         "request_level_misses": request_level_misses,
         "excluded_side_channel": excluded_side_channel,
-        "requests_with_cache_read_share": (
-            positive_reads / reported_requests if reported_requests else None
-        ),
+        "requests_with_cache_read_share": (positive_reads / reported_requests if reported_requests else None),
         "eligible_input_tokens": input_tokens,
         "cached_input_tokens": cached_tokens,
         "eligible_input_tokens_read_share": (cached_tokens / input_tokens if input_tokens else None),
@@ -713,6 +752,8 @@ def sanitize_grok_prompt_cache_namespace(value: Any) -> dict[str, Any] | None:
         "provider_response_id": _bounded_id(value.get("provider_response_id")),
         "continuity_present": safe_present,
         "continuity_digests": safe_digests,
+        "model_digest": _hex_digest(value.get("model_digest")),
+        "tools_digest": _hex_digest(value.get("tools_digest")),
         "provider_diagnostic": _provider_diagnostic(value.get("provider_diagnostic")),
     }
     prefix = _sanitized_prefix(value)
