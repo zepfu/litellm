@@ -158,13 +158,25 @@ def _optional_str(value: Any) -> str | None:
 
 
 def _mapping(value: Any) -> dict[str, Any]:
+    """Copy a row or metadata value into a plain dict.
+
+    asyncpg.Record implements the mapping interface, but ``dict(record)``
+    is not reliable and a Mapping that is not a ``dict`` subclass must
+    still yield its items. A record-like object with ``.items()`` is
+    accepted the same way.
+    """
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except json.JSONDecodeError:
             return {}
-    if isinstance(value, Mapping):
-        return dict(value)
+    if isinstance(value, Mapping) or callable(getattr(value, "items", None)):
+        try:
+            copied = dict(value.items())
+        except (TypeError, ValueError, AttributeError):
+            return {}
+        if isinstance(copied, dict):
+            return copied
     return {}
 
 
@@ -210,11 +222,14 @@ def _row_is_compaction_event(row: Mapping[str, Any]) -> bool:
 
 
 def _immediate_resume(prior: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
-    if current.get("compact_summary_role") == "resume_context":
-        return True
+    """The next request after a compaction event, and only that request.
+
+    A later ordinary call can still carry ``resume_context`` from the
+    compaction summary. That role alone is not an immediate resume.
+    """
     return (
         _row_is_compaction_event(prior)
-        and current.get("is_compact_summary") is False
+        and not _row_is_compaction_event(current)
     )
 
 
@@ -232,15 +247,34 @@ def _request_id(row: Mapping[str, Any]) -> str | None:
     )
 
 
+def _stored_prefix_evidence(metadata: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Closed prefix lists stored on the row. Absent lists stay absent."""
+    types = metadata.get("prefix_item_types")
+    fingerprints = metadata.get("prefix_item_fingerprints")
+    if not isinstance(types, list) or not isinstance(fingerprints, list):
+        return None
+    if not all(isinstance(item, str) for item in types):
+        return None
+    if not all(isinstance(item, str) for item in fingerprints):
+        return None
+    evidence: dict[str, Any] = {
+        "prefix_item_types": list(types),
+        "prefix_item_fingerprints": list(fingerprints),
+    }
+    if metadata.get("prefix_truncated") is True:
+        evidence["prefix_truncated"] = True
+    return evidence
+
+
 def comparison_from_session_rows(
     prior: Mapping[str, Any],
     current: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Build the dict ``compare_adapter_prompt_cache`` expects from two rows.
 
-    Compaction is an ``is_compact_summary`` event. Immediate resume is the
-    next row whose role is ``resume_context``, or a non-compaction row that
-    follows a compaction event. Missing usage stays missing.
+    Compaction is an ``is_compact_summary`` event. Immediate resume is only
+    the next non-compaction row after that event. ``resume_context`` on a
+    later call is not enough. Missing usage stays missing.
     """
     prior_metadata = _mapping(prior.get("metadata"))
     current_metadata = _mapping(current.get("metadata"))
@@ -275,6 +309,12 @@ def comparison_from_session_rows(
         "lane": _optional_str(prior.get("provider")),
         "account_identity": _optional_str(prior_metadata.get("provider_account_hash")),
     }
+    prior_prefix = _stored_prefix_evidence(prior_metadata)
+    current_prefix = _stored_prefix_evidence(current_metadata)
+    if prior_prefix is not None:
+        prior_payload.update(prior_prefix)
+    if current_prefix is not None:
+        payload.update(current_prefix)
     if provider == "zai_coding_plan":
         payload["zcode_session_header_present"] = _optional_bool(
             current_metadata.get("zcode_session_header_present")
@@ -467,7 +507,7 @@ async def report_adapter_cache_pairs(
                 until,
                 limit,
             )
-    records = [_mapping(row) if not isinstance(row, Mapping) else dict(row) for row in rows]
+    records = [_mapping(row) for row in rows]
     in_window = []
     for record in records:
         start = record.get("start_time")
