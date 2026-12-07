@@ -496,13 +496,13 @@ def test_should_keep_grok_sql_free_of_codex_input_floor() -> None:
     assert "100000" not in sql
     assert "grok_side_channel" in sql
     assert "LIMIT $4::int" in sql
-    cte, _, outer = sql.partition("FROM ordered")
-    _select, _, cte_where = cte.partition("FROM public.session_history")
-    assert "LAG(" in _select
-    assert "end_time >= $1::timestamptz - INTERVAL '10 seconds'" in cte_where
-    assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" not in cte_where
-    assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" not in outer
+    before_window = sql[: sql.index("LAG(")]
+    assert "start_time >= $1::timestamptz - INTERVAL '10 seconds'" in before_window
+    assert "end_time >=" not in before_window
+    assert "INTERVAL '30 minutes'" in sql
+    _, _, outer = sql.partition("FROM ordered")
     assert "start_time >= $1::timestamptz" in outer
+    assert "start_time <= prior_end_time + INTERVAL '10 seconds'" in outer
 
 
 def test_should_persist_sanitized_namespace_through_session_history_allowlist() -> None:

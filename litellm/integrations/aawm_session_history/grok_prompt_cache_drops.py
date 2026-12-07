@@ -43,13 +43,49 @@ from litellm.integrations.aawm_session_history.writer import (
 # Parameters: $1 since, $2 until, $3 environment, $4 limit.
 # The loss and share bounds are inlined as integer literals matching the
 # pure predicate. NULL usage fails the comparisons and is not coerced to 0.
-# The predecessor window is applied before LAG. The gap predicate only
-# needs the predecessor's ``end_time`` to be at least ``since - 10 seconds``.
-# Filtering on ``start_time`` drops a long request that started before the
-# lookbehind and ended inside it, so the CTE bounds ``end_time`` instead.
-# The outer filter still returns only current rows inside ``[since, until)``.
+# The first filter is a ``start_time`` range so
+# ``session_history_start_time_idx`` can bound the scan. There is no
+# ``end_time`` index, and filtering the environment on ``end_time`` scans
+# every row. A predecessor that started before the 10-second edge is found
+# by a 30-minute lookback limited to session ids that already have a row in
+# the requested window. The outer filter still returns only current rows
+# inside ``[since, until)`` and keeps the 0..10 second gap predicate.
 GROK_PROMPT_CACHE_RECENT_DROPS_SQL = """
-WITH ordered AS (
+WITH in_window AS (
+    SELECT
+        sh.id AS row_id,
+        sh.litellm_call_id,
+        sh.session_id,
+        sh.provider_response_id,
+        sh.model,
+        sh.litellm_environment,
+        sh.client_name,
+        sh.start_time,
+        sh.end_time,
+        sh.input_tokens,
+        sh.cache_read_input_tokens,
+        sh.provider_cache_status,
+        sh.provider_cache_miss,
+        sh.provider_cache_miss_reason,
+        sh.metadata
+    FROM public.session_history AS sh
+    WHERE sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
+      AND sh.start_time < $2::timestamptz
+      AND sh.litellm_environment = $3::text
+      AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
+      AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
+      AND (
+            sh.client_name = 'grok-build'
+         OR sh.metadata ->> 'passthrough_route_family' = 'grok_cli_chat_proxy'
+         OR sh.metadata -> 'grok_prompt_cache_v1' IS NOT NULL
+      )
+),
+session_ids AS (
+    SELECT DISTINCT session_id
+    FROM in_window
+    WHERE session_id IS NOT NULL
+),
+ordered AS (
     SELECT
         sh.id AS row_id,
         sh.litellm_call_id,
@@ -82,16 +118,10 @@ WITH ordered AS (
             PARTITION BY sh.session_id ORDER BY sh.start_time, sh.id
         ) AS prior_continuity
     FROM public.session_history AS sh
-    WHERE sh.litellm_environment = $3::text
-      AND sh.end_time >= $1::timestamptz - INTERVAL '10 seconds'
+    WHERE sh.session_id IN (SELECT session_id FROM session_ids)
+      AND sh.start_time >= $1::timestamptz - INTERVAL '30 minutes'
       AND sh.start_time < $2::timestamptz
-      AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
-      AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
-      AND (
-            sh.client_name = 'grok-build'
-         OR sh.metadata ->> 'passthrough_route_family' = 'grok_cli_chat_proxy'
-         OR sh.metadata -> 'grok_prompt_cache_v1' IS NOT NULL
-      )
+      AND sh.litellm_environment = $3::text
 )
 SELECT
     row_id,
