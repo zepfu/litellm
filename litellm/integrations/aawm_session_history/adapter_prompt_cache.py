@@ -186,6 +186,25 @@ def _prefix_comparison(
     return build_comparison(prior_built.snapshot, current_built.snapshot).to_safe_dict()
 
 
+def _known_token_counts(
+    prior_cached: Any,
+    current_cached: Any,
+    prior_input: Any,
+    current_input: Any,
+) -> dict[str, int]:
+    """Keep integer counts even when the pair cannot be classified."""
+    counts: dict[str, int] = {}
+    if isinstance(prior_cached, int):
+        counts["prior_cached_tokens"] = prior_cached
+    if isinstance(current_cached, int):
+        counts["current_cached_tokens"] = current_cached
+    if isinstance(prior_input, int):
+        counts["prior_input_tokens"] = prior_input
+    if isinstance(current_input, int):
+        counts["current_input_tokens"] = current_input
+    return counts
+
+
 def _classify_token_change(
     prior: Mapping[str, Any],
     current: Mapping[str, Any],
@@ -194,9 +213,13 @@ def _classify_token_change(
     current_cached = current.get("cached_tokens")
     prior_input = prior.get("input_tokens")
     current_input = current.get("input_tokens")
+    counts = _known_token_counts(
+        prior_cached, current_cached, prior_input, current_input
+    )
+    usable_states = {"positive", "explicit_zero"}
     if (
-        prior.get("cached_tokens_state") != "positive"
-        or current.get("cached_tokens_state") not in {"positive", "explicit_zero"}
+        prior.get("cached_tokens_state") not in usable_states
+        or current.get("cached_tokens_state") not in usable_states
         or not isinstance(prior_cached, int)
         or not isinstance(current_cached, int)
         or not isinstance(prior_input, int)
@@ -205,6 +228,7 @@ def _classify_token_change(
         return {
             "classification": "unavailable",
             "unavailable_reason": "cached_token_usage_missing",
+            **counts,
         }
     prior_share = _share(prior_cached, prior_input)
     current_share = _share(current_cached, current_input)

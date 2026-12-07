@@ -187,18 +187,21 @@ def _epoch_seconds(value: Any) -> float | None:
 
 
 def _cached_state(row: Mapping[str, Any], metadata: Mapping[str, Any]) -> dict[str, Any]:
-    """Keep a missing cached count missing. Do not coerce it to zero."""
+    """Keep a missing cached count missing. Do not coerce it to zero.
+
+    ``cache_read_input_tokens`` is ``NOT NULL DEFAULT 0``. A zero without
+    ``cached_tokens_state`` is that default, not a provider-reported zero.
+    Only ``cached_tokens_state == "explicit_zero"`` is an explicit zero.
+    A positive column value cannot be the integer default.
+    """
     state = metadata.get("cached_tokens_state")
     if state not in {"positive", "explicit_zero", "missing", "unknown"}:
         cached = _optional_int(row.get("cache_read_input_tokens"))
-        if cached is None:
-            state = "unknown"
-        elif cached > 0:
+        if cached is not None and cached > 0:
             state = "positive"
         else:
-            # A stored 0 is a provider-reported zero. Missing usage is NULL,
-            # not a zero column. Historical rows have no presence flag.
-            state = "explicit_zero"
+            state = "unknown"
+            cached = None
         return {"cached_tokens": cached, "cached_tokens_state": state}
     cached = _optional_int(metadata.get("cached_tokens"))
     if cached is None:
