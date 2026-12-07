@@ -1,0 +1,511 @@
+"""Deployed consecutive-request cache reporting for Kimi, Z.AI, and Alibaba.
+
+The comparison itself stays in ``adapter_prompt_cache``. This module turns
+two session-history rows into that input, stores only the closed diagnosis,
+and reads the last two token-bearing rows per session. It does not persist
+prepared bodies, fingerprint configuration, scope, prompts, tool results,
+cache keys, or header values.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
+from typing import Any
+
+from litellm.integrations.aawm_session_history.adapter_prompt_cache import (
+    compare_adapter_prompt_cache,
+)
+from litellm.integrations.aawm_session_history.codex_prompt_cache_drops import (
+    _REQUIRED_DATABASE_NAME,
+    validate_limit_and_timeout,
+)
+from litellm.integrations.aawm_session_history.writer import (
+    _get_aawm_session_history_pool,
+)
+
+ADAPTER_PROMPT_CACHE_METADATA_KEY = "adapter_prompt_cache_v1"
+ADAPTER_PROMPT_CACHE_PRIOR_KEY = "adapter_prompt_cache_prior"
+ADAPTER_PROMPT_CACHE_FAMILIES = frozenset(
+    {"kimi_code", "zai_coding_plan", "alibaba_token_plan"}
+)
+_LOOKBEHIND = timedelta(seconds=10)
+
+# Parameters: $1 since, $2 until, $3 limit.
+# The time range is applied before the window. The 10-second lookbehind
+# lets a pair whose prior row starts just before ``since`` still be the
+# predecessor, without scanning the rest of the table.
+ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL = """
+WITH ranged AS (
+    SELECT
+        sh.session_id,
+        sh.provider,
+        sh.model,
+        sh.litellm_call_id,
+        sh.provider_response_id,
+        sh.start_time,
+        sh.end_time,
+        sh.input_tokens,
+        sh.cache_read_input_tokens,
+        sh.is_compact_summary,
+        sh.compact_summary_role,
+        sh.metadata
+    FROM public.session_history AS sh
+    WHERE sh.provider IN ('kimi_code', 'zai_coding_plan', 'alibaba_token_plan')
+      AND sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
+      AND sh.start_time < $2::timestamptz
+      AND (
+            sh.input_tokens IS NOT NULL
+         OR sh.cache_read_input_tokens IS NOT NULL
+         OR sh.metadata ->> 'cached_tokens_state' IS NOT NULL
+      )
+),
+ordered AS (
+    SELECT
+        ranged.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY ranged.session_id
+            ORDER BY ranged.start_time DESC, ranged.litellm_call_id DESC
+        ) AS recency
+    FROM ranged
+)
+SELECT
+    session_id,
+    provider,
+    model,
+    litellm_call_id,
+    provider_response_id,
+    start_time,
+    end_time,
+    input_tokens,
+    cache_read_input_tokens,
+    is_compact_summary,
+    compact_summary_role,
+    metadata
+FROM ordered
+WHERE recency <= 2
+ORDER BY session_id, start_time, litellm_call_id
+LIMIT $3::int
+"""
+
+_CLOSED_DIAGNOSIS_FIELDS = (
+    "availability",
+    "unavailable_reason",
+    "classification",
+    "compaction",
+    "immediate_resume",
+    "request_order",
+    "prior_request_order",
+    "idle_gap_seconds",
+    "route",
+    "lane",
+    "retry",
+    "failover",
+    "request_id",
+    "prior_request_id",
+    "account_identity",
+    "rapid_cached_token_loss",
+    "zcode_session_header_present",
+    "zcode_session_header_prior_present",
+    "zcode_session_header_stable",
+    "compaction_tokens_visible",
+    "uncached_compaction_tokens_hidden",
+)
+_TOKEN_CHANGE_FIELDS = (
+    "classification",
+    "prior_cached_tokens",
+    "current_cached_tokens",
+    "prior_input_tokens",
+    "current_input_tokens",
+    "prior_cached_share",
+    "current_cached_share",
+    "cached_tokens_fell",
+    "input_grew",
+)
+_PREFIX_FIELDS = (
+    "availability",
+    "unavailable_reason",
+    "relation",
+    "append_only",
+    "settings_changed",
+)
+_CURRENT_DATABASE_SQL = "SELECT current_database()"
+
+
+def _optional_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _optional_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _optional_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _optional_str(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    if isinstance(value, Mapping):
+        return dict(value)
+    return {}
+
+
+def _epoch_seconds(value: Any) -> float | None:
+    if isinstance(value, datetime):
+        return value.timestamp()
+    return _optional_float(value)
+
+
+def _cached_state(row: Mapping[str, Any], metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep a missing cached count missing. Do not coerce it to zero."""
+    state = metadata.get("cached_tokens_state")
+    if state not in {"positive", "explicit_zero", "missing", "unknown"}:
+        cached = _optional_int(row.get("cache_read_input_tokens"))
+        if cached is None:
+            state = "unknown"
+        elif cached > 0:
+            state = "positive"
+        else:
+            state = "unknown"
+            cached = None
+        return {"cached_tokens": cached, "cached_tokens_state": state}
+    cached = _optional_int(metadata.get("cached_tokens"))
+    if cached is None:
+        cached = _optional_int(row.get("cache_read_input_tokens"))
+    if state == "missing":
+        cached = None
+    elif state == "explicit_zero":
+        cached = 0
+    elif state == "unknown":
+        cached = None
+    elif state == "positive" and (cached is None or cached <= 0):
+        state = "unknown"
+        cached = None
+    return {"cached_tokens": cached, "cached_tokens_state": state}
+
+
+def _row_is_compaction_event(row: Mapping[str, Any]) -> bool:
+    return (
+        row.get("is_compact_summary") is True
+        and row.get("compact_summary_role") == "event"
+    )
+
+
+def _immediate_resume(prior: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    if current.get("compact_summary_role") == "resume_context":
+        return True
+    return (
+        _row_is_compaction_event(prior)
+        and current.get("is_compact_summary") is False
+    )
+
+
+def _idle_gap_seconds(prior: Mapping[str, Any], current: Mapping[str, Any]) -> float | None:
+    start = _epoch_seconds(current.get("start_time"))
+    end = _epoch_seconds(prior.get("end_time"))
+    if start is None or end is None:
+        return None
+    return start - end
+
+
+def _request_id(row: Mapping[str, Any]) -> str | None:
+    return _optional_str(row.get("provider_response_id")) or _optional_str(
+        row.get("litellm_call_id")
+    )
+
+
+def comparison_from_session_rows(
+    prior: Mapping[str, Any],
+    current: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the dict ``compare_adapter_prompt_cache`` expects from two rows.
+
+    Compaction is an ``is_compact_summary`` event. Immediate resume is the
+    next row whose role is ``resume_context``, or a non-compaction row that
+    follows a compaction event. Missing usage stays missing.
+    """
+    prior_metadata = _mapping(prior.get("metadata"))
+    current_metadata = _mapping(current.get("metadata"))
+    prior_usage = _cached_state(prior, prior_metadata)
+    current_usage = _cached_state(current, current_metadata)
+    prior_input = _optional_int(prior.get("input_tokens"))
+    current_input = _optional_int(current.get("input_tokens"))
+    provider = _optional_str(current.get("provider")) or _optional_str(prior.get("provider"))
+    # Do not nest ``usage``. The helper prefers that object and then treats a
+    # missing cached count as unknown, which would hide the row counts.
+    payload: dict[str, Any] = {
+        **current_usage,
+        "input_tokens": current_input,
+        "compaction": _row_is_compaction_event(current),
+        "immediate_resume": _immediate_resume(prior, current),
+        "idle_gap_seconds": _idle_gap_seconds(prior, current),
+        "route": _optional_str(current_metadata.get("passthrough_route_family"))
+        or _optional_str(current_metadata.get("route_family")),
+        "lane": provider,
+        "retry": _optional_bool(current_metadata.get("retry")),
+        "failover": _optional_bool(current_metadata.get("failover")),
+        "request_id": _request_id(current),
+        "account_identity": _optional_str(current_metadata.get("provider_account_hash")),
+    }
+    prior_payload: dict[str, Any] = {
+        **prior_usage,
+        "input_tokens": prior_input,
+        "compaction": _row_is_compaction_event(prior),
+        "request_id": _request_id(prior),
+        "route": _optional_str(prior_metadata.get("passthrough_route_family"))
+        or _optional_str(prior_metadata.get("route_family")),
+        "lane": _optional_str(prior.get("provider")),
+        "account_identity": _optional_str(prior_metadata.get("provider_account_hash")),
+    }
+    if provider == "zai_coding_plan":
+        payload["zcode_session_header_present"] = _optional_bool(
+            current_metadata.get("zcode_session_header_present")
+        )
+        prior_payload["zcode_session_header_present"] = _optional_bool(
+            prior_metadata.get("zcode_session_header_present")
+        )
+        current_digest = _optional_str(current_metadata.get("zcode_session_header_digest"))
+        prior_digest = _optional_str(prior_metadata.get("zcode_session_header_digest"))
+        if current_digest is not None and prior_digest is not None:
+            payload["zcode_session_header_stable"] = current_digest == prior_digest
+    return compare_adapter_prompt_cache(prior_payload, payload)
+
+
+def _closed_prefix(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    closed: dict[str, Any] = {}
+    availability = value.get("availability")
+    if isinstance(availability, str):
+        closed["availability"] = availability
+    reason = value.get("unavailable_reason")
+    if isinstance(reason, str):
+        closed["unavailable_reason"] = reason
+    relation = value.get("relation")
+    if isinstance(relation, str):
+        closed["relation"] = relation
+    append_only = value.get("append_only")
+    if isinstance(append_only, bool):
+        closed["append_only"] = append_only
+    settings = value.get("settings_changed")
+    if isinstance(settings, list) and all(isinstance(item, str) for item in settings):
+        closed["settings_changed"] = list(settings)
+    return closed or None
+
+
+def _closed_token_change(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    closed: dict[str, Any] = {}
+    for key in _TOKEN_CHANGE_FIELDS:
+        item = value.get(key)
+        if key in {"prior_cached_tokens", "current_cached_tokens", "prior_input_tokens", "current_input_tokens"}:
+            parsed = _optional_int(item)
+            if parsed is not None or item is None and key in value:
+                closed[key] = parsed
+            continue
+        if key in {"prior_cached_share", "current_cached_share"}:
+            parsed_float = _optional_float(item)
+            if parsed_float is not None or item is None and key in value:
+                closed[key] = parsed_float
+            continue
+        if key in {"cached_tokens_fell", "input_grew"} and isinstance(item, bool):
+            closed[key] = item
+            continue
+        if key == "classification" and isinstance(item, str):
+            closed[key] = item
+    return closed or None
+
+
+def sanitize_adapter_prompt_cache_diagnosis(diagnosis: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the closed diagnosis. Drop bodies, keys, scope, and header values."""
+    closed: dict[str, Any] = {}
+    for key in _CLOSED_DIAGNOSIS_FIELDS:
+        if key not in diagnosis:
+            continue
+        value = diagnosis.get(key)
+        if key in {
+            "availability",
+            "unavailable_reason",
+            "classification",
+            "route",
+            "lane",
+            "request_id",
+            "prior_request_id",
+            "account_identity",
+        }:
+            if isinstance(value, str) or value is None:
+                closed[key] = value
+            continue
+        if key in {
+            "compaction",
+            "immediate_resume",
+            "retry",
+            "failover",
+            "rapid_cached_token_loss",
+            "zcode_session_header_present",
+            "zcode_session_header_prior_present",
+            "zcode_session_header_stable",
+            "compaction_tokens_visible",
+            "uncached_compaction_tokens_hidden",
+        }:
+            if isinstance(value, bool) or value is None:
+                closed[key] = value
+            continue
+        if key in {"request_order", "prior_request_order"}:
+            parsed = _optional_int(value)
+            if parsed is not None or value is None:
+                closed[key] = parsed
+            continue
+        if key == "idle_gap_seconds":
+            parsed_float = _optional_float(value)
+            if parsed_float is not None or value is None:
+                closed[key] = parsed_float
+    token_change = _closed_token_change(diagnosis.get("token_change"))
+    if token_change is not None:
+        closed["token_change"] = token_change
+    prefix = _closed_prefix(diagnosis.get("prefix_comparison"))
+    if prefix is not None:
+        closed["prefix_comparison"] = prefix
+    return closed
+
+
+def attach_adapter_cache_comparison(
+    metadata: dict[str, Any],
+    diagnosis: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Store a sanitized diagnosis under ``adapter_prompt_cache_v1``."""
+    stored = sanitize_adapter_prompt_cache_diagnosis(diagnosis)
+    metadata[ADAPTER_PROMPT_CACHE_METADATA_KEY] = stored
+    return stored
+
+
+def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        session_id = row.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            continue
+        grouped.setdefault(session_id, []).append(row)
+    diagnoses: list[dict[str, Any]] = []
+    for session_rows in grouped.values():
+        ordered = sorted(
+            session_rows,
+            key=lambda row: (
+                _epoch_seconds(row.get("start_time")) or 0.0,
+                row.get("litellm_call_id") or "",
+            ),
+        )
+        if len(ordered) < 2:
+            continue
+        prior, current = ordered[-2], ordered[-1]
+        current_start = _epoch_seconds(current.get("start_time"))
+        diagnosis = sanitize_adapter_prompt_cache_diagnosis(
+            comparison_from_session_rows(prior, current)
+        )
+        diagnosis["provider"] = _optional_str(current.get("provider"))
+        diagnosis["model"] = _optional_str(current.get("model"))
+        if current_start is not None:
+            diagnosis["current_start_epoch"] = current_start
+        diagnoses.append(diagnosis)
+    return diagnoses
+
+
+async def report_adapter_cache_pairs(
+    *,
+    since: datetime,
+    until: datetime,
+    limit: int = 200,
+    timeout_ms: int = 5_000,
+) -> dict[str, Any]:
+    """Read the last two token-bearing rows per session and diagnose them.
+
+    One statement. The time range is applied before the window, with a
+    10-second lookbehind so a predecessor just outside ``since`` is still
+    visible. No prompt text is projected.
+    """
+    if since.tzinfo is None or until.tzinfo is None:
+        raise ValueError("since and until must be timezone-aware")
+    if since >= until:
+        raise ValueError("since must be earlier than until")
+    validate_limit_and_timeout(limit=limit, timeout_ms=timeout_ms)
+    pool = await _get_aawm_session_history_pool()
+    async with pool.acquire() as conn:
+        database_name = await conn.fetchval(_CURRENT_DATABASE_SQL)
+        if database_name != _REQUIRED_DATABASE_NAME:
+            raise RuntimeError(
+                "adapter prompt-cache pair queries require database "
+                f"{_REQUIRED_DATABASE_NAME!r}; connected database is {database_name!r}"
+            )
+        async with conn.transaction():
+            await conn.execute("SET TRANSACTION READ ONLY")
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1::text, true)",
+                f"{timeout_ms}ms",
+            )
+            rows = await conn.fetch(
+                ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL,
+                since,
+                until,
+                limit,
+            )
+    records = [_mapping(row) if not isinstance(row, Mapping) else dict(row) for row in rows]
+    in_window = []
+    for record in records:
+        start = record.get("start_time")
+        if isinstance(start, datetime) and since <= start < until:
+            in_window.append(record)
+            continue
+        start_epoch = _epoch_seconds(start)
+        since_epoch = since.timestamp()
+        until_epoch = until.timestamp()
+        if start_epoch is not None and since_epoch <= start_epoch < until_epoch:
+            in_window.append(record)
+    diagnoses = [
+        item
+        for item in _pair_diagnoses(records)
+        if (item.get("current_start_epoch") or 0) >= since.timestamp()
+        and (item.get("current_start_epoch") or 0) < until.timestamp()
+    ]
+    for item in diagnoses:
+        item.pop("current_start_epoch", None)
+    return {
+        "database": database_name,
+        "since": since,
+        "until": until,
+        "lookbehind": _LOOKBEHIND,
+        "limit": limit,
+        "timeout_ms": timeout_ms,
+        "truncated": len(in_window) >= limit,
+        "diagnoses": diagnoses,
+    }
+
+
+__all__ = [
+    "ADAPTER_PROMPT_CACHE_FAMILIES",
+    "ADAPTER_PROMPT_CACHE_METADATA_KEY",
+    "ADAPTER_PROMPT_CACHE_PRIOR_KEY",
+    "ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL",
+    "attach_adapter_cache_comparison",
+    "comparison_from_session_rows",
+    "report_adapter_cache_pairs",
+    "sanitize_adapter_prompt_cache_diagnosis",
+]

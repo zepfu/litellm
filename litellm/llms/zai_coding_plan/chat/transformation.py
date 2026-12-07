@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from typing import Any, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -35,6 +37,7 @@ ZAI_CODING_PLAN_REASONING_EFFORT_MAP = {
 }
 ZAI_CODING_PLAN_REASONING_EFFORTS = ("low", "high", "max")
 _DEFAULT_THINKING = {"type": "enabled", "clear_thinking": False}
+_ZCODE_SESSION_DIGEST_DOMAIN = b"aawm.zcode_session.v1"
 _CANONICAL_API_BASE = ZAI_CODING_PLAN_API_BASE.rstrip("/")
 _CANONICAL_COMPLETIONS_URL = ZAI_CODING_PLAN_CHAT_COMPLETIONS_URL.rstrip("/")
 
@@ -297,6 +300,35 @@ class ZAICodingPlanChatConfig(OpenAIGPTConfig):
         request.pop("thinking", None)
         return request
 
+    @staticmethod
+    def _record_zcode_session_digest(
+        litellm_params: dict,
+        identity: dict,
+    ) -> None:
+        """Store presence and a keyed digest, never the session header value.
+
+        The metadata dict is the same object the adapter already uses for
+        ``prompt_cache_key_present_on_final_provider_body``.
+        """
+        if not isinstance(litellm_params, dict):
+            return
+        metadata = litellm_params.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = litellm_params.get("litellm_metadata")
+        if not isinstance(metadata, dict):
+            return
+        header = identity.get("x-session-id") if isinstance(identity, dict) else None
+        if isinstance(header, str) and header:
+            metadata["zcode_session_header_present"] = True
+            metadata["zcode_session_header_digest"] = hmac.new(
+                _ZCODE_SESSION_DIGEST_DOMAIN,
+                header.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            return
+        metadata["zcode_session_header_present"] = False
+        metadata.pop("zcode_session_header_digest", None)
+
     def validate_environment(
         self,
         headers: dict,
@@ -319,6 +351,7 @@ class ZAICodingPlanChatConfig(OpenAIGPTConfig):
                 litellm_params=litellm_params,
                 optional_params=optional_params,
             )
+            self._record_zcode_session_digest(litellm_params, identity)
             return attach_zcode_signature_headers(
                 identity,
                 api_key=managed_key,
