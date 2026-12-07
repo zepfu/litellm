@@ -292,7 +292,11 @@ def test_session_rows_mark_compaction_then_immediate_resume() -> None:
     assert event["token_change"]["current_input_tokens"] == 12_000
     assert follow["immediate_resume"] is True
     assert follow["compaction"] is False
-    assert follow["token_change"]["classification"] == "unavailable"
+    assert follow["token_change"]["classification"] == "retained"
+    assert follow["token_change"]["prior_cached_tokens"] == 0
+    assert follow["token_change"]["current_cached_tokens"] == 12_000
+    assert follow["token_change"]["prior_input_tokens"] == 12_000
+    assert follow["token_change"]["current_input_tokens"] == 12_400
 
     later = {
         **resume,
@@ -434,10 +438,21 @@ def test_json_string_metadata_keeps_cached_token_counts() -> None:
     diagnosis = comparison_from_session_rows(prior, current)
     change = diagnosis["token_change"]
     assert change["prior_cached_tokens"] == 88_256
-    assert change["current_cached_tokens"] == 0
-    assert diagnosis["classification"] == "lost_reuse"
-    assert diagnosis["rapid_cached_token_loss"] is True
+    assert change["classification"] == "unavailable"
+    assert "current_cached_tokens" not in change
+    assert diagnosis["rapid_cached_token_loss"] is False
     assert diagnosis["immediate_resume"] is False
+
+    reported_zero = {
+        **current,
+        "litellm_call_id": "current-explicit-zero",
+        "metadata": '{"cached_tokens_state": "explicit_zero", "cached_tokens": 0}',
+    }
+    reported = comparison_from_session_rows(prior, reported_zero)
+    reported_change = reported["token_change"]
+    assert reported_change["current_cached_tokens"] == 0
+    assert reported["classification"] == "lost_reuse"
+    assert reported["rapid_cached_token_loss"] is True
 
 
 def test_stored_prefix_fingerprints_compare_without_a_prepared_body() -> None:
