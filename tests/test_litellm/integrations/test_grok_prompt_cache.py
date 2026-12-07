@@ -120,6 +120,8 @@ def test_should_record_continuity_as_digests_and_equality_flags_only() -> None:
             "x-grok-conv-id": secret_conv,
             "x-grok-session-id": "other-session",
             "x-grok-turn-idx": "4",
+            "x-grok-req-id": "req_forwarded",
+            "x-request-id": "req_fallback_not_used",
         },
         shaped_body={
             "prompt_cache_key": "cache-key-SECRET",
@@ -138,6 +140,9 @@ def test_should_record_continuity_as_digests_and_equality_flags_only() -> None:
     assert prior["selected_route"] == "grok_cli_chat_proxy"
     assert prior["upstream_request_id"] == "req_123"
     assert prior["provider_response_id"] == "resp_123"
+    assert current["upstream_request_id"] == "req_forwarded"
+    assert "other-session" not in json.dumps(current)
+    assert "req_fallback_not_used" not in json.dumps(current)
 
 
 def test_should_treat_absent_continuity_as_not_equal_and_missing_baseline_as_unavailable() -> None:

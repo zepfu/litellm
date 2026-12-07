@@ -164,11 +164,18 @@ def record_forwarded_continuity(
     Digests and equality inputs are derived from the headers that were
     actually forwarded and from the shaped body. Raw prompt text, tool
     results, credentials, and session identifier values are omitted.
+    Request IDs are retained in the clear. When the caller does not pass
+    ``upstream_request_id``, the first present of ``x-grok-req-id`` and
+    ``x-request-id`` is used. No other header is stored.
     """
     conv_id = _header_value(forwarded_headers, "x-grok-conv-id")
     session_id = _header_value(forwarded_headers, "x-grok-session-id")
     turn_idx = _header_value(forwarded_headers, "x-grok-turn-idx")
     cache_key = _requested_cache_key(shaped_body)
+    if upstream_request_id is None:
+        upstream_request_id = _header_value(forwarded_headers, "x-grok-req-id") or _header_value(
+            forwarded_headers, "x-request-id"
+        )
     present = {
         "x-grok-conv-id": conv_id is not None,
         "x-grok-session-id": session_id is not None,
