@@ -183,6 +183,31 @@ class _FreshUsage:
         self.prompt_tokens_details = None
 
 
+def test_positive_cached_tokens_survive_the_usage_dict_round_trip() -> None:
+    """model_dump drops model_fields_set. The stamp must keep a positive count."""
+    from litellm.integrations.aawm_agent_identity.usage_extract import (
+        _coerce_usage_object_to_dict,
+    )
+
+    usage = Usage(
+        prompt_tokens=100,
+        completion_tokens=1,
+        total_tokens=101,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=7),
+    )
+    assert _cached_token_presence(usage)["cached_tokens_state"] == "positive"
+    dumped = _coerce_usage_object_to_dict(usage)
+    assert dumped is not None
+    assert dumped["cached_tokens_state"] == "positive"
+    assert dumped["cached_tokens"] == 7
+    assert _cached_token_presence(dumped) == {
+        "cached_tokens_state": "positive",
+        "cached_tokens": 7,
+    }
+    historical = {"prompt_tokens_details": {"cached_tokens": 0}}
+    assert _cached_token_presence(historical)["cached_tokens_state"] == "unknown"
+
+
 def test_chat_completions_explicit_zero_is_not_an_omitted_counter() -> None:
     """A details object exists in both cases. Only a set counter is a report."""
     explicit = Usage(

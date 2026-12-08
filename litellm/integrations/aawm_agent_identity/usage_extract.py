@@ -305,24 +305,40 @@ def _coerce_usage_object_to_dict(usage_obj: Any) -> Optional[Dict[str, Any]]:
         return dict(usage_obj)
 
     model_dump = getattr(usage_obj, "model_dump", None)
+    dumped: Optional[Dict[str, Any]] = None
     if callable(model_dump):
         try:
-            dumped = model_dump(exclude_none=True)
+            candidate = model_dump(exclude_none=True)
         except TypeError:
-            dumped = model_dump()
-        if isinstance(dumped, dict):
-            return dumped
+            candidate = model_dump()
+        if isinstance(candidate, dict):
+            dumped = candidate
+    if dumped is None:
+        dict_method = getattr(usage_obj, "dict", None)
+        if callable(dict_method):
+            try:
+                candidate = dict_method(exclude_none=True)
+            except TypeError:
+                candidate = dict_method()
+            if isinstance(candidate, dict):
+                dumped = candidate
+    if dumped is None:
+        return None
+    # The classifier lives on the identity module. This function is rebound
+    # onto that module, so the lookup stays on the module object.
+    import litellm.integrations.aawm_agent_identity as identity
 
-    dict_method = getattr(usage_obj, "dict", None)
-    if callable(dict_method):
-        try:
-            dumped = dict_method(exclude_none=True)
-        except TypeError:
-            dumped = dict_method()
-        if isinstance(dumped, dict):
-            return dumped
-
-    return None
+    presence = identity._cached_token_presence(usage_obj)
+    state = presence.get("cached_tokens_state")
+    if state not in {"positive", "explicit_zero", "missing"}:
+        return dumped
+    stamped = dict(dumped)
+    stamped["cached_tokens_state"] = state
+    if state == "missing":
+        stamped.pop("cached_tokens", None)
+    elif presence.get("cached_tokens") is not None:
+        stamped["cached_tokens"] = presence["cached_tokens"]
+    return stamped
 
 
 def _extract_metadata_usage_object(kwargs: Dict[str, Any]) -> Optional[Dict[str, Any]]:

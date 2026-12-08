@@ -267,7 +267,7 @@ def _stored_prefix_evidence(metadata: Mapping[str, Any]) -> dict[str, Any] | Non
     }
     if metadata.get("prefix_truncated") is True:
         evidence["prefix_truncated"] = True
-    for field in ("model_digest", "tools_digest"):
+    for field in ("model_digest", "tools_digest", "reasoning_effort_digest"):
         value = metadata.get(field)
         if isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value):
             evidence[field] = value

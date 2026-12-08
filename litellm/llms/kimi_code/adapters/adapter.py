@@ -16,6 +16,7 @@ from typing import Any, AsyncIterator, Iterable, Optional, cast
 from fastapi import HTTPException
 
 from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+    _digest,
     _prefix_evidence,
 )
 from litellm.llms.kimi_code import (
@@ -183,6 +184,18 @@ def _extract_explicit_responses_reasoning_effort(
     return None
 
 
+def _record_mapped_kimi_effort(completion_kwargs: dict[str, Any]) -> None:
+    """Store the effort Kimi will send. The value itself is not stored."""
+    metadata = completion_kwargs.get("metadata")
+    if not isinstance(metadata, dict):
+        return
+    mapped_effort = completion_kwargs.get("reasoning_effort")
+    if isinstance(mapped_effort, str) and mapped_effort.strip():
+        metadata["reasoning_effort_digest"] = _digest(mapped_effort.strip())
+        return
+    metadata.pop("reasoning_effort_digest", None)
+
+
 def _apply_kimi_reasoning_effort(
     *,
     request_body: dict[str, Any],
@@ -194,19 +207,23 @@ def _apply_kimi_reasoning_effort(
 
     if not is_k3_model_id(upstream_model):
         completion_kwargs.pop("reasoning_effort", None)
+        _record_mapped_kimi_effort(completion_kwargs)
         return
     if forced_effort is not None:
         completion_kwargs["reasoning_effort"] = forced_effort
+        _record_mapped_kimi_effort(completion_kwargs)
         return
     explicit_effort = _extract_explicit_responses_reasoning_effort(request_body)
     leftover_effort = completion_kwargs.get("reasoning_effort")
     if _normalize_explicit_reasoning_effort_token(leftover_effort) is None:
         completion_kwargs.pop("reasoning_effort", None)
     if explicit_effort is None:
+        _record_mapped_kimi_effort(completion_kwargs)
         return
     mapped_effort = _K3_REASONING_EFFORT_MAP.get(explicit_effort)
     if mapped_effort is not None:
         completion_kwargs["reasoning_effort"] = mapped_effort
+    _record_mapped_kimi_effort(completion_kwargs)
 
 
 def _kimi_named_tool_choice_name(tool_choice: Any) -> Optional[str]:
@@ -1065,6 +1082,7 @@ async def prepare_codex_kimi_chat_completions_adapter_route(
         forced_effort=forced_effort,
         completion_kwargs=completion_kwargs,
     )
+    request_body["litellm_metadata"] = litellm_metadata
     _reject_incompatible_kimi_named_tool_choice(
         completion_kwargs=completion_kwargs,
         upstream_model=upstream_model,

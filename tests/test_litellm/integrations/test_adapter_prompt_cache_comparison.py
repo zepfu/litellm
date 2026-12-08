@@ -514,6 +514,92 @@ def test_changed_outbound_tools_change_the_stored_fingerprint() -> None:
         },
     )
     assert diagnosis["prefix_comparison"]["settings_changed"] == ["tools"]
+
+
+def test_kimi_mapped_effort_is_stored_after_reasoning_mapping() -> None:
+    """The digest is written after Kimi maps the effort it will send."""
+    from litellm.llms.kimi_code.adapters import adapter as kimi_adapter
+
+    def _mapped(effort: str) -> dict:
+        metadata: dict = {}
+        completion = {"reasoning_effort": effort, "metadata": metadata}
+        kimi_adapter._apply_kimi_reasoning_effort(
+            request_body={"reasoning_effort": effort},
+            upstream_model="k3.1-pro",
+            forced_effort=None,
+            completion_kwargs=completion,
+        )
+        return metadata
+
+    low_metadata = _mapped("low")
+    high_metadata = _mapped("max")
+    assert low_metadata["reasoning_effort_digest"] != high_metadata["reasoning_effort_digest"]
+    fields = ("prefix_item_types", "prefix_item_fingerprints", "reasoning_effort_digest")
+    shared = {
+        "prefix_item_types": ["message"],
+        "prefix_item_fingerprints": ["ab" * 32],
+    }
+    diagnosis = comparison_from_session_rows(
+        {
+            "provider": "kimi_code",
+            "input_tokens": 100,
+            "cache_read_input_tokens": 80,
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 80,
+                **shared,
+                "reasoning_effort_digest": low_metadata["reasoning_effort_digest"],
+            },
+        },
+        {
+            "provider": "kimi_code",
+            "input_tokens": 100,
+            "cache_read_input_tokens": 80,
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 80,
+                **shared,
+                "reasoning_effort_digest": high_metadata["reasoning_effort_digest"],
+            },
+        },
+    )
+    assert "reasoning_effort" in diagnosis["prefix_comparison"]["settings_changed"]
+
+
+def test_changed_outbound_reasoning_effort_is_a_settings_change() -> None:
+    from litellm.llms.zai_coding_plan.adapters.adapter import (
+        _store_final_request_prefix,
+    )
+
+    messages = [{"role": "user", "content": "same"}]
+    tools = [{"type": "function", "function": {"name": "pwd"}}]
+    low: dict = {}
+    high: dict = {}
+    _store_final_request_prefix(low, None, messages, tools=tools, reasoning_effort="low")
+    _store_final_request_prefix(high, None, messages, tools=tools, reasoning_effort="max")
+    assert low["tools_digest"] == high["tools_digest"]
+    assert low["reasoning_effort_digest"] != high["reasoning_effort_digest"]
+    fields = (
+        "prefix_item_types",
+        "prefix_item_fingerprints",
+        "tools_digest",
+        "reasoning_effort_digest",
+    )
+    diagnosis = comparison_from_session_rows(
+        {
+            "provider": "zai_coding_plan",
+            "input_tokens": 100,
+            "cache_read_input_tokens": 80,
+            "metadata": {"cached_tokens_state": "positive", "cached_tokens": 80, **{key: low[key] for key in fields}},
+        },
+        {
+            "provider": "zai_coding_plan",
+            "input_tokens": 100,
+            "cache_read_input_tokens": 80,
+            "metadata": {"cached_tokens_state": "positive", "cached_tokens": 80, **{key: high[key] for key in fields}},
+        },
+    )
+    assert diagnosis["prefix_comparison"]["settings_changed"] == ["reasoning_effort"]
     # Ordered messages are identical. The tool change is a settings change,
     # which compare_snapshots reports beside the item relation.
     assert diagnosis["prefix_comparison"]["relation"] == "identical"

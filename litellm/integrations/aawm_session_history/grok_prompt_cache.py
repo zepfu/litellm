@@ -119,10 +119,13 @@ def _prefix_evidence(body: Mapping[str, Any] | None) -> dict[str, Any]:
     # A tool change must not leave the message fingerprints identical.
     model_digest = _digest(_model_name(body))
     tools_digest = _digest(_tools_canonical(body))
+    effort_digest = _digest(_reasoning_effort_name(body))
     if model_digest is not None:
         evidence["model_digest"] = model_digest
     if tools_digest is not None:
         evidence["tools_digest"] = tools_digest
+    if effort_digest is not None:
+        evidence["reasoning_effort_digest"] = effort_digest
     return evidence
 
 
@@ -146,6 +149,16 @@ def _model_name(body: Mapping[str, Any] | None) -> str | None:
     model = body.get("model")
     if isinstance(model, str) and model.strip():
         return model.strip()
+    return None
+
+
+def _reasoning_effort_name(body: Mapping[str, Any] | None) -> str | None:
+    """Effective outbound effort. Absent effort stays absent."""
+    if not isinstance(body, Mapping):
+        return None
+    effort = body.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip():
+        return effort.strip()
     return None
 
 
@@ -320,6 +333,7 @@ def _snapshot_from_prefix(
     affinity_digest: str | None,
     model_digest: str | None = None,
     tools_digest: str | None = None,
+    reasoning_effort_digest: str | None = None,
 ) -> PromptSnapshot | None:
     """Project a Grok prefix onto the D1-802 snapshot shape.
 
@@ -351,6 +365,8 @@ def _snapshot_from_prefix(
         settings.append((FingerprintDomain.SERVICE_TIER, _fingerprint(route)))
     if tools_digest is not None:
         settings.append((FingerprintDomain.TOOLS, _fingerprint(tools_digest)))
+    if reasoning_effort_digest is not None:
+        settings.append((FingerprintDomain.REASONING_EFFORT, _fingerprint(reasoning_effort_digest)))
     if affinity_digest is not None:
         settings.append((FingerprintDomain.CACHE_SETTINGS, _fingerprint(affinity_digest)))
     return PromptSnapshot(
@@ -378,6 +394,8 @@ def compare_prefix_and_routing(
     current_model_digest: str | None = None,
     prior_tools_digest: str | None = None,
     current_tools_digest: str | None = None,
+    prior_reasoning_effort_digest: str | None = None,
+    current_reasoning_effort_digest: str | None = None,
     prior_unavailable_reason: str | None = None,
 ) -> dict[str, Any]:
     """Compare prefix and routing through D1-802 ``build_comparison``.
@@ -403,6 +421,7 @@ def compare_prefix_and_routing(
             affinity_digest=prior_affinity_digest,
             model_digest=prior_model_digest,
             tools_digest=prior_tools_digest,
+            reasoning_effort_digest=prior_reasoning_effort_digest,
         )
         current = _snapshot_from_prefix(
             item_fingerprints=current_item_fingerprints or (),
@@ -411,6 +430,7 @@ def compare_prefix_and_routing(
             affinity_digest=current_affinity_digest,
             model_digest=current_model_digest,
             tools_digest=current_tools_digest,
+            reasoning_effort_digest=current_reasoning_effort_digest,
         )
         if prior is None or current is None:
             reason = ComparisonUnavailableReason.SNAPSHOT_UNBUILDABLE

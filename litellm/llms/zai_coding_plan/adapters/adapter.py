@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Iterable, Optional, cast
 
 from litellm.integrations.aawm_session_history.grok_prompt_cache import (
+    _digest,
     _prefix_evidence,
 )
 from litellm.llms.zai_coding_plan.chat.transformation import (
@@ -323,6 +324,7 @@ def _store_final_request_prefix(
     messages: Any,
     tools: Any = None,
     model: Any = None,
+    reasoning_effort: Any = None,
 ) -> None:
     """Store closed prefix types and fingerprints, never the items.
 
@@ -339,6 +341,8 @@ def _store_final_request_prefix(
         body["tools"] = tools
     if isinstance(model, str) and model.strip():
         body["model"] = model
+    if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+        body["reasoning_effort"] = reasoning_effort.strip()
     evidence = _prefix_evidence(body)
     for key in (
         "prefix_item_types",
@@ -346,6 +350,7 @@ def _store_final_request_prefix(
         "prefix_truncated",
         "model_digest",
         "tools_digest",
+        "reasoning_effort_digest",
     ):
         if key in evidence:
             litellm_metadata[key] = evidence[key]
@@ -372,6 +377,7 @@ def _drop_inbound_prompt_cache_key(
         completion_kwargs.get("messages"),
         tools=completion_kwargs.get("tools"),
         model=completion_kwargs.get("model"),
+        reasoning_effort=completion_kwargs.get("reasoning_effort"),
     )
 
 
@@ -466,6 +472,11 @@ async def prepare_codex_zai_coding_plan_adapter_route(
         request_body=request_body,
         completion_kwargs=completion_kwargs,
     )
+    mapped_effort = completion_kwargs.get("reasoning_effort")
+    if isinstance(mapped_effort, str) and mapped_effort.strip():
+        litellm_metadata["reasoning_effort_digest"] = _digest(mapped_effort.strip())
+        request_body["litellm_metadata"] = litellm_metadata
+        completion_kwargs["metadata"] = litellm_metadata
     previous_response_id = responses_api_request.get("previous_response_id")
     if isinstance(previous_response_id, str) and previous_response_id:
         completion_kwargs = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(

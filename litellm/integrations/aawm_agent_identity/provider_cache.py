@@ -405,6 +405,16 @@ def _cached_token_presence(usage_obj: Any) -> Dict[str, Any]:
     # missing cached-token usage. No usage object stays unknown. A stored
     # session-history dict that already carries ``cached_tokens`` and no
     # presence flag is historical and stays unknown.
+    if isinstance(usage_obj, dict):
+        stamped = usage_obj.get("cached_tokens_state")
+        if stamped in {"positive", "explicit_zero", "missing"}:
+            stamped_count = _safe_int(usage_obj.get("cached_tokens"))
+            if stamped == "positive" and stamped_count is not None and stamped_count > 0:
+                return {"cached_tokens_state": "positive", "cached_tokens": stamped_count}
+            if stamped == "explicit_zero":
+                return {"cached_tokens_state": "explicit_zero", "cached_tokens": 0}
+            if stamped == "missing":
+                return {"cached_tokens_state": "missing", "cached_tokens": None}
     historical_cached_count = isinstance(usage_obj, dict) and (
         "cached_tokens" in usage_obj or "cachedTokens" in usage_obj
     )

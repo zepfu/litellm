@@ -150,6 +150,8 @@ def _prefix_comparison(
             current_model_digest=_digest_field(current, "model_digest"),
             prior_tools_digest=_digest_field(prior, "tools_digest"),
             current_tools_digest=_digest_field(current, "tools_digest"),
+            prior_reasoning_effort_digest=_digest_field(prior, "reasoning_effort_digest"),
+            current_reasoning_effort_digest=_digest_field(current, "reasoning_effort_digest"),
         )
     key_config = current.get("fingerprint_key_config") or prior.get(
         "fingerprint_key_config"
