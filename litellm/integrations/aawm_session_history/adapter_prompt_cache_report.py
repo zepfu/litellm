@@ -12,6 +12,7 @@ prompts, tool results, cache keys, or header values.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
@@ -19,6 +20,7 @@ from typing import Any
 from litellm.integrations.aawm_session_history.adapter_prompt_cache import (
     compare_adapter_prompt_cache,
 )
+from litellm.types.utils import API_ROUTE_TO_CALL_TYPES, CallTypes
 from litellm.integrations.aawm_session_history.codex_prompt_cache_drops import (
     _REQUIRED_DATABASE_NAME,
     validate_limit_and_timeout,
@@ -33,26 +35,57 @@ ADAPTER_PROMPT_CACHE_FAMILIES = frozenset(
     {"kimi_code", "zai_coding_plan", "alibaba_token_plan"}
 )
 _LOOKBEHIND = timedelta(seconds=10)
-_NON_GENERATION_CALL_MARKERS = (
-    "embedding",
-    "rerank",
-    "moderation",
-    "image_generation",
-    "transcription",
-    "speech",
-    "ocr",
+# Conversational generation. Compaction is eligible separately. A missing
+# call_type stays eligible so historical rows and ordinary passthrough keep
+# their current predecessor behavior.
+_CONVERSATIONAL_CALL_TYPES = frozenset(
+    {
+        CallTypes.completion.value,
+        CallTypes.acompletion.value,
+        CallTypes.text_completion.value,
+        CallTypes.atext_completion.value,
+        CallTypes.responses.value,
+        CallTypes.aresponses.value,
+        CallTypes.anthropic_messages.value,
+        CallTypes.generate_content.value,
+        CallTypes.agenerate_content.value,
+        CallTypes.generate_content_stream.value,
+        CallTypes.agenerate_content_stream.value,
+        CallTypes.pass_through.value,
+        CallTypes.llm_passthrough_route.value,
+        CallTypes.allm_passthrough_route.value,
+        CallTypes.arun_thread.value,
+        CallTypes.run_thread.value,
+        CallTypes.arun_thread_stream.value,
+        CallTypes.run_thread_stream.value,
+        CallTypes.send_message.value,
+        CallTypes.asend_message.value,
+    }
 )
+# Known non-conversational families from CallTypes, plus the trace-history
+# accounting type. Membership is exact after the async prefix is stripped.
+_NON_CONVERSATIONAL_CALL_TYPES = frozenset(
+    call.value
+    for call in CallTypes
+    if call.value not in _CONVERSATIONAL_CALL_TYPES
+) | {"wait_accounting"}
+_ROUTE_TO_CALL_TYPE = {
+    route: calls[0].value
+    for route, calls in API_ROUTE_TO_CALL_TYPES.items()
+    if calls
+}
 
 # Parameters: $1 since, $2 until, $3 limit.
 # The time range is applied before the window. The 10-second lookbehind
 # lets a pair whose prior row starts just before ``since`` still be the
 # predecessor, without scanning the rest of the table.
-# Eligibility is a finished generation row: end_time is set, or the row is a
-# compaction record. A stamped missing counter on an open 0/0 row is not
-# finished. Embeddings and other non-generation call types are dropped before
-# ranking. Both Grok side-channel flags are dropped. Provider is not a ranking
-# filter: a native generation from any provider stays in session order so it
-# can be the predecessor. The emitted current row is an adapter family.
+# Eligibility is a finished conversational row: end_time is set, or the row is
+# a compaction record. A stamped missing counter on an open 0/0 row is not
+# finished. Known non-conversational operations and their API routes are
+# dropped before ranking. An absent call_type stays eligible. Both Grok
+# side-channel flags are dropped. Provider is not a ranking filter: a native
+# generation from any provider stays in session order so it can be the
+# predecessor. The emitted current row is an adapter family.
 ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL = """
 WITH ranged AS (
     SELECT
@@ -83,8 +116,44 @@ WITH ranged AS (
       )
       AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
       AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
-      AND COALESCE(sh.call_type, '') !~* 'embedding|rerank|moderation|image_generation|transcription|speech|ocr'
-      AND COALESCE(sh.call_type, '') <> 'wait_accounting'
+      AND CASE
+            WHEN COALESCE(btrim(sh.call_type), '') = '' THEN TRUE
+            ELSE lower(regexp_replace(btrim(sh.call_type), '^a', '')) NOT IN (
+                'embedding', 'image_generation', 'image_edit',
+                'moderation', 'transcription', 'speech', 'rerank', 'search',
+                'realtime', 'responses_websocket', 'create_batch', 'retrieve_batch',
+                'cancel_batch', 'get_assistants', 'create_assistants',
+                'delete_assistant', 'create_thread', 'get_thread', '_add_message',
+                'add_message', 'get_messages', 'file_retrieve', 'file_delete',
+                'file_list', 'create_file', 'file_content', 'create_fine_tuning_job',
+                'create_video', 'video_retrieve', 'video_content', 'video_remix',
+                'video_list', 'video_retrieve_job', 'video_delete',
+                'vector_store_file_create', 'vector_store_file_list',
+                'vector_store_file_retrieve', 'vector_store_file_content',
+                'vector_store_file_update', 'vector_store_file_delete',
+                'vector_store_create', 'vector_store_search', 'create_container',
+                'list_containers', 'retrieve_container', 'delete_container',
+                'list_container_files', 'upload_container_file',
+                'cancel_fine_tuning_job', 'list_fine_tuning_jobs',
+                'retrieve_fine_tuning_job', 'list_input_items', 'ocr',
+                'call_mcp_tool', 'list_mcp_tools', 'create_skill',
+                'wait_accounting'
+            )
+            AND lower(regexp_replace(btrim(sh.call_type), '/+$', '')) NOT IN (
+                '/embeddings', '/v1/embeddings', '/images/generations',
+                '/v1/images/generations', '/images/edits', '/v1/images/edits',
+                '/audio/transcriptions', '/v1/audio/transcriptions',
+                '/audio/speech', '/v1/audio/speech', '/moderations',
+                '/v1/moderations', '/rerank', '/v1/rerank', '/v2/rerank',
+                '/search', '/v1/search', '/batches', '/v1/batches',
+                '/files', '/v1/files', '/assistants', '/v1/assistants',
+                '/threads', '/v1/threads', '/fine_tuning/jobs',
+                '/v1/fine_tuning/jobs', '/videos', '/v1/videos',
+                '/vector_stores', '/v1/vector_stores'
+            )
+            AND lower(btrim(sh.call_type)) !~ '^/v1?/(embeddings|images|audio|moderations|rerank|search|batches|files|assistants|threads|videos|vector_stores)(/|$)'
+            AND lower(btrim(sh.call_type)) !~ '^(/v1)?/fine_tuning(/|$)'
+          END
 ),
 adapter_sessions AS (
     SELECT DISTINCT ranged.session_id
@@ -549,19 +618,49 @@ def _row_is_side_channel(row: Mapping[str, Any]) -> bool:
     return False
 
 
-def _call_type_is_generation(row: Mapping[str, Any]) -> bool:
-    """Keep completions, responses, and unset historical types.
+def _resolved_call_type(value: str) -> str:
+    """Map a stored operation name or request route onto one CallTypes value.
 
-    Embeddings, reranks, and the other non-generation operations are not
-    request predecessors. A missing ``call_type`` stays eligible.
+    The live writer stores ``kwargs['call_type']``. Trace-derived history
+    stores ``user_api_key_request_route`` or the observation name. An unknown
+    value stays as itself so an absent or custom route is not excluded.
+    """
+    normalized = value.strip().lower().rstrip("/")
+    if not normalized:
+        return ""
+    if normalized.startswith("/") or normalized.startswith("http://") or normalized.startswith("https://"):
+        path = normalized
+        if "://" in path:
+            path = path.split("://", 1)[1]
+            path = path[path.find("/") :] if "/" in path else path
+        path = path.rstrip("/") or "/"
+        mapped = _ROUTE_TO_CALL_TYPE.get(path)
+        if mapped is not None:
+            return mapped
+        for route, call_type in _ROUTE_TO_CALL_TYPE.items():
+            if "{" not in route:
+                continue
+            pattern = "^" + re.sub(r"\{[^}]+\}", "[^/]+", route) + "$"
+            if re.match(pattern, path):
+                return call_type
+        return path
+    return normalized
+
+
+def _call_type_is_generation(row: Mapping[str, Any]) -> bool:
+    """Keep conversational generation, compaction, and unset historical types.
+
+    A known non-conversational operation or its API route is not a request
+    predecessor. A missing or unrecognized ``call_type`` stays eligible,
+    including ordinary passthrough that did not record an operation name.
     """
     call_type = row.get("call_type")
     if not isinstance(call_type, str) or not call_type.strip():
         return True
-    lowered = call_type.strip().lower()
-    if lowered == "wait_accounting":
-        return False
-    return not any(marker in lowered for marker in _NON_GENERATION_CALL_MARKERS)
+    resolved = _resolved_call_type(call_type)
+    if resolved in _CONVERSATIONAL_CALL_TYPES:
+        return True
+    return resolved not in _NON_CONVERSATIONAL_CALL_TYPES
 
 
 def _row_is_finished_pair_candidate(row: Mapping[str, Any]) -> bool:

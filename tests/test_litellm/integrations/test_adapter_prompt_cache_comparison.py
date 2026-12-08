@@ -424,7 +424,11 @@ def test_unfinished_zero_row_does_not_take_the_pair_slot() -> None:
     assert "PARTITION BY ranged.session_id, ranged.provider" not in sql
     assert "sh.input_tokens IS NOT NULL" not in sql
     assert "kimi_code" not in ranged_sql
-    assert "embedding" in ranged_sql
+    assert "'image_edit'" in ranged_sql
+    assert "'search'" in ranged_sql
+    assert "'/v1/images/edits'" in ranged_sql
+    assert "'/v1/search'" in ranged_sql
+    assert "!~*" not in ranged_sql
     assert "grok_prompt_cache_v1" in ranged_sql
     assert "side_channel" in ranged_sql
     warm = {
@@ -745,6 +749,129 @@ def test_embedding_is_not_a_generation_predecessor() -> None:
     assert len(side_pair) == 1
     assert side_pair[0]["prior_request_id"] == "resp-r17"
     assert side_pair[0]["immediate_resume"] is True
+
+
+def test_image_edit_and_search_are_not_conversational_predecessors() -> None:
+    """Operation names and request routes share one non-conversational gate."""
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        _pair_diagnoses,
+    )
+
+    def _row(session_id: str, call_id: str, provider: str, call_type: str, **extra: object) -> dict:
+        row = {
+            "session_id": session_id,
+            "provider": provider,
+            "call_type": call_type,
+            "input_tokens": 12_000,
+            "cache_read_input_tokens": 0,
+            "is_compact_summary": False,
+            "start_time": 3.0,
+            "end_time": 4.0,
+            "litellm_call_id": call_id,
+            "provider_response_id": f"resp-{call_id}",
+            "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+        }
+        row.update(extra)
+        return row
+
+    compaction = _row(
+        "image-gap",
+        "compact",
+        "kimi_code",
+        "acompletion",
+        is_compact_summary=True,
+        compact_summary_role="event",
+        start_time=1.0,
+        end_time=2.0,
+        provider_response_id="resp-compact",
+    )
+    resume = _row(
+        "image-gap",
+        "resume",
+        "kimi_code",
+        "acompletion",
+        input_tokens=12_400,
+        cache_read_input_tokens=12_000,
+        start_time=5.0,
+        end_time=6.0,
+        metadata={"cached_tokens_state": "positive", "cached_tokens": 12_000},
+        provider_response_id="resp-resume",
+    )
+    for middle_type in ("aimage_edit", "/v1/images/edits"):
+        middle = _row("image-gap", "middle", "openai", middle_type)
+        diagnoses = _pair_diagnoses([compaction, middle, resume])
+        assert len(diagnoses) == 1
+        assert diagnoses[0]["prior_request_id"] == "resp-compact"
+        assert diagnoses[0]["request_id"] == "resp-resume"
+        assert diagnoses[0]["immediate_resume"] is True
+
+    warm = _row(
+        "search-gap",
+        "warm",
+        "zai_coding_plan",
+        "acompletion",
+        input_tokens=90_000,
+        cache_read_input_tokens=88_000,
+        start_time=1.0,
+        end_time=2.0,
+        metadata={"cached_tokens_state": "positive", "cached_tokens": 88_000},
+        provider_response_id="resp-warm",
+    )
+    drop = _row(
+        "search-gap",
+        "drop",
+        "zai_coding_plan",
+        "acompletion",
+        input_tokens=91_000,
+        cache_read_input_tokens=0,
+        start_time=5.0,
+        end_time=6.0,
+        metadata={"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+        provider_response_id="resp-drop",
+    )
+    for middle_type in ("asearch", "/search"):
+        middle = _row("search-gap", "middle", "openai", middle_type, input_tokens=20)
+        diagnoses = _pair_diagnoses([warm, middle, drop])
+        assert len(diagnoses) == 1
+        assert diagnoses[0]["classification"] == "lost_reuse"
+        assert diagnoses[0]["rapid_cached_token_loss"] is True
+        assert diagnoses[0]["prior_request_id"] == "resp-warm"
+        assert diagnoses[0]["token_change"]["prior_cached_tokens"] == 88_000
+
+    blank = _row("blank-gap", "blank", "openai", "", input_tokens=40_000, cache_read_input_tokens=20_000)
+    blank["call_type"] = None
+    blank["metadata"] = {"cached_tokens_state": "positive", "cached_tokens": 20_000}
+    blank["provider_response_id"] = "resp-blank"
+    diagnoses = _pair_diagnoses(
+        [
+            {**compaction, "session_id": "blank-gap"},
+            blank,
+            {**resume, "session_id": "blank-gap"},
+        ]
+    )
+    assert len(diagnoses) == 1
+    assert diagnoses[0]["prior_request_id"] == "resp-blank"
+    assert diagnoses[0]["immediate_resume"] is False
+
+    passthrough = _row(
+        "pass-gap",
+        "pass",
+        "openai",
+        "pass_through_endpoint",
+        input_tokens=40_000,
+        cache_read_input_tokens=20_000,
+        metadata={"cached_tokens_state": "positive", "cached_tokens": 20_000},
+        provider_response_id="resp-pass",
+    )
+    diagnoses = _pair_diagnoses(
+        [
+            {**compaction, "session_id": "pass-gap"},
+            passthrough,
+            {**resume, "session_id": "pass-gap"},
+        ]
+    )
+    assert diagnoses[0]["prior_request_id"] == "resp-pass"
+    assert diagnoses[0]["unavailable_reason"] == "provider_scope_mismatch"
 
 
 def test_json_string_metadata_keeps_cached_token_counts() -> None:
