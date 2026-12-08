@@ -2,9 +2,10 @@
 
 The comparison itself stays in ``adapter_prompt_cache``. This module turns
 two session-history rows into that input, stores only the closed diagnosis,
-and reads the last two token-bearing rows per session. It does not persist
-prepared bodies, fingerprint configuration, scope, prompts, tool results,
-cache keys, or header values.
+and reads the last two finished rows per session in start order. A neighbor
+from another provider stays in that order and is reported unavailable. It
+does not persist prepared bodies, fingerprint configuration, scope, prompts,
+tool results, cache keys, or header values.
 """
 
 from __future__ import annotations
@@ -36,6 +37,9 @@ _LOOKBEHIND = timedelta(seconds=10)
 # The time range is applied before the window. The 10-second lookbehind
 # lets a pair whose prior row starts just before ``since`` still be the
 # predecessor, without scanning the rest of the table.
+# Eligibility is a finished row: end_time is set, or the row is a compaction
+# record. A stamped missing counter on an open 0/0 row is not finished.
+# Ranking is session order. Provider scope is decided after that adjacency.
 ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL = """
 WITH ranged AS (
     SELECT
@@ -56,6 +60,10 @@ WITH ranged AS (
       AND sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
       AND sh.start_time < $2::timestamptz
       AND (
+            sh.end_time IS NOT NULL
+         OR sh.is_compact_summary IS TRUE
+      )
+      AND (
             sh.input_tokens > 0
          OR sh.is_compact_summary IS TRUE
          OR sh.metadata ->> 'cached_tokens_state' IN
@@ -66,7 +74,7 @@ ordered AS (
     SELECT
         ranged.*,
         ROW_NUMBER() OVER (
-            PARTITION BY ranged.session_id, ranged.provider
+            PARTITION BY ranged.session_id
             ORDER BY ranged.start_time DESC, ranged.litellm_call_id DESC
         ) AS recency
     FROM ranged
@@ -312,11 +320,27 @@ def comparison_from_session_rows(
         and current_provider is not None
         and prior_provider != current_provider
     ):
+        token_change: dict[str, Any] = {"classification": "unavailable"}
+        for key, value in (
+            ("prior_cached_tokens", prior_usage.get("cached_tokens")),
+            ("current_cached_tokens", current_usage.get("cached_tokens")),
+            ("prior_input_tokens", prior_input),
+            ("current_input_tokens", current_input),
+        ):
+            if isinstance(value, int) and not isinstance(value, bool):
+                token_change[key] = value
         return {
             "availability": "unavailable",
             "unavailable_reason": "provider_scope_mismatch",
             "classification": "unavailable",
+            "compaction": _row_is_compaction_event(current),
+            "immediate_resume": False,
+            "idle_gap_seconds": _idle_gap_seconds(prior, current),
+            "lane": current_provider,
+            "request_id": _request_id(current),
+            "prior_request_id": _request_id(prior),
             "rapid_cached_token_loss": False,
+            "token_change": token_change,
             "provider": current_provider,
             "prior_provider": prior_provider,
         }
@@ -476,15 +500,35 @@ def attach_adapter_cache_comparison(
     return stored
 
 
+def _row_is_finished_pair_candidate(row: Mapping[str, Any]) -> bool:
+    """Match the SQL gate: a terminal usage or compaction row, before ranking.
+
+    ``end_time`` marks a finished request. A compaction record is terminal
+    even when that timestamp is absent. A stamped ``missing`` counter on an
+    open 0/0 row is not finished and must not take a pair slot.
+    """
+    finished = row.get("end_time") is not None or row.get("is_compact_summary") is True
+    if not finished:
+        return False
+    input_tokens = row.get("input_tokens")
+    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool) and input_tokens > 0:
+        return True
+    if row.get("is_compact_summary") is True:
+        return True
+    metadata = row.get("metadata")
+    if isinstance(metadata, str):
+        metadata = _metadata_mapping(metadata)
+    if not isinstance(metadata, Mapping):
+        return False
+    return metadata.get("cached_tokens_state") in {"positive", "explicit_zero", "missing"}
+
+
 def _pair_group_key(row: Mapping[str, Any]) -> str | None:
-    """Session plus provider. A Kimi row is not a Z.AI predecessor."""
+    """Session identity only. Provider scope is checked on the adjacent pair."""
     session_id = row.get("session_id")
-    provider = row.get("provider")
     if not isinstance(session_id, str) or not session_id:
         return None
-    if not isinstance(provider, str) or not provider:
-        return None
-    return f"{session_id}\n{provider}"
+    return session_id
 
 
 def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -494,6 +538,8 @@ def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         # comparison sees cached_tokens_state and stored prefix fingerprints.
         if isinstance(row.get("metadata"), str):
             row = {**dict(row), "metadata": _metadata_mapping(row.get("metadata"))}
+        if not _row_is_finished_pair_candidate(row):
+            continue
         group_key = _pair_group_key(row)
         if group_key is None:
             continue
@@ -511,10 +557,12 @@ def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
         prior, current = ordered[-2], ordered[-1]
         current_start = _epoch_seconds(current.get("start_time"))
-        diagnosis = sanitize_adapter_prompt_cache_diagnosis(
-            comparison_from_session_rows(prior, current)
-        )
+        raw = comparison_from_session_rows(prior, current)
+        diagnosis = sanitize_adapter_prompt_cache_diagnosis(raw)
         diagnosis["provider"] = _optional_str(current.get("provider"))
+        prior_provider = _optional_str(raw.get("prior_provider"))
+        if prior_provider is not None:
+            diagnosis["prior_provider"] = prior_provider
         diagnosis["model"] = _optional_str(current.get("model"))
         if current_start is not None:
             diagnosis["current_start_epoch"] = current_start
@@ -529,7 +577,7 @@ async def report_adapter_cache_pairs(
     limit: int = 200,
     timeout_ms: int = 5_000,
 ) -> dict[str, Any]:
-    """Read the last two token-bearing rows per session and diagnose them.
+    """Read the last two finished rows per session and diagnose them.
 
     One statement. The time range is applied before the window, with a
     10-second lookbehind so a predecessor just outside ``since`` is still

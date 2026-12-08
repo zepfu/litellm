@@ -408,26 +408,19 @@ def test_record_like_rows_produce_one_pair_diagnosis() -> None:
     assert diagnoses[0]["classification"] == "retained"
 
 
-def _row_is_pair_eligible(row: dict) -> bool:
-    """The same gate the recent-pairs SQL applies before ROW_NUMBER."""
-    if row.get("input_tokens", 0) > 0:
-        return True
-    if row.get("is_compact_summary") is True:
-        return True
-    state = (row.get("metadata") or {}).get("cached_tokens_state")
-    return state in {"positive", "explicit_zero", "missing"}
-
-
 def test_unfinished_zero_row_does_not_take_the_pair_slot() -> None:
-    """A trailing 0/0 default row is not a completed call."""
+    """An open 0/0 row is not a completed call, even with a missing stamp."""
     from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
         ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL,
         _pair_diagnoses,
+        _row_is_finished_pair_candidate,
     )
 
     sql = ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL
+    assert "sh.end_time IS NOT NULL" in sql
     assert "sh.input_tokens > 0" in sql
-    assert "PARTITION BY ranged.session_id, ranged.provider" in sql
+    assert "PARTITION BY ranged.session_id\n" in sql
+    assert "PARTITION BY ranged.session_id, ranged.provider" not in sql
     assert "sh.input_tokens IS NOT NULL" not in sql
     warm = {
         "session_id": "session-drop",
@@ -455,18 +448,37 @@ def test_unfinished_zero_row_does_not_take_the_pair_slot() -> None:
         "input_tokens": 0,
         "cache_read_input_tokens": 0,
         "start_time": 5.0,
-        "end_time": 5.1,
+        "end_time": None,
         "litellm_call_id": "unfinished",
-        "metadata": {},
+        "metadata": {"cached_tokens_state": "missing"},
     }
-    eligible = [row for row in (warm, unfinished, explicit) if _row_is_pair_eligible(row)]
-    assert [row["litellm_call_id"] for row in eligible] == ["warm", "drop"]
-    diagnosis = _pair_diagnoses(eligible)[0]
+    completed_missing = {
+        "session_id": "session-missing",
+        "provider": "zai_coding_plan",
+        "input_tokens": 12_000,
+        "cache_read_input_tokens": 0,
+        "start_time": 6.0,
+        "end_time": 7.0,
+        "litellm_call_id": "completed-missing",
+        "metadata": {"cached_tokens_state": "missing"},
+    }
+    eligible = [
+        row
+        for row in (warm, unfinished, explicit, completed_missing)
+        if _row_is_finished_pair_candidate(row)
+    ]
+    assert [row["litellm_call_id"] for row in eligible] == [
+        "warm",
+        "drop",
+        "completed-missing",
+    ]
+    diagnosis = _pair_diagnoses([warm, unfinished, explicit])[0]
     assert diagnosis["classification"] == "lost_reuse"
     assert diagnosis["rapid_cached_token_loss"] is True
     assert diagnosis["token_change"]["prior_cached_tokens"] == 88_000
     assert diagnosis["token_change"]["current_cached_tokens"] == 0
-    assert _row_is_pair_eligible(unfinished) is False
+    assert _row_is_finished_pair_candidate(unfinished) is False
+    assert _row_is_finished_pair_candidate(completed_missing) is True
 
 
 def test_cross_provider_pair_is_not_a_reuse_loss() -> None:
@@ -482,6 +494,7 @@ def test_cross_provider_pair_is_not_a_reuse_loss() -> None:
         "start_time": 1.0,
         "end_time": 2.0,
         "litellm_call_id": "kimi",
+        "provider_response_id": "resp-kimi",
         "metadata": {"cached_tokens_state": "positive", "cached_tokens": 88_000},
     }
     zai = {
@@ -492,14 +505,83 @@ def test_cross_provider_pair_is_not_a_reuse_loss() -> None:
         "start_time": 3.0,
         "end_time": 4.0,
         "litellm_call_id": "zai",
+        "provider_response_id": "resp-zai",
         "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
     }
     diagnoses = _pair_diagnoses([kimi, zai])
-    assert diagnoses == []
+    assert len(diagnoses) == 1
+    public = diagnoses[0]
+    assert public["classification"] == "unavailable"
+    assert public["unavailable_reason"] == "provider_scope_mismatch"
+    assert public["rapid_cached_token_loss"] is False
+    assert public["immediate_resume"] is False
+    assert public["request_id"] == "resp-zai"
+    assert public["prior_request_id"] == "resp-kimi"
+    assert public["provider"] == "zai_coding_plan"
+    assert public["prior_provider"] == "kimi_code"
+    assert public["token_change"]["prior_cached_tokens"] == 88_000
+    assert public["token_change"]["current_cached_tokens"] == 0
     mixed = comparison_from_session_rows(kimi, zai)
     assert mixed["classification"] == "unavailable"
     assert mixed["unavailable_reason"] == "provider_scope_mismatch"
     assert mixed["rapid_cached_token_loss"] is False
+    assert mixed["request_id"] == "resp-zai"
+    assert mixed["prior_request_id"] == "resp-kimi"
+
+
+def test_intervening_provider_is_not_an_immediate_resume() -> None:
+    """Session order, not same-provider order, decides the next request."""
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        _pair_diagnoses,
+    )
+
+    compaction = {
+        "session_id": "resume-session",
+        "provider": "kimi_code",
+        "input_tokens": 12_000,
+        "cache_read_input_tokens": 0,
+        "is_compact_summary": True,
+        "compact_summary_role": "event",
+        "start_time": 1.0,
+        "end_time": 2.0,
+        "litellm_call_id": "compact",
+        "provider_response_id": "resp-compact",
+        "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+    }
+    zai = {
+        "session_id": "resume-session",
+        "provider": "zai_coding_plan",
+        "input_tokens": 12_200,
+        "cache_read_input_tokens": 0,
+        "is_compact_summary": False,
+        "start_time": 3.0,
+        "end_time": 4.0,
+        "litellm_call_id": "zai",
+        "provider_response_id": "resp-zai",
+        "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+    }
+    kimi = {
+        "session_id": "resume-session",
+        "provider": "kimi_code",
+        "input_tokens": 12_400,
+        "cache_read_input_tokens": 12_000,
+        "is_compact_summary": False,
+        "start_time": 5.0,
+        "end_time": 6.0,
+        "litellm_call_id": "kimi",
+        "provider_response_id": "resp-kimi",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 12_000},
+    }
+    diagnoses = _pair_diagnoses([compaction, zai, kimi])
+    assert len(diagnoses) == 1
+    latest = diagnoses[0]
+    assert latest["request_id"] == "resp-kimi"
+    assert latest["prior_request_id"] == "resp-zai"
+    assert latest["immediate_resume"] is False
+    assert latest["unavailable_reason"] == "provider_scope_mismatch"
+    assert latest["rapid_cached_token_loss"] is False
+    assert latest["provider"] == "kimi_code"
+    assert latest["prior_provider"] == "zai_coding_plan"
 
 
 def test_json_string_metadata_keeps_cached_token_counts() -> None:
