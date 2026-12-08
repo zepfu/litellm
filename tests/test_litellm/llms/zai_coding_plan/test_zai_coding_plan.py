@@ -352,6 +352,62 @@ def test_should_force_stream_usage_and_owned_user_agent(
     assert not any(name.lower().startswith("x-opencode-") for name in headers)
 
 
+def test_transform_request_stamps_zcode_digest_on_callback_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The request transform stamps the logging metadata the callback reads."""
+    monkeypatch.setenv("ZAI_KEY", "coding-plan-key")
+    config = ZAICodingPlanChatConfig()
+    litellm_params = {"litellm_metadata": {}}
+    monkeypatch.setattr(
+        "litellm.llms.zai_coding_plan.chat.transformation.load_zcode_header_contract",
+        lambda: type(
+            "Contract",
+            (),
+            {
+                "signing": type(
+                    "Signing",
+                    (),
+                    {
+                        "runtime_header_version": "v1",
+                        "feature_gate_url": "https://example.invalid/gate",
+                        "handshake_url": "https://example.invalid/handshake",
+                        "feature_gate_timeout_seconds": 1,
+                        "feature_gate_cache_ttl_seconds": 1,
+                        "handshake_timeout_seconds": 1,
+                    },
+                )()
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        "litellm.llms.zai_coding_plan.chat.transformation.build_zcode_model_headers",
+        lambda *args, **kwargs: {"x-session-id": "session-header-secret"},
+    )
+    monkeypatch.setattr(
+        "litellm.llms.zai_coding_plan.chat.transformation.attach_zcode_signature_headers",
+        lambda identity, **kwargs: {"Authorization": "Bearer test"},
+    )
+    monkeypatch.setattr(
+        "litellm.llms.zai_coding_plan.chat.transformation.zcode_profile_headers",
+        lambda *args, **kwargs: {},
+    )
+    config.transform_request(
+        model="glm-5.3-flash",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params={},
+        litellm_params=litellm_params,
+        headers={},
+    )
+    metadata = litellm_params["metadata"]
+    assert metadata["zcode_session_header_present"] is True
+    digest = metadata["zcode_session_header_digest"]
+    assert isinstance(digest, str) and len(digest) == 64
+    assert "x-session-id" not in metadata
+    assert "session-header-secret" not in str(metadata)
+    assert digest in str(metadata)
+
+
 def test_should_send_the_raw_glm_id_to_the_coding_plan_url(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock,

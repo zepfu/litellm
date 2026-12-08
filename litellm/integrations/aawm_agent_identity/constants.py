@@ -212,6 +212,8 @@ _AAWM_SESSION_HISTORY_METADATA_KEYS = (
     "model_digest",
     "tools_digest",
     "reasoning_effort_digest",
+    "zcode_session_header_present",
+    "zcode_session_header_digest",
     "openai_prompt_cache_key_present",
     "anthropic_adapter_cache_control_present",
     "anthropic_adapter_unsupported_hosted_tools",

@@ -317,6 +317,13 @@ class ZAICodingPlanChatConfig(OpenAIGPTConfig):
             metadata = litellm_params.get("litellm_metadata")
         if not isinstance(metadata, dict):
             return
+        # The logging callback reads litellm_params["metadata"]. Mirror the
+        # stamp there when the adapter handed us litellm_metadata only.
+        canonical = litellm_params.get("metadata")
+        if not isinstance(canonical, dict):
+            canonical = metadata
+            litellm_params["metadata"] = canonical
+        metadata = canonical
         header = identity.get("x-session-id") if isinstance(identity, dict) else None
         if isinstance(header, str) and header:
             metadata["zcode_session_header_present"] = True

@@ -1508,6 +1508,80 @@ def test_build_session_history_metadata_does_not_flip_worker_exhaustion_to_succe
     assert history["worker_context_exhaustion_completed"] is False
 
 
+def test_build_session_history_metadata_keeps_zcode_presence_and_digest() -> None:
+    """The production allowlist keeps the boolean and digest, not the header."""
+    from litellm.integrations.aawm_agent_identity import _build_session_history_metadata
+
+    digest = "ab" * 32
+    metadata = {
+        "zcode_session_header_present": True,
+        "zcode_session_header_digest": digest,
+        "x-session-id": "session-header-secret",
+    }
+    history = _build_session_history_metadata(
+        metadata=metadata,
+        request_tags=[],
+        tenant_id=None,
+    )
+    assert history["zcode_session_header_present"] is True
+    assert history["zcode_session_header_digest"] == digest
+    assert "x-session-id" not in history
+    assert "session-header-secret" not in str(history)
+
+    absent = _build_session_history_metadata(
+        metadata={"zcode_session_header_present": False},
+        request_tags=[],
+        tenant_id=None,
+    )
+    assert absent["zcode_session_header_present"] is False
+    assert "zcode_session_header_digest" not in absent
+
+
+def test_session_history_record_projects_zcode_stamp_from_callback_metadata() -> None:
+    """The callback record path keeps the stamp the Z.AI transform writes."""
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+    digest = "cd" * 32
+    kwargs = _base_kwargs(trace_name="codex.responses")
+    kwargs["model"] = "zai_coding_plan/glm-5.3-flash"
+    kwargs["custom_llm_provider"] = "zai_coding_plan"
+    kwargs["call_type"] = "acompletion"
+    kwargs["litellm_call_id"] = "call-zcode-projection"
+    kwargs["standard_logging_object"]["status"] = "success"
+    metadata = kwargs["litellm_params"]["metadata"]
+    metadata["session_id"] = "session-zcode-projection"
+    metadata.update(
+        {
+            "zcode_session_header_present": True,
+            "zcode_session_header_digest": digest,
+            "x-session-id": "session-header-secret",
+            "prompt_cache_key_present_at_ingress": True,
+            "prompt_cache_key_present_on_final_provider_body": False,
+            "cached_tokens_state": "explicit_zero",
+        }
+    )
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result={
+            "id": "resp-zcode",
+            "status": "completed",
+            "model": "glm-5.3-flash",
+            "usage": {"input_tokens": 8, "output_tokens": 1, "total_tokens": 9},
+            "output": [],
+        },
+        start_time="2026-12-08T14:30:00Z",
+        end_time="2026-12-08T14:30:01Z",
+    )
+    assert record is not None
+    stored = record["metadata"]
+    assert stored["zcode_session_header_present"] is True
+    assert stored["zcode_session_header_digest"] == digest
+    assert stored["cached_tokens_state"] == "explicit_zero"
+    rendered = str(stored)
+    assert "session-header-secret" not in rendered
+    assert "x-session-id" not in rendered
+
+
 def test_build_session_history_metadata_persists_stream_state() -> None:
     from litellm.integrations.aawm_agent_identity import _build_session_history_metadata
 
