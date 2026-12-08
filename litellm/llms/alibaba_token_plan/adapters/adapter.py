@@ -532,13 +532,6 @@ def _drop_inbound_prompt_cache_key(
     inbound_present = isinstance(inbound_key, str) and bool(inbound_key.strip())
     litellm_metadata["prompt_cache_key_present_at_ingress"] = inbound_present
     litellm_metadata["prompt_cache_key_present_on_final_provider_body"] = False
-    _store_final_request_prefix(
-        litellm_metadata,
-        responses_api_request.get("input"),
-        completion_kwargs.get("messages"),
-        tools=completion_kwargs.get("tools"),
-        model=completion_kwargs.get("model"),
-    )
 
 
 def _restore_codex_agent_message_payloads(
@@ -629,6 +622,14 @@ async def prepare_codex_alibaba_token_plan_adapter_route(
             previous_response_id=previous_response_id,
             litellm_completion_request=completion_kwargs,
         )
+    _store_final_request_prefix(
+        litellm_metadata,
+        None,
+        completion_kwargs.get("messages"),
+        tools=completion_kwargs.get("tools"),
+        model=completion_kwargs.get("model"),
+    )
+    request_body["litellm_metadata"] = litellm_metadata
 
     return adapter_driver.CompletionAdapterRoutePlan(
         config=config,

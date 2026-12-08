@@ -114,6 +114,74 @@ async def test_should_prepare_codex_adapter_metadata_and_coding_url() -> None:
 
 
 @pytest.mark.asyncio
+async def test_should_fingerprint_restored_history_not_the_inbound_turn() -> None:
+    """Two continuations with the same new turn and different history differ."""
+    from litellm.llms.zai_coding_plan import adapters as zai_adapters
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        comparison_from_session_rows,
+    )
+
+    async def _prepend(previous_response_id, litellm_completion_request):
+        history = {"role": "user", "content": previous_response_id}
+        messages = list(litellm_completion_request.get("messages") or [])
+        return {**litellm_completion_request, "messages": [history, *messages]}
+
+    body = {
+        "model": "zai_coding_plan/glm-5.3-flash",
+        "input": [{"role": "user", "content": "same current turn"}],
+        "tools": [{"type": "function", "function": {"name": "pwd"}}],
+        "reasoning": {"effort": "low"},
+    }
+    fingerprints = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            zai_adapters.adapter.LiteLLMCompletionResponsesConfig,
+            "async_responses_api_session_handler",
+            _prepend,
+        )
+        for previous in ("history-alpha", "history-beta"):
+            plan = await prepare_codex_zai_coding_plan_adapter_route(
+                request=_request(),
+                adapter_model="zai_coding_plan/glm-5.3-flash",
+                prepared_request_body={**body, "previous_response_id": previous},
+            )
+            metadata = plan.prepared_request_body["litellm_metadata"]
+            messages = plan.perform_kwargs["completion_kwargs"]["messages"]
+            assert messages[0]["content"] == previous
+            assert previous not in json.dumps(metadata["prefix_item_fingerprints"])
+            fingerprints.append(metadata["prefix_item_fingerprints"])
+            assert metadata["tools_digest"]
+            assert metadata["reasoning_effort_digest"]
+    assert fingerprints[0] != fingerprints[1]
+    diagnosis = comparison_from_session_rows(
+        {
+            "provider": "zai_coding_plan",
+            "input_tokens": 20,
+            "cache_read_input_tokens": 10,
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 10,
+                "prefix_item_types": ["message", "message"],
+                "prefix_item_fingerprints": fingerprints[0],
+            },
+        },
+        {
+            "provider": "zai_coding_plan",
+            "input_tokens": 20,
+            "cache_read_input_tokens": 10,
+            "metadata": {
+                "cached_tokens_state": "positive",
+                "cached_tokens": 10,
+                "prefix_item_types": ["message", "message"],
+                "prefix_item_fingerprints": fingerprints[1],
+            },
+        },
+    )
+    assert diagnosis["prefix_comparison"]["relation"] == "changed"
+    assert diagnosis["prefix_comparison"]["first_changed_index"] == 0
+
+
+@pytest.mark.asyncio
 async def test_should_send_glm_5_3_flash_as_the_exact_upstream_model() -> None:
     plan = await prepare_codex_zai_coding_plan_adapter_route(
         request=_request(),

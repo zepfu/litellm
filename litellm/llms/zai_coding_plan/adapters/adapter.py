@@ -371,14 +371,6 @@ def _drop_inbound_prompt_cache_key(
     inbound_present = isinstance(inbound_key, str) and bool(inbound_key.strip())
     litellm_metadata["prompt_cache_key_present_at_ingress"] = inbound_present
     litellm_metadata["prompt_cache_key_present_on_final_provider_body"] = False
-    _store_final_request_prefix(
-        litellm_metadata,
-        responses_api_request.get("input"),
-        completion_kwargs.get("messages"),
-        tools=completion_kwargs.get("tools"),
-        model=completion_kwargs.get("model"),
-        reasoning_effort=completion_kwargs.get("reasoning_effort"),
-    )
 
 
 def _apply_coding_plan_reasoning_effort(
@@ -483,6 +475,17 @@ async def prepare_codex_zai_coding_plan_adapter_route(
             previous_response_id=previous_response_id,
             litellm_completion_request=completion_kwargs,
         )
+    # History is prepended above. Digest the messages that will be sent,
+    # not the inbound input that existed before reconstruction.
+    _store_final_request_prefix(
+        litellm_metadata,
+        None,
+        completion_kwargs.get("messages"),
+        tools=completion_kwargs.get("tools"),
+        model=completion_kwargs.get("model"),
+        reasoning_effort=completion_kwargs.get("reasoning_effort"),
+    )
+    request_body["litellm_metadata"] = litellm_metadata
     completion_kwargs.pop("metadata", None)
 
     return adapter_driver.CompletionAdapterRoutePlan(
