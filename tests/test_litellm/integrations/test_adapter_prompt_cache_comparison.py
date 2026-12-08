@@ -417,11 +417,13 @@ def test_unfinished_zero_row_does_not_take_the_pair_slot() -> None:
     )
 
     sql = ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL
+    ranged_sql = sql.split("adapter_sessions AS", 1)[0]
     assert "sh.end_time IS NOT NULL" in sql
     assert "sh.input_tokens > 0" in sql
     assert "PARTITION BY ranged.session_id\n" in sql
     assert "PARTITION BY ranged.session_id, ranged.provider" not in sql
     assert "sh.input_tokens IS NOT NULL" not in sql
+    assert "kimi_code" not in ranged_sql
     warm = {
         "session_id": "session-drop",
         "provider": "zai_coding_plan",
@@ -582,6 +584,72 @@ def test_intervening_provider_is_not_an_immediate_resume() -> None:
     assert latest["rapid_cached_token_loss"] is False
     assert latest["provider"] == "kimi_code"
     assert latest["prior_provider"] == "zai_coding_plan"
+
+
+def test_native_predecessor_blocks_immediate_resume() -> None:
+    """A completed non-adapter row is the predecessor, not a skipped one."""
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        _pair_diagnoses,
+    )
+
+    compaction = {
+        "session_id": "native-gap",
+        "provider": "kimi_code",
+        "input_tokens": 12_000,
+        "cache_read_input_tokens": 0,
+        "is_compact_summary": True,
+        "compact_summary_role": "event",
+        "start_time": 1.0,
+        "end_time": 2.0,
+        "litellm_call_id": "r8",
+        "provider_response_id": "resp-r8",
+        "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+    }
+    native = {
+        "session_id": "native-gap",
+        "provider": "openai",
+        "input_tokens": 40_000,
+        "cache_read_input_tokens": 20_000,
+        "is_compact_summary": False,
+        "start_time": 3.0,
+        "end_time": 4.0,
+        "litellm_call_id": "r9",
+        "provider_response_id": "resp-r9",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 20_000},
+    }
+    kimi = {
+        "session_id": "native-gap",
+        "provider": "kimi_code",
+        "input_tokens": 12_400,
+        "cache_read_input_tokens": 12_000,
+        "is_compact_summary": False,
+        "start_time": 5.0,
+        "end_time": 6.0,
+        "litellm_call_id": "r10",
+        "provider_response_id": "resp-r10",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 12_000},
+    }
+    diagnoses = _pair_diagnoses([compaction, native, kimi])
+    assert len(diagnoses) == 1
+    latest = diagnoses[0]
+    assert latest["request_id"] == "resp-r10"
+    assert latest["prior_request_id"] == "resp-r9"
+    assert latest["immediate_resume"] is False
+    assert latest["unavailable_reason"] == "provider_scope_mismatch"
+    assert latest["rapid_cached_token_loss"] is False
+    assert latest["provider"] == "kimi_code"
+    assert latest["prior_provider"] == "openai"
+    assert latest["token_change"]["prior_input_tokens"] == 40_000
+    assert latest["token_change"]["current_input_tokens"] == 12_400
+
+    trailing_native = {
+        **native,
+        "litellm_call_id": "r11",
+        "provider_response_id": "resp-r11",
+        "start_time": 7.0,
+        "end_time": 8.0,
+    }
+    assert _pair_diagnoses([compaction, kimi, trailing_native]) == []
 
 
 def test_json_string_metadata_keeps_cached_token_counts() -> None:

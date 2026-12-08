@@ -2,10 +2,11 @@
 
 The comparison itself stays in ``adapter_prompt_cache``. This module turns
 two session-history rows into that input, stores only the closed diagnosis,
-and reads the last two finished rows per session in start order. A neighbor
-from another provider stays in that order and is reported unavailable. It
-does not persist prepared bodies, fingerprint configuration, scope, prompts,
-tool results, cache keys, or header values.
+and reads the last two finished generation rows per session in start
+order. A completed row from another provider stays in that order when it is
+the predecessor. The stored diagnosis is emitted only for an adapter current
+row. It does not persist prepared bodies, fingerprint configuration, scope,
+prompts, tool results, cache keys, or header values.
 """
 
 from __future__ import annotations
@@ -37,9 +38,11 @@ _LOOKBEHIND = timedelta(seconds=10)
 # The time range is applied before the window. The 10-second lookbehind
 # lets a pair whose prior row starts just before ``since`` still be the
 # predecessor, without scanning the rest of the table.
-# Eligibility is a finished row: end_time is set, or the row is a compaction
-# record. A stamped missing counter on an open 0/0 row is not finished.
-# Ranking is session order. Provider scope is decided after that adjacency.
+# Eligibility is a finished generation row: end_time is set, or the row is a
+# compaction record. A stamped missing counter on an open 0/0 row is not
+# finished. Provider is not a ranking filter. Other providers stay in the
+# session order so they can be the predecessor. The emitted current row is
+# an adapter family; its predecessor is whoever actually came before it.
 ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL = """
 WITH ranged AS (
     SELECT
@@ -56,8 +59,7 @@ WITH ranged AS (
         sh.compact_summary_role,
         sh.metadata
     FROM public.session_history AS sh
-    WHERE sh.provider IN ('kimi_code', 'zai_coding_plan', 'alibaba_token_plan')
-      AND sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
+    WHERE sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
       AND sh.start_time < $2::timestamptz
       AND (
             sh.end_time IS NOT NULL
@@ -69,6 +71,13 @@ WITH ranged AS (
          OR sh.metadata ->> 'cached_tokens_state' IN
             ('positive', 'explicit_zero', 'missing')
       )
+      AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
+      AND COALESCE(sh.call_type, '') <> 'wait_accounting'
+),
+adapter_sessions AS (
+    SELECT DISTINCT ranged.session_id
+    FROM ranged
+    WHERE ranged.provider IN ('kimi_code', 'zai_coding_plan', 'alibaba_token_plan')
 ),
 ordered AS (
     SELECT
@@ -78,6 +87,7 @@ ordered AS (
             ORDER BY ranged.start_time DESC, ranged.litellm_call_id DESC
         ) AS recency
     FROM ranged
+    WHERE ranged.session_id IN (SELECT session_id FROM adapter_sessions)
 )
 SELECT
     session_id,
@@ -94,6 +104,10 @@ SELECT
     metadata
 FROM ordered
 WHERE recency <= 2
+  AND (
+        recency > 1
+        OR provider IN ('kimi_code', 'zai_coding_plan', 'alibaba_token_plan')
+      )
 ORDER BY session_id, start_time, litellm_call_id
 LIMIT $3::int
 """
@@ -556,6 +570,8 @@ def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         if len(ordered) < 2:
             continue
         prior, current = ordered[-2], ordered[-1]
+        if _optional_str(current.get("provider")) not in ADAPTER_PROMPT_CACHE_FAMILIES:
+            continue
         current_start = _epoch_seconds(current.get("start_time"))
         raw = comparison_from_session_rows(prior, current)
         diagnosis = sanitize_adapter_prompt_cache_diagnosis(raw)
