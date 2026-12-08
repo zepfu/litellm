@@ -424,6 +424,9 @@ def test_unfinished_zero_row_does_not_take_the_pair_slot() -> None:
     assert "PARTITION BY ranged.session_id, ranged.provider" not in sql
     assert "sh.input_tokens IS NOT NULL" not in sql
     assert "kimi_code" not in ranged_sql
+    assert "embedding" in ranged_sql
+    assert "grok_prompt_cache_v1" in ranged_sql
+    assert "side_channel" in ranged_sql
     warm = {
         "session_id": "session-drop",
         "provider": "zai_coding_plan",
@@ -650,6 +653,98 @@ def test_native_predecessor_blocks_immediate_resume() -> None:
         "end_time": 8.0,
     }
     assert _pair_diagnoses([compaction, kimi, trailing_native]) == []
+
+
+def test_embedding_is_not_a_generation_predecessor() -> None:
+    """An embedding is not the next request. A native completion still is."""
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        _pair_diagnoses,
+    )
+
+    compaction = {
+        "session_id": "embed-gap",
+        "provider": "kimi_code",
+        "call_type": "acompletion",
+        "input_tokens": 12_000,
+        "cache_read_input_tokens": 0,
+        "is_compact_summary": True,
+        "compact_summary_role": "event",
+        "start_time": 1.0,
+        "end_time": 2.0,
+        "litellm_call_id": "r17",
+        "provider_response_id": "resp-r17",
+        "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+    }
+    embedding = {
+        "session_id": "embed-gap",
+        "provider": "openai",
+        "call_type": "aembedding",
+        "input_tokens": 100,
+        "cache_read_input_tokens": 0,
+        "is_compact_summary": False,
+        "start_time": 3.0,
+        "end_time": 4.0,
+        "litellm_call_id": "r18",
+        "provider_response_id": "resp-r18",
+        "metadata": {"cached_tokens_state": "missing"},
+    }
+    kimi = {
+        "session_id": "embed-gap",
+        "provider": "kimi_code",
+        "call_type": "acompletion",
+        "input_tokens": 12_400,
+        "cache_read_input_tokens": 12_000,
+        "is_compact_summary": False,
+        "start_time": 5.0,
+        "end_time": 6.0,
+        "litellm_call_id": "r19",
+        "provider_response_id": "resp-r19",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 12_000},
+    }
+    diagnoses = _pair_diagnoses([compaction, embedding, kimi])
+    assert len(diagnoses) == 1
+    latest = diagnoses[0]
+    assert latest["request_id"] == "resp-r19"
+    assert latest["prior_request_id"] == "resp-r17"
+    assert latest["immediate_resume"] is True
+    assert latest["rapid_cached_token_loss"] is False
+
+    native = {
+        **embedding,
+        "session_id": "native-gen",
+        "call_type": "acompletion",
+        "input_tokens": 40_000,
+        "cache_read_input_tokens": 20_000,
+        "litellm_call_id": "r9",
+        "provider_response_id": "resp-r9",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 20_000},
+    }
+    native_kimi = {**kimi, "session_id": "native-gen", "litellm_call_id": "r10"}
+    native_compact = {**compaction, "session_id": "native-gen", "litellm_call_id": "r8"}
+    native_pair = _pair_diagnoses([native_compact, native, native_kimi])
+    assert len(native_pair) == 1
+    assert native_pair[0]["prior_request_id"] == "resp-r9"
+    assert native_pair[0]["immediate_resume"] is False
+    assert native_pair[0]["unavailable_reason"] == "provider_scope_mismatch"
+
+    nested_side = {
+        **embedding,
+        "session_id": "nested-side",
+        "provider": "xai",
+        "call_type": "acompletion",
+        "litellm_call_id": "side",
+        "metadata": {"grok_prompt_cache_v1": {"side_channel": True}},
+    }
+    side_pair = _pair_diagnoses(
+        [
+            {**compaction, "session_id": "nested-side"},
+            nested_side,
+            {**kimi, "session_id": "nested-side"},
+        ]
+    )
+    assert len(side_pair) == 1
+    assert side_pair[0]["prior_request_id"] == "resp-r17"
+    assert side_pair[0]["immediate_resume"] is True
 
 
 def test_json_string_metadata_keeps_cached_token_counts() -> None:

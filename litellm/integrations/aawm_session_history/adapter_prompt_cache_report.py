@@ -33,6 +33,15 @@ ADAPTER_PROMPT_CACHE_FAMILIES = frozenset(
     {"kimi_code", "zai_coding_plan", "alibaba_token_plan"}
 )
 _LOOKBEHIND = timedelta(seconds=10)
+_NON_GENERATION_CALL_MARKERS = (
+    "embedding",
+    "rerank",
+    "moderation",
+    "image_generation",
+    "transcription",
+    "speech",
+    "ocr",
+)
 
 # Parameters: $1 since, $2 until, $3 limit.
 # The time range is applied before the window. The 10-second lookbehind
@@ -40,9 +49,10 @@ _LOOKBEHIND = timedelta(seconds=10)
 # predecessor, without scanning the rest of the table.
 # Eligibility is a finished generation row: end_time is set, or the row is a
 # compaction record. A stamped missing counter on an open 0/0 row is not
-# finished. Provider is not a ranking filter. Other providers stay in the
-# session order so they can be the predecessor. The emitted current row is
-# an adapter family; its predecessor is whoever actually came before it.
+# finished. Embeddings and other non-generation call types are dropped before
+# ranking. Both Grok side-channel flags are dropped. Provider is not a ranking
+# filter: a native generation from any provider stays in session order so it
+# can be the predecessor. The emitted current row is an adapter family.
 ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL = """
 WITH ranged AS (
     SELECT
@@ -72,6 +82,8 @@ WITH ranged AS (
             ('positive', 'explicit_zero', 'missing')
       )
       AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
+      AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
+      AND COALESCE(sh.call_type, '') !~* 'embedding|rerank|moderation|image_generation|transcription|speech|ocr'
       AND COALESCE(sh.call_type, '') <> 'wait_accounting'
 ),
 adapter_sessions AS (
@@ -514,13 +526,54 @@ def attach_adapter_cache_comparison(
     return stored
 
 
+def _metadata_flag_is_true(value: Any) -> bool:
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def _row_is_side_channel(row: Mapping[str, Any]) -> bool:
+    """Match both flags the Grok drop query excludes before LAG."""
+    metadata = row.get("metadata")
+    if isinstance(metadata, str):
+        metadata = _metadata_mapping(metadata)
+    if not isinstance(metadata, Mapping):
+        return False
+    if _metadata_flag_is_true(metadata.get("grok_side_channel")):
+        return True
+    nested = metadata.get("grok_prompt_cache_v1")
+    if isinstance(nested, str):
+        nested = _metadata_mapping(nested)
+    if isinstance(nested, Mapping) and _metadata_flag_is_true(nested.get("side_channel")):
+        return True
+    return False
+
+
+def _call_type_is_generation(row: Mapping[str, Any]) -> bool:
+    """Keep completions, responses, and unset historical types.
+
+    Embeddings, reranks, and the other non-generation operations are not
+    request predecessors. A missing ``call_type`` stays eligible.
+    """
+    call_type = row.get("call_type")
+    if not isinstance(call_type, str) or not call_type.strip():
+        return True
+    lowered = call_type.strip().lower()
+    if lowered == "wait_accounting":
+        return False
+    return not any(marker in lowered for marker in _NON_GENERATION_CALL_MARKERS)
+
+
 def _row_is_finished_pair_candidate(row: Mapping[str, Any]) -> bool:
-    """Match the SQL gate: a terminal usage or compaction row, before ranking.
+    """Match the SQL gate: a terminal generation or compaction row, before ranking.
 
     ``end_time`` marks a finished request. A compaction record is terminal
     even when that timestamp is absent. A stamped ``missing`` counter on an
-    open 0/0 row is not finished and must not take a pair slot.
+    open 0/0 row is not finished and must not take a pair slot. An embedding
+    or either Grok side-channel flag is not a predecessor.
     """
+    if _row_is_side_channel(row) or not _call_type_is_generation(row):
+        return False
     finished = row.get("end_time") is not None or row.get("is_compact_summary") is True
     if not finished:
         return False
