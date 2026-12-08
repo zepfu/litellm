@@ -75,6 +75,58 @@ _ROUTE_TO_CALL_TYPE = {
     if calls
 }
 
+
+def _sql_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _route_sql_pattern(route: str) -> str:
+    """Turn one ``API_ROUTE_TO_CALL_TYPES`` template into an anchored pattern.
+
+    A ``{name}`` segment is one path piece. The pattern matches that route
+    only, so ``/v1/threads/{thread_id}/runs`` does not cover every thread path
+    and ``/openai/deployments/{model}/embeddings`` covers that embeddings path.
+    """
+    parts = []
+    for piece in route.strip().split("/"):
+        if piece.startswith("{") and piece.endswith("}"):
+            parts.append("[^/]+")
+        else:
+            parts.append(re.escape(piece))
+    return "^" + "/".join(parts) + "$"
+
+
+def _call_type_eligibility_sql() -> str:
+    """One predicate from the same CallTypes and route map the Python gate uses.
+
+    An empty call type stays eligible. A known conversational operation or
+    route stays eligible. A known non-conversational operation or route is
+    excluded. Anything else stays eligible.
+    """
+    operations = ", ".join(
+        sorted(_sql_quote(value) for value in _NON_CONVERSATIONAL_CALL_TYPES)
+    )
+    excluded_routes = []
+    included_routes = []
+    for route, call_type in sorted(_ROUTE_TO_CALL_TYPE.items()):
+        pattern = _sql_quote(_route_sql_pattern(route))
+        if call_type in _NON_CONVERSATIONAL_CALL_TYPES:
+            excluded_routes.append(pattern)
+        else:
+            included_routes.append(pattern)
+    excluded = ", ".join(excluded_routes)
+    included = ", ".join(included_routes)
+    return f"""CASE
+            WHEN COALESCE(btrim(sh.call_type), '') = '' THEN TRUE
+            WHEN lower(btrim(sh.call_type)) ~ ANY (ARRAY[{included}]::text[]) THEN TRUE
+            WHEN lower(btrim(sh.call_type)) ~ ANY (ARRAY[{excluded}]::text[]) THEN FALSE
+            WHEN lower(btrim(sh.call_type)) = ANY (ARRAY[{operations}]::text[]) THEN FALSE
+            ELSE TRUE
+          END"""
+
+
+_CALL_TYPE_ELIGIBILITY_SQL = _call_type_eligibility_sql()
+
 # Parameters: $1 since, $2 until, $3 limit.
 # The time range is applied before the window. The 10-second lookbehind
 # lets a pair whose prior row starts just before ``since`` still be the
@@ -86,7 +138,7 @@ _ROUTE_TO_CALL_TYPE = {
 # side-channel flags are dropped. Provider is not a ranking filter: a native
 # generation from any provider stays in session order so it can be the
 # predecessor. The emitted current row is an adapter family.
-ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL = """
+ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL = f"""
 WITH ranged AS (
     SELECT
         sh.session_id,
@@ -116,44 +168,7 @@ WITH ranged AS (
       )
       AND COALESCE(sh.metadata ->> 'grok_side_channel', 'false') <> 'true'
       AND COALESCE(sh.metadata -> 'grok_prompt_cache_v1' ->> 'side_channel', 'false') <> 'true'
-      AND CASE
-            WHEN COALESCE(btrim(sh.call_type), '') = '' THEN TRUE
-            ELSE lower(regexp_replace(btrim(sh.call_type), '^a', '')) NOT IN (
-                'embedding', 'image_generation', 'image_edit',
-                'moderation', 'transcription', 'speech', 'rerank', 'search',
-                'realtime', 'responses_websocket', 'create_batch', 'retrieve_batch',
-                'cancel_batch', 'get_assistants', 'create_assistants',
-                'delete_assistant', 'create_thread', 'get_thread', '_add_message',
-                'add_message', 'get_messages', 'file_retrieve', 'file_delete',
-                'file_list', 'create_file', 'file_content', 'create_fine_tuning_job',
-                'create_video', 'video_retrieve', 'video_content', 'video_remix',
-                'video_list', 'video_retrieve_job', 'video_delete',
-                'vector_store_file_create', 'vector_store_file_list',
-                'vector_store_file_retrieve', 'vector_store_file_content',
-                'vector_store_file_update', 'vector_store_file_delete',
-                'vector_store_create', 'vector_store_search', 'create_container',
-                'list_containers', 'retrieve_container', 'delete_container',
-                'list_container_files', 'upload_container_file',
-                'cancel_fine_tuning_job', 'list_fine_tuning_jobs',
-                'retrieve_fine_tuning_job', 'list_input_items', 'ocr',
-                'call_mcp_tool', 'list_mcp_tools', 'create_skill',
-                'wait_accounting'
-            )
-            AND lower(regexp_replace(btrim(sh.call_type), '/+$', '')) NOT IN (
-                '/embeddings', '/v1/embeddings', '/images/generations',
-                '/v1/images/generations', '/images/edits', '/v1/images/edits',
-                '/audio/transcriptions', '/v1/audio/transcriptions',
-                '/audio/speech', '/v1/audio/speech', '/moderations',
-                '/v1/moderations', '/rerank', '/v1/rerank', '/v2/rerank',
-                '/search', '/v1/search', '/batches', '/v1/batches',
-                '/files', '/v1/files', '/assistants', '/v1/assistants',
-                '/threads', '/v1/threads', '/fine_tuning/jobs',
-                '/v1/fine_tuning/jobs', '/videos', '/v1/videos',
-                '/vector_stores', '/v1/vector_stores'
-            )
-            AND lower(btrim(sh.call_type)) !~ '^/v1?/(embeddings|images|audio|moderations|rerank|search|batches|files|assistants|threads|videos|vector_stores)(/|$)'
-            AND lower(btrim(sh.call_type)) !~ '^(/v1)?/fine_tuning(/|$)'
-          END
+      AND {_CALL_TYPE_ELIGIBILITY_SQL}
 ),
 adapter_sessions AS (
     SELECT DISTINCT ranged.session_id

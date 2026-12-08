@@ -424,10 +424,8 @@ def test_unfinished_zero_row_does_not_take_the_pair_slot() -> None:
     assert "PARTITION BY ranged.session_id, ranged.provider" not in sql
     assert "sh.input_tokens IS NOT NULL" not in sql
     assert "kimi_code" not in ranged_sql
-    assert "'image_edit'" in ranged_sql
-    assert "'search'" in ranged_sql
-    assert "'/v1/images/edits'" in ranged_sql
-    assert "'/v1/search'" in ranged_sql
+    assert "openai/deployments/[^/]+/embeddings" in ranged_sql
+    assert "threads/[^/]+/runs" in ranged_sql
     assert "!~*" not in ranged_sql
     assert "grok_prompt_cache_v1" in ranged_sql
     assert "side_channel" in ranged_sql
@@ -797,13 +795,39 @@ def test_image_edit_and_search_are_not_conversational_predecessors() -> None:
         metadata={"cached_tokens_state": "positive", "cached_tokens": 12_000},
         provider_response_id="resp-resume",
     )
-    for middle_type in ("aimage_edit", "/v1/images/edits"):
+    for middle_type in (
+        "aimage_edit",
+        "/v1/images/edits",
+        "/openai/deployments/model-a/embeddings",
+    ):
         middle = _row("image-gap", "middle", "openai", middle_type)
         diagnoses = _pair_diagnoses([compaction, middle, resume])
         assert len(diagnoses) == 1
         assert diagnoses[0]["prior_request_id"] == "resp-compact"
         assert diagnoses[0]["request_id"] == "resp-resume"
         assert diagnoses[0]["immediate_resume"] is True
+
+    thread_run = _row(
+        "thread-gap",
+        "thread-run",
+        "openai",
+        "/v1/threads/thread-fixture/runs",
+        input_tokens=40_000,
+        cache_read_input_tokens=20_000,
+        metadata={"cached_tokens_state": "positive", "cached_tokens": 20_000},
+        provider_response_id="resp-thread",
+    )
+    thread_pair = _pair_diagnoses(
+        [
+            {**compaction, "session_id": "thread-gap"},
+            thread_run,
+            {**resume, "session_id": "thread-gap"},
+        ]
+    )
+    assert len(thread_pair) == 1
+    assert thread_pair[0]["prior_request_id"] == "resp-thread"
+    assert thread_pair[0]["immediate_resume"] is False
+    assert thread_pair[0]["unavailable_reason"] == "provider_scope_mismatch"
 
     warm = _row(
         "search-gap",
