@@ -56,16 +56,17 @@ WITH ranged AS (
       AND sh.start_time >= $1::timestamptz - INTERVAL '10 seconds'
       AND sh.start_time < $2::timestamptz
       AND (
-            sh.input_tokens IS NOT NULL
-         OR sh.cache_read_input_tokens IS NOT NULL
-         OR sh.metadata ->> 'cached_tokens_state' IS NOT NULL
+            sh.input_tokens > 0
+         OR sh.is_compact_summary IS TRUE
+         OR sh.metadata ->> 'cached_tokens_state' IN
+            ('positive', 'explicit_zero', 'missing')
       )
 ),
 ordered AS (
     SELECT
         ranged.*,
         ROW_NUMBER() OVER (
-            PARTITION BY ranged.session_id
+            PARTITION BY ranged.session_id, ranged.provider
             ORDER BY ranged.start_time DESC, ranged.litellm_call_id DESC
         ) AS recency
     FROM ranged
@@ -304,7 +305,22 @@ def comparison_from_session_rows(
     current_usage = _cached_state(current, current_metadata)
     prior_input = _optional_int(prior.get("input_tokens"))
     current_input = _optional_int(current.get("input_tokens"))
-    provider = _optional_str(current.get("provider")) or _optional_str(prior.get("provider"))
+    prior_provider = _optional_str(prior.get("provider"))
+    current_provider = _optional_str(current.get("provider"))
+    if (
+        prior_provider is not None
+        and current_provider is not None
+        and prior_provider != current_provider
+    ):
+        return {
+            "availability": "unavailable",
+            "unavailable_reason": "provider_scope_mismatch",
+            "classification": "unavailable",
+            "rapid_cached_token_loss": False,
+            "provider": current_provider,
+            "prior_provider": prior_provider,
+        }
+    provider = current_provider or prior_provider
     # Do not nest ``usage``. The helper prefers that object and then treats a
     # missing cached count as unknown, which would hide the row counts.
     payload: dict[str, Any] = {
@@ -460,6 +476,17 @@ def attach_adapter_cache_comparison(
     return stored
 
 
+def _pair_group_key(row: Mapping[str, Any]) -> str | None:
+    """Session plus provider. A Kimi row is not a Z.AI predecessor."""
+    session_id = row.get("session_id")
+    provider = row.get("provider")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    if not isinstance(provider, str) or not provider:
+        return None
+    return f"{session_id}\n{provider}"
+
+
 def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
@@ -467,10 +494,10 @@ def _pair_diagnoses(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         # comparison sees cached_tokens_state and stored prefix fingerprints.
         if isinstance(row.get("metadata"), str):
             row = {**dict(row), "metadata": _metadata_mapping(row.get("metadata"))}
-        session_id = row.get("session_id")
-        if not isinstance(session_id, str) or not session_id:
+        group_key = _pair_group_key(row)
+        if group_key is None:
             continue
-        grouped.setdefault(session_id, []).append(row)
+        grouped.setdefault(group_key, []).append(row)
     diagnoses: list[dict[str, Any]] = []
     for session_rows in grouped.values():
         ordered = sorted(

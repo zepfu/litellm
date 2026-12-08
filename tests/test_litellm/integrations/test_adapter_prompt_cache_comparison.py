@@ -408,6 +408,100 @@ def test_record_like_rows_produce_one_pair_diagnosis() -> None:
     assert diagnoses[0]["classification"] == "retained"
 
 
+def _row_is_pair_eligible(row: dict) -> bool:
+    """The same gate the recent-pairs SQL applies before ROW_NUMBER."""
+    if row.get("input_tokens", 0) > 0:
+        return True
+    if row.get("is_compact_summary") is True:
+        return True
+    state = (row.get("metadata") or {}).get("cached_tokens_state")
+    return state in {"positive", "explicit_zero", "missing"}
+
+
+def test_unfinished_zero_row_does_not_take_the_pair_slot() -> None:
+    """A trailing 0/0 default row is not a completed call."""
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL,
+        _pair_diagnoses,
+    )
+
+    sql = ADAPTER_PROMPT_CACHE_RECENT_PAIRS_SQL
+    assert "sh.input_tokens > 0" in sql
+    assert "PARTITION BY ranged.session_id, ranged.provider" in sql
+    assert "sh.input_tokens IS NOT NULL" not in sql
+    warm = {
+        "session_id": "session-drop",
+        "provider": "zai_coding_plan",
+        "input_tokens": 90_000,
+        "cache_read_input_tokens": 88_000,
+        "start_time": 1.0,
+        "end_time": 2.0,
+        "litellm_call_id": "warm",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 88_000},
+    }
+    explicit = {
+        "session_id": "session-drop",
+        "provider": "zai_coding_plan",
+        "input_tokens": 91_000,
+        "cache_read_input_tokens": 0,
+        "start_time": 3.0,
+        "end_time": 4.0,
+        "litellm_call_id": "drop",
+        "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+    }
+    unfinished = {
+        "session_id": "session-drop",
+        "provider": "zai_coding_plan",
+        "input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "start_time": 5.0,
+        "end_time": 5.1,
+        "litellm_call_id": "unfinished",
+        "metadata": {},
+    }
+    eligible = [row for row in (warm, unfinished, explicit) if _row_is_pair_eligible(row)]
+    assert [row["litellm_call_id"] for row in eligible] == ["warm", "drop"]
+    diagnosis = _pair_diagnoses(eligible)[0]
+    assert diagnosis["classification"] == "lost_reuse"
+    assert diagnosis["rapid_cached_token_loss"] is True
+    assert diagnosis["token_change"]["prior_cached_tokens"] == 88_000
+    assert diagnosis["token_change"]["current_cached_tokens"] == 0
+    assert _row_is_pair_eligible(unfinished) is False
+
+
+def test_cross_provider_pair_is_not_a_reuse_loss() -> None:
+    from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
+        _pair_diagnoses,
+    )
+
+    kimi = {
+        "session_id": "shared-session",
+        "provider": "kimi_code",
+        "input_tokens": 90_000,
+        "cache_read_input_tokens": 88_000,
+        "start_time": 1.0,
+        "end_time": 2.0,
+        "litellm_call_id": "kimi",
+        "metadata": {"cached_tokens_state": "positive", "cached_tokens": 88_000},
+    }
+    zai = {
+        "session_id": "shared-session",
+        "provider": "zai_coding_plan",
+        "input_tokens": 91_000,
+        "cache_read_input_tokens": 0,
+        "start_time": 3.0,
+        "end_time": 4.0,
+        "litellm_call_id": "zai",
+        "metadata": {"cached_tokens_state": "explicit_zero", "cached_tokens": 0},
+    }
+    diagnoses = _pair_diagnoses([kimi, zai])
+    assert diagnoses == []
+    mixed = comparison_from_session_rows(kimi, zai)
+    assert mixed["classification"] == "unavailable"
+    assert mixed["unavailable_reason"] == "provider_scope_mismatch"
+    assert mixed["rapid_cached_token_loss"] is False
+
+
 def test_json_string_metadata_keeps_cached_token_counts() -> None:
     """asyncpg can return the metadata column as a JSON string."""
     from litellm.integrations.aawm_session_history.adapter_prompt_cache_report import (
