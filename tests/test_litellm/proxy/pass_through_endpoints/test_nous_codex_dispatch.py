@@ -450,6 +450,161 @@ async def test_should_post_to_nous_inference_chat_completions(  # noqa: PLR0915
 
 
 @pytest.mark.asyncio
+async def test_nous_wire_pairs_codex_commentary_with_tool_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.llms.nous.chat.transformation import NousChatConfig
+    from litellm.proxy.pass_through_endpoints import (
+        llm_passthrough_endpoints as lpe,
+    )
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+    from litellm.secret_managers import hermes_nous_auth
+
+    captured: dict[str, Any] = {}
+
+    def _close_logging_coroutine(async_coroutine, metadata=None):
+        _ = metadata
+        close = getattr(async_coroutine, "close", None)
+        if callable(close):
+            close()
+
+    monkeypatch.setattr(
+        GLOBAL_LOGGING_WORKER,
+        "ensure_initialized_and_enqueue",
+        _close_logging_coroutine,
+    )
+    monkeypatch.setattr(
+        hermes_nous_auth, "load_nous_invoke_jwt", lambda: _FIXTURE_JWT
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        lpe.BaseOpenAIPassThroughHandler,
+        "_assemble_headers",
+        MagicMock(return_value={"Authorization": f"Bearer {_FIXTURE_JWT}"}),
+    )
+    monkeypatch.setattr(
+        lpe.HttpPassThroughEndpointHelpers,
+        "validate_outgoing_egress",
+        MagicMock(),
+    )
+    monkeypatch.setattr(
+        lpe,
+        "_annotate_request_scope_for_adapted_access_log",
+        MagicMock(),
+    )
+    monkeypatch.setattr(lpe, "_emit_adapted_route_access_log", MagicMock())
+
+    async def _fake_acompletion(**kwargs: Any) -> dict[str, Any]:
+        captured["completion"] = kwargs
+        return {
+            "id": "chatcmpl-nous",
+            "object": "chat.completion",
+            "created": 1,
+            "model": _ADAPTER_MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 4,
+                "completion_tokens": 2,
+                "total_tokens": 6,
+            },
+        }
+
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+    call_ids = ["call_first", "call_second"]
+    input_items: list[dict[str, Any]] = [
+        {"role": "user", "content": "inspect both files"},
+        *[
+            {
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "read_file",
+                "arguments": json.dumps({"path": path}),
+            }
+            for call_id, path in zip(call_ids, ("first.py", "second.py"))
+        ],
+        {"role": "assistant", "content": "Both files are available."},
+        *[
+            {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": f"contents of {path}",
+            }
+            for call_id, path in zip(call_ids, ("first.py", "second.py"))
+        ],
+    ]
+    try:
+        await lpe._handle_codex_nous_chat_completions_adapter_route(
+            endpoint="/v1/responses",
+            request=_request(),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=MagicMock(),
+            prepared_request_body={
+                "model": f"nous/{_ADAPTER_MODEL}",
+                "input": input_items,
+                "stream": False,
+            },
+            adapter_model=_ADAPTER_MODEL,
+        )
+    finally:
+        await GLOBAL_LOGGING_WORKER.stop()
+        await litellm.close_litellm_async_clients()
+
+    wire_request = NousChatConfig().transform_request(
+        model=_ADAPTER_MODEL,
+        messages=captured["completion"]["messages"],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+    wire_messages = wire_request["messages"]
+    assert [message["role"] for message in wire_messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+    ]
+    assert [tool_call["id"] for tool_call in wire_messages[1]["tool_calls"]] == (
+        call_ids
+    )
+    assert wire_messages[1]["content"] == "Both files are available."
+    assert [message["tool_call_id"] for message in wire_messages[2:]] == call_ids
+    assert [message["content"] for message in wire_messages[2:]] == [
+        "contents of first.py",
+        "contents of second.py",
+    ]
+
+    ordinary_input = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "continue"},
+    ]
+    ordinary_messages = (
+        LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=ordinary_input,
+            responses_api_request={},
+        )
+    )
+    ordinary_wire_request = NousChatConfig().transform_request(
+        model=_ADAPTER_MODEL,
+        messages=ordinary_messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+    assert ordinary_wire_request["messages"] == ordinary_messages
+
+
+@pytest.mark.asyncio
 async def test_alias_candidate_provider_handler_dispatches_nous() -> None:
     sentinel = Response(content=b"nous", status_code=200)
     captured: dict[str, Any] = {}

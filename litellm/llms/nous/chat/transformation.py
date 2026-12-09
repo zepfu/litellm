@@ -1,5 +1,6 @@
 """Translate OpenAI chat completions to Nous Portal `/v1/chat/completions`."""
 
+import copy
 from typing import List, Optional, Tuple
 
 from litellm.exceptions import UnsupportedParamsError
@@ -151,6 +152,69 @@ class NousChatConfig(OpenAILikeChatConfig):
         )
         return super().map_openai_params(non_default_params, optional_params, model, drop_params)
 
+    @staticmethod
+    def _pair_codex_tool_results_with_commentary(
+        messages: list[AllMessageValues],
+    ) -> list[AllMessageValues]:
+        """Fold Codex commentary into the preceding assistant tool-call message."""
+        normalized_messages: list[AllMessageValues] = []
+        index = 0
+        while index < len(messages):
+            message = messages[index]
+            normalized_messages.append(message)
+            tool_calls = message.get("tool_calls")
+            if message.get("role") != "assistant" or not tool_calls:
+                index += 1
+                continue
+
+            call_ids = [tool_call.get("id") for tool_call in tool_calls]
+            commentary_end = index + 1
+            while (
+                commentary_end < len(messages)
+                and messages[commentary_end].get("role") == "assistant"
+                and not messages[commentary_end].get("tool_calls")
+            ):
+                commentary_end += 1
+            tool_end = commentary_end
+            while (
+                tool_end < len(messages)
+                and messages[tool_end].get("role") == "tool"
+            ):
+                tool_end += 1
+            result_ids = [
+                tool_message.get("tool_call_id")
+                for tool_message in messages[commentary_end:tool_end]
+            ]
+            if commentary_end == index + 1 or result_ids != call_ids:
+                index += 1
+                continue
+
+            commentary = [
+                commentary_message.get("content")
+                for commentary_message in messages[index + 1 : commentary_end]
+            ]
+            existing_content = message.get("content")
+            if all(isinstance(content, str) for content in commentary) and (
+                existing_content is None or isinstance(existing_content, str)
+            ):
+                message["content"] = (existing_content or "") + "".join(commentary)
+            else:
+                existing_parts = (
+                    existing_content if isinstance(existing_content, list) else []
+                )
+                commentary_parts = [
+                    part
+                    for content in commentary
+                    for part in (
+                        content
+                        if isinstance(content, list)
+                        else [{"type": "text", "text": str(content)}]
+                    )
+                ]
+                message["content"] = existing_parts + commentary_parts
+            index = commentary_end
+        return normalized_messages
+
     def transform_request(
         self,
         model: str,
@@ -162,6 +226,9 @@ class NousChatConfig(OpenAILikeChatConfig):
         self.reject_unsupported_outbound_request(
             outbound_params=optional_params,
             model=model,
+        )
+        messages = self._pair_codex_tool_results_with_commentary(
+            copy.deepcopy(messages)
         )
         return super().transform_request(
             model=model,
