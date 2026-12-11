@@ -187,7 +187,8 @@ class NousChatConfig(OpenAILikeChatConfig):
             ]
             commentary_messages = messages[index + 1 : commentary_end]
             if (
-                result_ids != call_ids
+                commentary_end == index + 1
+                or result_ids != call_ids
                 or any(
                     set(commentary_message) != {"role", "content"}
                     or not isinstance(

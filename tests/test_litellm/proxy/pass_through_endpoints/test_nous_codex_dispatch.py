@@ -587,6 +587,33 @@ async def test_nous_wire_pairs_codex_commentary_with_tool_results(
         {"role": "user", "content": "hello"},
         {"role": "assistant", "content": "hi"},
         {"role": "user", "content": "continue"},
+        {
+            "type": "function_call",
+            "call_id": "call_null",
+            "name": "read_file",
+            "arguments": json.dumps({"path": "null.py"}),
+        },
+        {
+            "role": "assistant",
+            "content": "Keep this assistant message.",
+            "reasoning_content": "Already ordered.",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_null",
+            "output": "null file contents",
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_omitted",
+            "name": "read_file",
+            "arguments": json.dumps({"path": "omitted.py"}),
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_omitted",
+            "output": "omitted file contents",
+        },
     ]
     ordinary_messages = (
         LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -594,6 +621,8 @@ async def test_nous_wire_pairs_codex_commentary_with_tool_results(
             responses_api_request={},
         )
     )
+    ordinary_messages[4]["reasoning_content"] = "Already ordered."
+    ordinary_messages[6].pop("content")
     ordinary_wire_request = NousChatConfig().transform_request(
         model=_ADAPTER_MODEL,
         messages=ordinary_messages,
@@ -601,6 +630,24 @@ async def test_nous_wire_pairs_codex_commentary_with_tool_results(
         litellm_params={},
         headers={},
     )
+    assert [message["role"] for message in ordinary_wire_request["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+    ]
+    assert ordinary_wire_request["messages"][3]["content"] is None
+    assert ordinary_wire_request["messages"][4]["content"] == (
+        "Keep this assistant message."
+    )
+    assert ordinary_wire_request["messages"][4]["reasoning_content"] == (
+        "Already ordered."
+    )
+    assert "content" not in ordinary_wire_request["messages"][6]
     assert ordinary_wire_request["messages"] == ordinary_messages
 
 
