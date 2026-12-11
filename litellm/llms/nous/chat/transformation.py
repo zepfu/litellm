@@ -185,13 +185,31 @@ class NousChatConfig(OpenAILikeChatConfig):
                 tool_message.get("tool_call_id")
                 for tool_message in messages[commentary_end:tool_end]
             ]
-            if commentary_end == index + 1 or result_ids != call_ids:
+            commentary_messages = messages[index + 1 : commentary_end]
+            if (
+                result_ids != call_ids
+                or any(
+                    set(commentary_message) != {"role", "content"}
+                    or not isinstance(
+                        commentary_message.get("content"), (str, list)
+                    )
+                    or any(
+                        not isinstance(part, dict)
+                        or part.get("type") != "text"
+                        or not isinstance(part.get("text"), str)
+                        for commentary_message in commentary_messages
+                        if isinstance(commentary_message.get("content"), list)
+                        for part in commentary_message["content"]
+                    )
+                    for commentary_message in commentary_messages
+                )
+            ):
                 index += 1
                 continue
 
             commentary = [
                 commentary_message.get("content")
-                for commentary_message in messages[index + 1 : commentary_end]
+                for commentary_message in commentary_messages
             ]
             existing_content = message.get("content")
             if all(isinstance(content, str) for content in commentary) and (
@@ -200,7 +218,13 @@ class NousChatConfig(OpenAILikeChatConfig):
                 message["content"] = (existing_content or "") + "".join(commentary)
             else:
                 existing_parts = (
-                    existing_content if isinstance(existing_content, list) else []
+                    existing_content
+                    if isinstance(existing_content, list)
+                    else (
+                        [{"type": "text", "text": existing_content}]
+                        if isinstance(existing_content, str)
+                        else []
+                    )
                 )
                 commentary_parts = [
                     part
@@ -208,7 +232,7 @@ class NousChatConfig(OpenAILikeChatConfig):
                     for part in (
                         content
                         if isinstance(content, list)
-                        else [{"type": "text", "text": str(content)}]
+                        else [{"type": "text", "text": content}]
                     )
                 ]
                 message["content"] = existing_parts + commentary_parts

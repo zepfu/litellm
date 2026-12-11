@@ -604,6 +604,89 @@ async def test_nous_wire_pairs_codex_commentary_with_tool_results(
     assert ordinary_wire_request["messages"] == ordinary_messages
 
 
+def test_nous_commentary_fold_preserves_supported_assistant_content() -> None:
+    from litellm.llms.nous.chat.transformation import NousChatConfig
+
+    def _tool_call(call_id: str) -> dict[str, Any]:
+        return {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "read_file", "arguments": "{}"},
+        }
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": "Existing text. ",
+            "tool_calls": [_tool_call("call_existing")],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Commentary text."}],
+        },
+        {
+            "role": "assistant",
+            "content": "Additional string commentary.",
+        },
+        {
+            "role": "tool",
+            "content": "file contents",
+            "tool_call_id": "call_existing",
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [_tool_call("call_null")],
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Null-content commentary."}],
+        },
+        {
+            "role": "tool",
+            "content": "other file contents",
+            "tool_call_id": "call_null",
+        },
+    ]
+
+    normalized = NousChatConfig._pair_codex_tool_results_with_commentary(messages)
+
+    assert normalized[0]["content"] == [
+        {"type": "text", "text": "Existing text. "},
+        {"type": "text", "text": "Commentary text."},
+        {"type": "text", "text": "Additional string commentary."},
+    ]
+    assert normalized[2]["content"] == [
+        {"type": "text", "text": "Null-content commentary."}
+    ]
+
+    noncommentary_messages = [
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "Keep this reasoning.",
+            "tool_calls": [_tool_call("call_reasoning")],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "Do not discard this noncommentary message.",
+        },
+        {
+            "role": "tool",
+            "content": "reasoning file contents",
+            "tool_call_id": "call_reasoning",
+        },
+    ]
+
+    assert (
+        NousChatConfig._pair_codex_tool_results_with_commentary(
+            noncommentary_messages
+        )
+        == noncommentary_messages
+    )
+
+
 @pytest.mark.asyncio
 async def test_alias_candidate_provider_handler_dispatches_nous() -> None:
     sentinel = Response(content=b"nous", status_code=200)
