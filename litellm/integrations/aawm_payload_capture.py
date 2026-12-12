@@ -13,6 +13,8 @@ One directory is written per request:
 
 Enable via AAWM_CAPTURE=1 environment variable, but only when LiteLLM
 debug logging is also enabled. Disabled by default.
+While disabled, the async logging hook schedules no thread-pool work, so a
+busy default executor cannot stall the callback.
 Truthy values: "1", "true", "True", "yes", "on" (case-insensitive).
 Falsy values:  "", "0", "false", "False", "no", "off" — all disabled.
 
@@ -254,9 +256,14 @@ def _build_meta(kwargs: Dict[str, Any], agent: str, ts: str) -> Dict[str, Any]:
     return meta
 
 
+def _capture_enabled() -> bool:
+    """Return True when AAWM_CAPTURE and debug logging both request capture."""
+    return _is_truthy(os.environ.get("AAWM_CAPTURE", "")) and _is_debugging_on()
+
+
 def _dump_capture(kwargs: Dict[str, Any]) -> None:
     """Write one capture directory with system/messages/tools/meta JSON files."""
-    if not _is_truthy(os.environ.get("AAWM_CAPTURE", "")) or not _is_debugging_on():
+    if not _capture_enabled():
         return
 
     try:
@@ -319,9 +326,14 @@ class AawmPayloadCapture(CustomLogger):
     ) -> Tuple[dict, Any]:
         """Async hook — offload filesystem capture so the event loop stays free.
 
-        Gating remains inside ``_dump_capture`` (AAWM_CAPTURE + debug logging).
+        With capture disabled, return without scheduling thread-pool work. The
+        logging worker enforces a deadline on this hook, and awaiting a queued
+        executor job under pool contention can consume it even though no
+        capture would be written. ``_dump_capture`` re-checks the same gate so
+        a flag disabled while the job is queued still writes nothing.
         """
-        await asyncio.to_thread(_dump_capture, kwargs)
+        if _capture_enabled():
+            await asyncio.to_thread(_dump_capture, kwargs)
         return kwargs, result
 
 

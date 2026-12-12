@@ -970,6 +970,39 @@ async def test_request_readiness_expiry_policy_and_snapshot_reuse(
     assert called_from[0] != main_thread
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, expected_session",
+    [
+        ({"session-id": "stock-codex-session"}, "stock-codex-session"),
+        (
+            {"session_id": "legacy-session", "session-id": "stock-codex-session"},
+            "legacy-session",
+        ),
+    ],
+)
+async def test_request_session_id_reaches_managed_oauth_headers(
+    tmp_path: Path, headers: dict[str, str], expected_session: str
+) -> None:
+    account = _account(
+        tmp_path, label="account1", account_id="acct-one", priority=10, models=["*"]
+    )
+    record = load_codex_oauth_inventory(_inventory_json([account])).records[0]
+    _write_auth(
+        record.auth_path, account_id="acct-one", expires_at=int(time.time()) + 600
+    )
+
+    async_auth = await codex_oauth._load_codex_oauth_headers_for_record(
+        _request(headers), record
+    )
+    sync_auth = codex_oauth._load_codex_oauth_headers_for_record_sync(
+        _request(headers), record
+    )
+
+    assert async_auth.headers["session_id"] == expected_session
+    assert sync_auth.headers["session_id"] == expected_session
+
+
 def test_concurrent_replacement_cannot_mix_account_and_token(
     tmp_path: Path, monkeypatch
 ) -> None:
