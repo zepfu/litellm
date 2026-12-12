@@ -2249,6 +2249,12 @@ def _build_alias_routing_audit_only_record(
         or primary.get("canonical_thread_id")
         or primary.get("session_id")
     )
+    # Stamp the emitting process now, before another process replays the spool.
+    # Request metadata cannot supply the source environment or runtime version.
+    runtime_identity = _build_session_runtime_identity(
+        metadata={},
+        allow_runtime=True,
+    )
     return {
         "_skip_session_history": True,
         "litellm_call_id": litellm_call_id or primary.get("litellm_call_id"),
@@ -2256,6 +2262,10 @@ def _build_alias_routing_audit_only_record(
         "model": model or primary.get("model") or primary.get("alias_model"),
         "provider": provider or primary.get("provider"),
         "aawm_alias_routing_audit_events": normalized_events,
+        "litellm_environment": runtime_identity["litellm_environment"],
+        "litellm_version": runtime_identity["litellm_version"],
+        "litellm_fork_version": runtime_identity["litellm_fork_version"],
+        "litellm_wheel_versions": runtime_identity["litellm_wheel_versions"],
         "metadata": record_metadata,
     }
 

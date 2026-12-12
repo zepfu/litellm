@@ -1964,6 +1964,15 @@ provider write path (all-candidates-unavailable / no-candidate, and in-flight
 - `cooldown_state_source` is propagated from the selected candidate/selection
   state onto the audit event when known.
 
+Audit-only records carry the emitting proxy's runtime identity. The builder
+stamps `litellm_environment`, `litellm_version`, `litellm_fork_version`, and
+`litellm_wheel_versions` from the process environment and installed runtime
+before spooling. The audit insert copies those fields into each event's
+`metadata` JSONB and supplies `environment` from `litellm_environment` when
+the event has none. A later replay retains the original emitter's identity.
+Records spooled before this change retain their existing metadata during
+replay. Ordinary session-history audit records are unchanged.
+
 These fields are observability-only. They do not change candidate order,
 affinity, cooldown duration, or redispatch thresholds. For tool-bearing or stateful
 `work` requests, every declared candidate route is treated as a
