@@ -569,6 +569,7 @@ async def _load_codex_oauth_headers_for_record(
         _get_request_header_or_passthrough_alias(request, "session_id")
         or headers.get("x-claude-code-session-id")
         or headers.get("X-Claude-Code-Session-Id")
+        or _clean_codex_auth_value(headers.get("session-id"))
     )
 
     return CodexOAuthRequestAuth(
@@ -612,6 +613,7 @@ def _load_codex_oauth_headers_for_record_sync(
         _get_request_header_or_passthrough_alias(request, "session_id")
         or headers.get("x-claude-code-session-id")
         or headers.get("X-Claude-Code-Session-Id")
+        or _clean_codex_auth_value(headers.get("session-id"))
     )
 
     return CodexOAuthRequestAuth(
