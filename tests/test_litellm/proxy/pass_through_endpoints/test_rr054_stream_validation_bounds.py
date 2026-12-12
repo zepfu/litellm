@@ -20,7 +20,8 @@ from typing import Any, AsyncIterator, Optional
 from unittest.mock import patch
 
 import pytest
-from starlette.responses import StreamingResponse
+from fastapi import HTTPException
+from starlette.responses import Response as StarletteResponse, StreamingResponse
 
 from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as lpe
 from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
@@ -830,3 +831,289 @@ async def test_rr054_stream_validation_openrouter_ttfb_parity_with_main_contract
         f"OpenRouter TTFB collapsed to full upstream completion: lag={lag:.3f}s "
         f"full_tail_budget={full_tail_budget:.3f}s"
     )
+
+# ---------------------------------------------------------------------------
+# D1-813 output-limit terminal classification
+# ---------------------------------------------------------------------------
+
+def _incomplete_response_body(
+    *,
+    response_id: str = "resp_incomplete",
+    model: str = "test-model",
+    incomplete_reason: str,
+    text: str = "",
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "id": response_id,
+        "object": "response",
+        "created_at": 1,
+        "status": "incomplete",
+        "incomplete_details": {"reason": incomplete_reason},
+        "model": model,
+        "output": [],
+    }
+    if text:
+        body["output"] = [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text}],
+            }
+        ]
+    return body
+
+
+def _capped_body(**kw: Any) -> dict[str, Any]:
+    return _incomplete_response_body(incomplete_reason="max_output_tokens", **kw)
+
+
+def _content_filter_body(**kw: Any) -> dict[str, Any]:
+    return _incomplete_response_body(incomplete_reason="content_filter", **kw)
+
+
+def _producer_capped_stream(
+    *,
+    response_id: str = "resp_producer_capped",
+    model: str = "test-model",
+    text: str = "limited output",
+) -> list[bytes]:
+    """Real producer shape: response.completed with capped incomplete body.
+
+    LiteLLMCompletionStreamingIterator._emit_response_completed_event emits
+    response.completed when Chat finish_reason is length, carrying a
+    status:"incomplete" + incomplete_details.reason:"max_output_tokens" body.
+    """
+    body = _capped_body(response_id=response_id, model=model, text=text)
+    return [
+        _sse_event(
+            "response.created",
+            {
+                "type": "response.created",
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": model,
+                    "output": [],
+                },
+            },
+        ),
+        _sse_event(
+            "response.output_text.delta",
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "delta": text,
+            },
+        ),
+        _sse_event(
+            "response.completed",
+            {
+                "type": "response.completed",
+                "response": body,
+            },
+        ),
+        b"data: [DONE]\n\n",
+    ]
+
+
+def _failed_capped_stream(
+    *,
+    response_id: str = "resp_failed_capped",
+    model: str = "test-model",
+) -> list[bytes]:
+    """response.failed terminal paired with a capped body."""
+    body = _capped_body(response_id=response_id, model=model, text="partial")
+    return [
+        _sse_event(
+            "response.created",
+            {
+                "type": "response.created",
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": model,
+                    "output": [],
+                },
+            },
+        ),
+        _sse_event(
+            "response.failed",
+            {
+                "type": "response.failed",
+                "response": body,
+            },
+        ),
+        b"data: [DONE]\n\n",
+    ]
+
+
+def _content_filter_stream(
+    *,
+    response_id: str = "resp_cf_stream",
+    model: str = "test-model",
+) -> list[bytes]:
+    body = _content_filter_body(response_id=response_id, model=model)
+    return [
+        _sse_event(
+            "response.created",
+            {
+                "type": "response.created",
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": model,
+                    "output": [],
+                },
+            },
+        ),
+        _sse_event(
+            "response.incomplete",
+            {
+                "type": "response.incomplete",
+                "response": body,
+            },
+        ),
+        b"data: [DONE]\n\n",
+    ]
+
+
+# -- Stream validator ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_d1_813_stream_producer_capped_accepted() -> None:
+    """Real producer shape: response.completed + capped body passes."""
+    chunks = _producer_capped_stream(text="capped by max_tokens")
+    upstream = await _upstream_from_chunks(chunks)
+    validated = await pv._validate_codex_auto_agent_responses_payload(
+        upstream,
+        adapter_model="test-model",
+        adapter="codex_auto_agent_openai_responses",
+        adapter_label="Test",
+    )
+    rendered = _rendered(await _drain_stream(validated))
+    assert "response.completed" in rendered
+    assert "max_output_tokens" in rendered
+    assert "capped by max_tokens" in rendered
+    assert "data: [DONE]" in rendered
+    assert '"failed"' not in rendered
+
+
+@pytest.mark.asyncio
+async def test_d1_813_stream_capped_failed_terminal_raises_502() -> None:
+    """response.failed terminal overrides capped body."""
+    chunks = _failed_capped_stream()
+    upstream = await _upstream_from_chunks(chunks)
+    from litellm.proxy._types import ProxyException
+    with pytest.raises((HTTPException, ProxyException)) as exc_info:
+        await pv._validate_codex_auto_agent_responses_payload(
+            upstream,
+            adapter_model="test-model",
+            adapter="codex_auto_agent_openai_responses",
+            adapter_label="Test",
+        )
+    exc = exc_info.value
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    assert int(code) == 502
+
+
+@pytest.mark.asyncio
+async def test_d1_813_stream_content_filter_raises_502() -> None:
+    """content_filter incomplete stream still raises 502."""
+    chunks = _content_filter_stream()
+    upstream = await _upstream_from_chunks(chunks)
+    from litellm.proxy._types import ProxyException
+    with pytest.raises((HTTPException, ProxyException)) as exc_info:
+        await pv._validate_codex_auto_agent_responses_payload(
+            upstream,
+            adapter_model="test-model",
+            adapter="codex_auto_agent_openai_responses",
+            adapter_label="Test",
+        )
+    exc = exc_info.value
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    assert int(code) == 502
+
+
+# -- Non-stream validator --------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_d1_813_nonstream_capped_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """max_output_tokens incomplete body passes through non-stream validator."""
+    body = _capped_body(text="capped")
+    raw = json.dumps(body).encode("utf-8")
+    response = StarletteResponse(content=raw, media_type="application/json")
+    fn_ns = pv._validate_codex_auto_agent_responses_payload.__globals__
+    monkeypatch.setitem(
+        fn_ns, "_decode_http_response_body",
+        lambda b: b.decode() if isinstance(b, (bytes, bytearray)) else str(b),
+    )
+    result = await pv._validate_codex_auto_agent_responses_payload(
+        response,
+        adapter_model="test-model",
+        adapter="codex_auto_agent_openai_responses",
+        adapter_label="Test",
+    )
+    assert result is response
+
+
+@pytest.mark.asyncio
+async def test_d1_813_nonstream_capped_with_error_raises_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capped body with an error field is still unsuccessful."""
+    body = _capped_body(text="partial")
+    body["error"] = {"code": "server_error", "message": "internal"}
+    raw = json.dumps(body).encode("utf-8")
+    response = StarletteResponse(content=raw, media_type="application/json")
+    fn_ns = pv._validate_codex_auto_agent_responses_payload.__globals__
+    monkeypatch.setitem(
+        fn_ns, "_decode_http_response_body",
+        lambda b: b.decode() if isinstance(b, (bytes, bytearray)) else str(b),
+    )
+    from litellm.proxy._types import ProxyException
+    with pytest.raises((HTTPException, ProxyException)) as exc_info:
+        await pv._validate_codex_auto_agent_responses_payload(
+            response,
+            adapter_model="test-model",
+            adapter="codex_auto_agent_openai_responses",
+            adapter_label="Test",
+        )
+    exc = exc_info.value
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    assert int(code) == 502
+
+
+@pytest.mark.asyncio
+async def test_d1_813_nonstream_content_filter_raises_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """content_filter incomplete still raises 502 in non-stream validator."""
+    body = _content_filter_body()
+    raw = json.dumps(body).encode("utf-8")
+    response = StarletteResponse(content=raw, media_type="application/json")
+    fn_ns = pv._validate_codex_auto_agent_responses_payload.__globals__
+    monkeypatch.setitem(
+        fn_ns, "_decode_http_response_body",
+        lambda b: b.decode() if isinstance(b, (bytes, bytearray)) else str(b),
+    )
+    from litellm.proxy._types import ProxyException
+    with pytest.raises((HTTPException, ProxyException)) as exc_info:
+        await pv._validate_codex_auto_agent_responses_payload(
+            response,
+            adapter_model="test-model",
+            adapter="codex_auto_agent_openai_responses",
+            adapter_label="Test",
+        )
+    exc = exc_info.value
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    assert int(code) == 502
