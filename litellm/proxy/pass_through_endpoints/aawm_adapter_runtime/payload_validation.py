@@ -48,7 +48,9 @@ if TYPE_CHECKING:
     def _should_log_aawm_alias_routing_event(log_key: str) -> bool: ...
     def _mapping_or_attr_get(obj: Any, key: str, default: Any = None) -> Any: ...
     def _decode_http_response_body(body: Any) -> str: ...
-    async def _collect_responses_response_from_stream(response: Any, event_summaries: Any = None) -> dict: ...
+    async def _collect_responses_response_from_stream(
+        response: Any, event_summaries: Any = None, terminal_metadata: Any = None
+    ) -> dict: ...
     def _restore_adapted_custom_tool_calls_in_streaming_response(response: Any, *, request_body: Any = None, adapter_model: str = "") -> Any: ...
     def _restore_adapted_namespace_tool_calls_in_streaming_response(response: Any, *, request_body: Any = None, adapter_model: str = "") -> Any: ...
     def _restore_adapted_custom_tool_calls_in_response_body(response_body: dict, *, request_body: Any = None, adapter_model: str = "") -> tuple: ...
@@ -388,6 +390,9 @@ def install(host_globals: dict) -> None:
     )
     host_globals["_responses_required_nonempty_strings"] = (
         _responses_required_nonempty_strings
+    )
+    host_globals["_responses_body_is_output_limit_incomplete"] = (
+        _responses_body_is_output_limit_incomplete
     )
     _body_status_helper = FunctionType(
         _responses_body_is_unsuccessful.__code__,
@@ -1531,6 +1536,19 @@ def _is_responses_shaped_body(
     return True
 
 
+def _responses_body_is_output_limit_incomplete(response_body: Any) -> bool:
+    """Recognize the normalized request output-limit terminal body."""
+    if not isinstance(response_body, dict):
+        return False
+    if response_body.get("status") != "incomplete":
+        return False
+    incomplete_details = response_body.get("incomplete_details")
+    return (
+        isinstance(incomplete_details, dict)
+        and incomplete_details.get("reason") == "max_output_tokens"
+    )
+
+
 def _responses_body_is_unsuccessful(
     response_body: Any,
     *,
@@ -1539,6 +1557,10 @@ def _responses_body_is_unsuccessful(
     if not isinstance(response_body, dict):
         return terminal_event_type in {"response.failed", "response.incomplete"}
     response_status = response_body.get("status")
+    if _responses_body_is_output_limit_incomplete(response_body):
+        if terminal_event_type == "response.failed":
+            return True
+        return _is_failed_responses_body(response_body)
     return (
         terminal_event_type in {"response.failed", "response.incomplete"}
         or (
@@ -1580,7 +1602,6 @@ def _raise_responses_adapter_failed_response(
             "diagnostic": diagnostic,
         },
     )
-
 
 
 def _preserve_distinct_function_call_identity_fields(
@@ -2200,10 +2221,18 @@ async def _validate_codex_auto_agent_responses_payload(  # noqa: PLR0915
                         stream_event_summaries=event_summaries,
                     )
                 return
-            if (
-                terminal_event_type not in {"response.completed", "response.done"}
-                or terminal_response.get("status") != "completed"
-            ):
+            output_limit_incomplete = _responses_body_is_output_limit_incomplete(
+                terminal_response
+            )
+            terminal_allowed = (
+                terminal_event_type in {"response.completed", "response.done"}
+                and terminal_response.get("status") == "completed"
+            ) or (
+                terminal_event_type
+                in {"response.completed", "response.done", "response.incomplete"}
+                and output_limit_incomplete
+            )
+            if not terminal_allowed:
                 _update_stream_validation_state(
                     target,
                     state,
@@ -2551,10 +2580,13 @@ async def _validate_codex_auto_agent_responses_payload(  # noqa: PLR0915
             validation_state,
             event_summaries=event_summaries,
         )
+        terminal_metadata: dict[str, Any] = {}
         response_body = await _collect_responses_response_from_stream(  # noqa: F821
             validated_response,
             event_summaries=event_summaries,
+            terminal_metadata=terminal_metadata,
         )
+        terminal_event_type = terminal_metadata.get("event_type")
         identity_changed = False
         if isinstance(response_body, dict):
             preserved_body = _preserve_distinct_function_call_identity_fields(
@@ -2563,7 +2595,8 @@ async def _validate_codex_auto_agent_responses_payload(  # noqa: PLR0915
             identity_changed = preserved_body is not response_body
             response_body = preserved_body
         if _responses_body_is_unsuccessful(
-            response_body
+            response_body,
+            terminal_event_type=terminal_event_type,
         ) and not is_repetitive_output_loop_failure(  # noqa: F821
             response_body
         ):
@@ -2576,7 +2609,21 @@ async def _validate_codex_auto_agent_responses_payload(  # noqa: PLR0915
                 adapter_label=adapter_label,
                 stream_event_summaries=event_summaries,
             )
-        if not isinstance(response_body, dict) or response_body.get("status") != "completed":
+        output_limit_incomplete = _responses_body_is_output_limit_incomplete(
+            response_body
+        )
+        terminal_allowed = isinstance(response_body, dict) and (
+            (
+                terminal_event_type in {"response.completed", "response.done"}
+                and response_body.get("status") == "completed"
+            )
+            or (
+                terminal_event_type
+                in {"response.completed", "response.done", "response.incomplete"}
+                and output_limit_incomplete
+            )
+        )
+        if not terminal_allowed:
             _raise_codex_auto_agent_invalid_responses_shape(
                 response_body=response_body,
                 adapter_model=adapter_model,
@@ -2819,7 +2866,10 @@ async def _validate_codex_auto_agent_responses_payload(  # noqa: PLR0915
                 )
             if (
                 not isinstance(response_body, dict)
-                or response_body.get("status") != "completed"
+                or not (
+                    response_body.get("status") == "completed"
+                    or _responses_body_is_output_limit_incomplete(response_body)
+                )
                 or not _is_responses_shaped_body(response_body)
             ):
                 _raise_codex_auto_agent_invalid_responses_shape(
