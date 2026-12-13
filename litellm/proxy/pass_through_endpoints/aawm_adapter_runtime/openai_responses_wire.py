@@ -813,6 +813,31 @@ def _remove_done_lines(block: bytes) -> tuple[bytes, bool]:
     return b"".join(filtered), removed
 
 
+def _rewrite_event_line(block: bytes, *, to_event: str) -> bytes:
+    """Rewrite the first ``event:`` SSE line while preserving the data payload.
+
+    When a Chat adapter emits ``event: response.completed`` with an incomplete
+    response shape (D1-813), the wire coordinator rewrites the event line to
+    ``response.incomplete`` so the client sees a valid terminal classification.
+    The full original response payload including id, output, usage, and
+    incomplete_details is preserved.
+    """
+
+    lines = block.splitlines(keepends=True)
+    target = f"event: {to_event}".encode("utf-8")
+    for i, line in enumerate(lines):
+        stripped = line.rstrip(b"\r\n")
+        if stripped.startswith(b"event:"):
+            # Preserve any trailing whitespace/newline after the value
+            event_value = stripped[len(b"event:"):]
+            trailing = line[len(stripped):]
+            # Keep non-whitespace content after the first token
+            event_value_stripped = event_value.lstrip(b" ")
+            lines[i] = target + trailing
+            break
+    return b"".join(lines)
+
+
 def _terminal_disposition(
     event_type: Optional[str],
     payload: Optional[dict],
@@ -848,6 +873,10 @@ def _terminal_disposition(
     if effective_event_type == "response.failed" and status == "failed":
         return OpenAIResponsesWireDisposition.FAILED
     if effective_event_type == "response.incomplete" and status == "incomplete":
+        return OpenAIResponsesWireDisposition.INCOMPLETE
+    # Chat adapter emits response.completed with incomplete status when the
+    # upstream finish reason is max_output_tokens (D1-813).
+    if effective_event_type == "response.completed" and status == "incomplete":
         return OpenAIResponsesWireDisposition.INCOMPLETE
     return None
 
@@ -1153,22 +1182,29 @@ class OpenAIResponsesWireCoordinator:
                             if isinstance(payload, dict)
                             else None
                         )
+                        # Chat adapter emits response.completed with
+                        # incomplete status (D1-813).  Preserve the
+                        # original payload and rewrite only the SSE
+                        # ``event:`` line.
                         if (
                             disposition is OpenAIResponsesWireDisposition.INCOMPLETE
-                            and (
-                                terminal_event_type != "response.incomplete"
-                                or not isinstance(response_payload, dict)
+                            and isinstance(response_payload, dict)
+                            and terminal_event_type != "response.incomplete"
+                        ):
+                            terminal_event_type = "response.incomplete"
+                            terminal_block = _rewrite_event_line(
+                                terminal_block,
+                                to_event="response.incomplete",
                             )
+                        elif (
+                            disposition is OpenAIResponsesWireDisposition.INCOMPLETE
+                            and not isinstance(response_payload, dict)
                         ):
                             terminal_event_type = "response.incomplete"
                             terminal_block = _synthetic_terminal(
                                 disposition=disposition,
                                 model=self._model,
-                                reason=(
-                                    "provider_terminal_payload_malformed"
-                                    if not isinstance(response_payload, dict)
-                                    else "provider_completed_status_not_completed"
-                                ),
+                                reason="provider_terminal_payload_malformed",
                             )
                         elif (
                             disposition is OpenAIResponsesWireDisposition.FAILED
