@@ -481,6 +481,21 @@ def _build_alias_routing_audit_db_payload(
     event_metadata.setdefault("session_history_model", record.get("model"))
     event_metadata.setdefault("session_history_model_group", record.get("model_group"))
     event_metadata.setdefault("session_history_repository", record.get("repository"))
+    if metadata.get("aawm_alias_routing_audit_only") is True:
+        # Use only identity captured by the emitter. Replaying an older spool
+        # must not infer identity from this process or from audit metadata.
+        for key in (
+            "litellm_environment",
+            "litellm_version",
+            "litellm_fork_version",
+            "litellm_wheel_versions",
+        ):
+            if key in record:
+                event_metadata[key] = record[key]
+        if record.get("litellm_environment") is not None:
+            event_metadata.setdefault(
+                "environment", record["litellm_environment"]
+            )
     return (
         _alias_routing_audit_event_key(
             record=record,
