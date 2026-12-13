@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 import httpx
 
+from litellm._logging import emit_aawm_error_intake_only
+
 _logger = logging.getLogger("langfuse")
 _event_id = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 _INGESTION_BACKLOG_MIN_AGE_SECONDS = 60
@@ -196,7 +198,35 @@ def _observe_terminal_batch(
     return observed_upload
 
 
-def observe_langfuse_uploads(sdk: Any) -> None:
+def _observe_accepted_batch(
+    evidence: dict[str, Any], failed_batch: str, response: httpx.Response
+) -> None:
+    message = "Langfuse ingestion retry accepted for batch %s (HTTP %d)"
+    recovery_context = {
+        **evidence,
+        "langfuse_upload_outcome": "accepted_after_failure",
+        "langfuse_upload_statuses": [response.status_code],
+    }
+    _logger.warning(
+        message,
+        failed_batch,
+        response.status_code,
+        extra=recovery_context,
+    )
+    # The JSONL intake accepts ERROR records only. Dispatch the same safe receipt
+    # there directly so it survives alongside the failed attempt, while runtime
+    # logs keep the WARNING above.
+    if _logger.isEnabledFor(logging.ERROR):
+        emit_aawm_error_intake_only(
+            _logger,
+            message,
+            failed_batch,
+            response.status_code,
+            extra=recovery_context,
+        )
+
+
+def observe_langfuse_uploads(sdk: Any) -> None:  # noqa: PLR0915
     """Wrap only this SDK instance's ingestion call and preserve its retry policy."""
     # The v2 SDK starts consumers at construction and supplies this callable
     # from their shared, per-instance client. Attach before enqueueing events.
@@ -257,16 +287,7 @@ def observe_langfuse_uploads(sdk: Any) -> None:
             try:
                 evidence = _batch_evidence(kwargs["batch"])
                 if evidence is not None and evidence["langfuse_upload_batch_id"] == failed_batch:
-                    _logger.warning(
-                        "Langfuse ingestion retry accepted for batch %s (HTTP %d)",
-                        failed_batch,
-                        response.status_code,
-                        extra={
-                            **evidence,
-                            "langfuse_upload_outcome": "accepted_after_failure",
-                            "langfuse_upload_statuses": [response.status_code],
-                        },
-                    )
+                    _observe_accepted_batch(evidence, failed_batch, response)
             except Exception:
                 # Evidence emission cannot change an accepted upload.
                 pass

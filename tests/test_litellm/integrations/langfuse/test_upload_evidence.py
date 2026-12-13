@@ -230,20 +230,34 @@ def test_pending_ingestion_backlog_sample_is_persisted_and_throttled(
         assert "private-content-" not in persisted_line
 
 
-def test_sdk_ingestion_failure_and_recovery_share_batch_identity(caplog, monkeypatch):
+@pytest.mark.parametrize("failure_kind", ["http_rejected", "timeout"])
+def test_sdk_ingestion_failure_and_recovery_share_batch_identity(  # noqa: PLR0915
+    failure_kind,
+    tmp_path, caplog, monkeypatch
+):
+    from langfuse._task_manager import ingestion_consumer
+
+    from litellm._logging import AawmErrorLogFileHandler
+
     version = pytest.importorskip("langfuse.version")
     if Version(version.__version__).major != 2:
         pytest.skip("requires Langfuse v2 ingestion")
     sent_batches = []
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENABLED", "1")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENV", "dev")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_DIR", str(tmp_path))
 
     def send(request):
         if request.url.path != "/api/public/ingestion":
             return httpx.Response(200, json={"data": [{"id": "probe", "name": "Probe"}]})
         sent_batches.append([event["id"] for event in json.loads(request.content)["batch"]])
         if len(sent_batches) == 1:
+            if failure_kind == "timeout":
+                raise httpx.ReadTimeout("private-timeout-marker", request=request)
             return httpx.Response(503, json={"message": "private-response-marker"})
         return httpx.Response(201, json={})
 
+    monkeypatch.setattr(ingestion_consumer.time, "sleep", lambda _: None)
     monkeypatch.setattr(litellm, "initialized_langfuse_clients", 0)
     monkeypatch.setattr(integration, "should_use_langfuse_mock", lambda: False)
     monkeypatch.delenv("UPSTREAM_LANGFUSE_SECRET_KEY", raising=False)
@@ -252,29 +266,128 @@ def test_sdk_ingestion_failure_and_recovery_share_batch_identity(caplog, monkeyp
     monkeypatch.setenv("LANGFUSE_FLUSH_INTERVAL", "1")
     with httpx.Client(transport=httpx.MockTransport(send)) as client:
         monkeypatch.setattr(integration, "_get_httpx_client", lambda: SimpleNamespace(client=client))
-        logger = integration.LangFuseLogger(
+        sdk_logger = logging.getLogger("langfuse")
+        existing_intake_handlers = []
+        current_logger = sdk_logger
+        while current_logger is not None:
+            for existing_handler in current_logger.handlers[:]:
+                if isinstance(existing_handler, AawmErrorLogFileHandler):
+                    current_logger.removeHandler(existing_handler)
+                    existing_intake_handlers.append(
+                        (current_logger, existing_handler)
+                    )
+            current_logger = (
+                current_logger.parent if current_logger.propagate else None
+            )
+        handler = AawmErrorLogFileHandler()
+        sdk_logger.addHandler(handler)
+        integration_logger = integration.LangFuseLogger(
             langfuse_public_key="pk-lf-probe",
             langfuse_secret="sk-lf-private-marker",
             langfuse_host="https://langfuse.invalid",
         )
         try:
             with caplog.at_level("WARNING", logger="langfuse"):
-                logger.Langfuse.trace(id=str(uuid4()), input="private-input-marker")
-                logger.Langfuse.flush()
+                integration_logger.Langfuse.trace(id=str(uuid4()), input="private-input-marker")
+                integration_logger.Langfuse.flush()
         finally:
-            logger.Langfuse.shutdown()
+            integration_logger.Langfuse.shutdown()
+            sdk_logger.removeHandler(handler)
+            handler.close()
+            for existing_logger, existing_handler in existing_intake_handlers:
+                existing_logger.addHandler(existing_handler)
 
     assert len(sent_batches) == 2
     assert sent_batches[0] == sent_batches[1]
     failure, recovery = [record for record in caplog.records if hasattr(record, "langfuse_upload_batch_id")]
-    assert failure.langfuse_upload_outcome == "http_rejected"
-    assert failure.langfuse_upload_statuses == [503]
+    assert failure.langfuse_upload_outcome == failure_kind
+    assert failure.langfuse_upload_statuses == ([503] if failure_kind == "http_rejected" else [])
+    assert failure.levelname == "ERROR"
     assert recovery.langfuse_upload_outcome == "accepted_after_failure"
     assert recovery.langfuse_upload_statuses == [201]
+    assert recovery.levelname == "WARNING"
     assert failure.langfuse_upload_batch_id == recovery.langfuse_upload_batch_id
     assert failure.langfuse_upload_event_ids == sent_batches[0]
     assert failure.langfuse_upload_batch_size == len(sent_batches[0])
     assert "private-" not in repr([vars(failure), vars(recovery)])
+
+    persisted_lines = (tmp_path / "dev-error.jsonl").read_text().splitlines()
+    persisted = [
+        json.loads(line)
+        for line in persisted_lines
+        if "langfuse_upload_batch_id" in json.loads(line)["context"]
+    ]
+    assert [record["context"]["langfuse_upload_outcome"] for record in persisted] == [
+        failure_kind,
+        "accepted_after_failure",
+    ]
+    assert [record["level"] for record in persisted] == ["ERROR", "ERROR"]
+    assert persisted[0]["fingerprint"] != persisted[1]["fingerprint"]
+    for record in persisted:
+        assert record["context"]["langfuse_upload_batch_id"] == failure.langfuse_upload_batch_id
+        assert record["context"]["langfuse_upload_event_ids"] == sent_batches[0]
+        assert record["context"]["langfuse_upload_trace_digests"] == failure.langfuse_upload_trace_digests
+    assert persisted[1]["context"]["langfuse_upload_statuses"] == [201]
+    assert all("private-" not in line for line in persisted_lines)
+
+
+def test_sdk_recovery_respects_logger_threshold(tmp_path, monkeypatch):
+    from litellm._logging import AawmErrorLogFileHandler
+    from litellm.integrations.langfuse.upload_evidence import observe_langfuse_uploads
+
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENABLED", "1")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_ENV", "dev")
+    monkeypatch.setenv("LITELLM_AAWM_ERROR_LOG_DIR", str(tmp_path))
+    batch = [
+        {
+            "id": str(uuid4()),
+            "type": "trace-create",
+            "body": {"id": str(uuid4())},
+        }
+    ]
+    responses = iter(
+        [httpx.ReadTimeout("private-timeout-marker"), httpx.Response(201)]
+    )
+
+    def batch_post(**_kwargs):
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    sdk = SimpleNamespace(
+        task_manager=SimpleNamespace(
+            _client=SimpleNamespace(batch_post=batch_post)
+        )
+    )
+    sdk_logger = logging.getLogger("langfuse")
+    original_level = sdk_logger.level
+    existing_intake_handlers = []
+    current_logger = sdk_logger
+    while current_logger is not None:
+        for existing_handler in current_logger.handlers[:]:
+            if isinstance(existing_handler, AawmErrorLogFileHandler):
+                current_logger.removeHandler(existing_handler)
+                existing_intake_handlers.append((current_logger, existing_handler))
+        current_logger = current_logger.parent if current_logger.propagate else None
+    handler = AawmErrorLogFileHandler()
+    sdk_logger.addHandler(handler)
+    sdk_logger.setLevel(logging.CRITICAL)
+    try:
+        observe_langfuse_uploads(sdk)
+        observed_batch_post = sdk.task_manager._client.batch_post
+        with pytest.raises(httpx.ReadTimeout):
+            observed_batch_post(batch=batch)
+        assert observed_batch_post(batch=batch).status_code == 201
+        handler.flush()
+    finally:
+        sdk_logger.removeHandler(handler)
+        handler.close()
+        sdk_logger.setLevel(original_level)
+        for existing_logger, existing_handler in existing_intake_handlers:
+            existing_logger.addHandler(existing_handler)
+
+    assert not (tmp_path / "dev-error.jsonl").exists()
 
 
 def test_sdk_terminal_failure_before_http_retains_batch_evidence(caplog, monkeypatch):
