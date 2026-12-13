@@ -9410,12 +9410,108 @@ async def test_persist_alias_routing_audit_best_effort_from_audit_only_record() 
     assert metadata["terminal_activity_status"] == "failed_after_partial_activity"
 
 
+@pytest.mark.asyncio
+async def test_persist_alias_routing_audit_only_record_carries_runtime_identity(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("AAWM_LITELLM_ENVIRONMENT", "litellm-alpha")
+    monkeypatch.setenv("AAWM_CALLBACK_WHEEL_VERSION", "0.0.6")
+    aawm_agent_identity._resolve_runtime_litellm_version.cache_clear()
+    aawm_agent_identity._resolve_runtime_wheel_versions.cache_clear()
+    try:
+        conn = AsyncMock()
+        events = [
+            {
+                "alias_family": "codex_auto_agent",
+                "alias_model": "sota",
+                "event_type": "no_candidate_available",
+                "candidate_status": "all_candidates_unavailable",
+                "session_id": "session-audit-only-identity",
+                "error_status_code": 429,
+            },
+            {
+                "alias_family": "codex_auto_agent",
+                "alias_model": "sota",
+                "event_type": "redispatch_required",
+                "candidate_status": "redispatch_required",
+                "session_id": "session-audit-only-identity",
+                "environment": "request-scoped-environment",
+                "litellm_environment": "untrusted-environment",
+                "litellm_version": "untrusted-version",
+            },
+        ]
+        record = aawm_agent_identity._build_alias_routing_audit_only_record(
+            events=events,
+            session_id="session-audit-only-identity",
+            litellm_call_id="call-audit-only-identity",
+            metadata={
+                "litellm_version": "untrusted-version",
+                "litellm_wheel_versions": {"untrusted-package": "0.0.0"},
+            },
+        )
+
+        legacy_record = {
+            key: value
+            for key, value in record.items()
+            if key
+            not in {
+                "litellm_environment",
+                "litellm_version",
+                "litellm_fork_version",
+                "litellm_wheel_versions",
+            }
+        }
+        legacy_record["metadata"] = dict(record["metadata"])
+        legacy_record["metadata"].update(
+            {
+                "litellm_environment": "untrusted-legacy-environment",
+                "litellm_version": "untrusted-legacy-version",
+            }
+        )
+        spooled_records = json.loads(json.dumps([record, legacy_record]))
+        await aawm_agent_identity._persist_alias_routing_audit_best_effort(
+            conn,
+            spooled_records,
+        )
+
+        sql, payloads = conn.executemany.await_args.args
+        assert sql == aawm_agent_identity._AAWM_ALIAS_ROUTING_AUDIT_INSERT_SQL
+        assert len(payloads) == 4
+        metadata = json.loads(payloads[0][28])
+        assert metadata["environment"] == "litellm-alpha"
+        assert metadata["litellm_environment"] == "litellm-alpha"
+        assert metadata["litellm_version"] == record["litellm_version"]
+        assert metadata["litellm_fork_version"] == (
+            aawm_agent_identity._derive_fork_version(record["litellm_version"])
+        )
+        assert metadata["litellm_wheel_versions"] == {
+            "aawm-litellm-callbacks": "0.0.6"
+        }
+        event_metadata = json.loads(payloads[1][28])
+        assert event_metadata["environment"] == "request-scoped-environment"
+        assert event_metadata["litellm_environment"] == "litellm-alpha"
+        assert event_metadata["litellm_version"] == metadata["litellm_version"]
+        legacy_metadata = json.loads(payloads[2][28])
+        assert "environment" not in legacy_metadata
+        assert "litellm_environment" not in legacy_metadata
+        assert "litellm_version" not in legacy_metadata
+        assert "litellm_fork_version" not in legacy_metadata
+        assert "litellm_wheel_versions" not in legacy_metadata
+        assert events[1]["litellm_environment"] == "untrusted-environment"
+        assert events[1]["litellm_version"] == "untrusted-version"
+    finally:
+        aawm_agent_identity._resolve_runtime_litellm_version.cache_clear()
+        aawm_agent_identity._resolve_runtime_wheel_versions.cache_clear()
+
+
 async def test_persist_alias_routing_audit_best_effort_uses_executemany() -> None:
     conn = AsyncMock()
     record = {
         "litellm_call_id": "call-alias-insert",
         "session_id": "session-alias-insert",
         "start_time": datetime(2026, 6, 6, 12, 0, tzinfo=timezone.utc),
+        "litellm_environment": "litellm-production",
+        "litellm_version": "1.82.3+aawm.25",
         "metadata": {
             "aawm_alias_routing_audit_events": [
                 {
@@ -9443,6 +9539,10 @@ async def test_persist_alias_routing_audit_best_effort_uses_executemany() -> Non
     assert len(payloads) == 1
     assert payloads[0][6] == "work"
     assert payloads[0][9] == "anthropic"
+    metadata = json.loads(payloads[0][28])
+    assert "environment" not in metadata
+    assert "litellm_environment" not in metadata
+    assert "litellm_version" not in metadata
 
 
 @pytest.mark.asyncio
