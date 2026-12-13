@@ -70,10 +70,11 @@ The generic LiteLLM ERROR sink (`AawmErrorLogFileHandler` in
   to `public.session_history` with
   `encode(digest(trace_id, 'sha256'), 'hex') = ANY($1::text[])`, using the
   digest array as `$1`.
-  Check runtime logs for `accepted_after_failure` with the same batch ID to
-  verify that a later SDK retry was accepted. A `terminal_sdk_error` record
-  identifies a batch that raised out of the consumer's upload method. It
-  records the exception class and whether the SDK entered `batch_post`.
+  An `accepted_after_failure` intake record with the same batch ID shows that
+  a later SDK retry was accepted. The same receipt also reaches the
+  `langfuse` logger as a WARNING for runtime logs. A `terminal_sdk_error`
+  record identifies a batch that raised out of the consumer's upload method.
+  It records the exception class and whether the SDK entered `batch_post`.
   Batch IDs are available for events with recognized identifiers. Correlate
   the batch with downstream evidence to determine remote delivery.
   For SDK v2 queue backlogs, a throttled `pending_backlog_sample` records queue
