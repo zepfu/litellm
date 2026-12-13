@@ -440,6 +440,7 @@ async def _collect_responses_response_from_stream(
     response: "StreamingResponse",
     *,
     event_summaries: Optional[list[dict[str, Any]]] = None,
+    terminal_metadata: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     output_text_parts: list[str] = []
     text_done_keys_seen: set[str] = set()
@@ -448,6 +449,7 @@ async def _collect_responses_response_from_stream(
     key_aliases: dict[str, str] = {}
     key_by_output_index: dict[int, str] = {}
     terminal_response_dict: Optional[dict[str, Any]] = None
+    selected_terminal_event_type: Optional[str] = None
     event_iterator = _iterate_responses_sse_events(response.body_iterator)
 
     try:
@@ -502,6 +504,7 @@ async def _collect_responses_response_from_stream(
                     # Keep that collector-owned projection from mutating the
                     # effective event payload retained by the shared pipeline.
                     terminal_response_dict = dict(response_dict)
+                    selected_terminal_event_type = event_type
     finally:
         await _close_stream_resource(
             event_iterator,
@@ -514,7 +517,7 @@ async def _collect_responses_response_from_stream(
                 "Failed to close Responses stream body iterator",
             )
     if terminal_response_dict is not None:
-        return _finalize_collected_responses_stream_response(
+        collected_body = _finalize_collected_responses_stream_response(
             response_dict=terminal_response_dict,
             output_text_parts=output_text_parts,
             output_items=output_items,
@@ -522,6 +525,9 @@ async def _collect_responses_response_from_stream(
             key_aliases=key_aliases,
             key_by_output_index=key_by_output_index,
         )
+        if terminal_metadata is not None:
+            terminal_metadata["event_type"] = selected_terminal_event_type
+        return collected_body
     raise HTTPException(
         status_code=502,
         detail="OpenAI Responses stream completed without a response payload.",
