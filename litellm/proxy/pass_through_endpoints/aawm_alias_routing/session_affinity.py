@@ -1830,7 +1830,7 @@ def _lease_uses_wire_coordinator_terminal(
 
 
 def _normalized_owner_id_endpoint_state(attrs: Mapping[str, Any]) -> tuple[str, str]:
-    """Collapse equivalent managed-OpenAI and Zen owner shapes onto one owner id."""
+    """Collapse equivalent managed-OpenAI, Zen, and Alibaba owner shapes."""
 
     if _managed_direct_openai_owner_shape(attrs) is not None:
         return (
@@ -1840,6 +1840,10 @@ def _normalized_owner_id_endpoint_state(attrs: Mapping[str, Any]) -> tuple[str, 
     zen_shape = _opencode_zen_owner_shape(attrs)
     if zen_shape is not None:
         route_family = zen_shape[0]
+        return (route_family, route_family)
+    alibaba_shape = _alibaba_anthropic_owner_shape(attrs)
+    if alibaba_shape is not None:
+        route_family = alibaba_shape[0]
         return (route_family, route_family)
     return (
         str(attrs.get("endpoint_contract") or "default"),
@@ -2392,6 +2396,44 @@ def _opencode_zen_owner_shapes_are_equivalent(
     )
 
 
+def _alibaba_anthropic_owner_shape(
+    attributes: Mapping[str, Any],
+) -> Optional[tuple[str, str, str]]:
+    """Recognize the candidate and nested forms of one Alibaba Anthropic route."""
+
+    if _canonical_session_owner_provider(attributes) != "alibaba_token_plan":
+        return None
+    route_family = (
+        _clean_optional_str(attributes.get("route_family")) or ""
+    ).strip().lower()
+    if route_family != "anthropic_alibaba_token_plan_chat_completions_adapter":
+        return None
+    endpoint = (
+        _clean_optional_str(attributes.get("endpoint_contract")) or ""
+    ).strip().lower()
+    state = (
+        _clean_optional_str(attributes.get("state_format")) or ""
+    ).strip().lower()
+    if not endpoint or not state:
+        return None
+    if (endpoint, state) not in {
+        (route_family, route_family),
+        ("anthropic_messages", "anthropic"),
+    }:
+        return None
+    return (route_family, endpoint, state)
+
+
+def _alibaba_anthropic_owner_shapes_are_equivalent(
+    left: Mapping[str, Any],
+    right: Mapping[str, Any],
+) -> bool:
+    return (
+        _alibaba_anthropic_owner_shape(left) is not None
+        and _alibaba_anthropic_owner_shape(right) is not None
+    )
+
+
 def _attributes_exactly_equal(
     *,
     left: Mapping[str, Any],
@@ -2413,6 +2455,10 @@ def _attributes_exactly_equal(
             right_core.pop(key, None)
     if _opencode_zen_owner_shapes_are_equivalent(left_core, right_core):
         for key in ("route_family", "endpoint_contract", "state_format"):
+            left_core.pop(key, None)
+            right_core.pop(key, None)
+    if _alibaba_anthropic_owner_shapes_are_equivalent(left_core, right_core):
+        for key in ("endpoint_contract", "state_format"):
             left_core.pop(key, None)
             right_core.pop(key, None)
     if set(left_core.keys()) != set(right_core.keys()):
@@ -2507,7 +2553,15 @@ def _compatibility_mismatch_reason(
         owner_attrs,
         requested_core,
     )
-    equivalent_owner_shape = equivalent_managed_direct_openai or equivalent_opencode_zen
+    equivalent_alibaba_anthropic = _alibaba_anthropic_owner_shapes_are_equivalent(
+        owner_attrs,
+        requested_core,
+    )
+    equivalent_owner_shape = (
+        equivalent_managed_direct_openai
+        or equivalent_opencode_zen
+        or equivalent_alibaba_anthropic
+    )
     owner_hosted = _hosted_provider_from_attributes(owner_attrs)
     requested_hosted = _hosted_provider_from_attributes(requested_core)
     if owner_hosted and requested_hosted and owner_hosted != requested_hosted:
