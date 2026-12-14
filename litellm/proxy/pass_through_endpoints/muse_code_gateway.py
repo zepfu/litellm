@@ -1845,8 +1845,10 @@ async def _proxy_muse_code_request(
                 capture_native_usage=(
                     not catalog
                     and is_sse_response
-                    and alias_subscription_snapshots is None
-                    and _is_muse_client_identity(request)
+                    and (
+                        _is_muse_client_identity(request)
+                        or alias_subscription_snapshots is not None
+                    )
                 ),
                 capture_adapted_tool_activity=(
                     not catalog
