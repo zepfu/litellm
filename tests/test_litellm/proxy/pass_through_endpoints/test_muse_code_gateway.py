@@ -2230,7 +2230,6 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(  # noqa: PLR
     request = _codex_responses_request(
         {"model": "sota-meta", "stream": True},
         headers={
-            "session_id": session_id,
             "x-litellm-call-id": "muse-alias-litellm-call",
             "x-request-id": "muse-alias-client-request",
         },
