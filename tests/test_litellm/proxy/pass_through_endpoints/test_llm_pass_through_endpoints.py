@@ -3037,6 +3037,7 @@ class TestPassThroughRequestRetryableFailures:
         assert payload["context"]["stream_hidden_retry_safe"] is False
         assert payload["context"]["stream_chunks_seen"] == 0
         assert payload["context"]["stream_bytes_seen"] == 0
+        assert "before any response bytes were emitted" in payload["context"]["recommended_operator_action"]
         assert "ReadTimeout" in payload["traceback"]
 
     @pytest.mark.asyncio

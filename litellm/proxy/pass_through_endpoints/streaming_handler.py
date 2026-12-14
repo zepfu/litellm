@@ -5543,11 +5543,19 @@ class PassThroughStreamingHandler:
         if isinstance(exc, httpx.ReadTimeout):
             context["failure_kind"] = "streaming_upstream_read_timeout"
             context["status_code"] = 504
-            context["recommended_operator_action"] = (
-                "Treat as terminal upstream stream timeout after bytes were already "
-                "emitted; do not hidden-retry this request. Inspect provider/model "
-                "health and stream progress counters before redispatching a new turn."
-            )
+            if first_emitted_at is None:
+                context["recommended_operator_action"] = (
+                    "Treat as terminal upstream stream timeout before any response "
+                    "bytes were emitted; do not hidden-retry this request. Inspect "
+                    "provider/model health and stream progress counters before "
+                    "redispatching a new turn."
+                )
+            else:
+                context["recommended_operator_action"] = (
+                    "Treat as terminal upstream stream timeout after bytes were already "
+                    "emitted; do not hidden-retry this request. Inspect provider/model "
+                    "health and stream progress counters before redispatching a new turn."
+                )
         return context
 
     @staticmethod
