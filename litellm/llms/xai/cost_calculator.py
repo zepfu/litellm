@@ -14,6 +14,15 @@ if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo
 
 
+_INCLUSIVE_200K_REFERENCE_MODELS = {
+    "grok-4.7": "xai/grok-4.7",
+    "xai/grok-4.7": "xai/grok-4.7",
+    "oa_xai/grok-4.7": "oa_xai/grok-4.7",
+    "grok-4.7-build-fast": "xai/grok-4.7-build-fast",
+    "xai/grok-4.7-build-fast": "xai/grok-4.7-build-fast",
+}
+
+
 def cost_per_token(model: str, usage: Usage) -> Tuple[float, float]:
     """
     Calculates the cost per token for a given XAI model, prompt tokens, and completion tokens.
@@ -45,13 +54,11 @@ def cost_per_token(model: str, usage: Usage) -> Tuple[float, float]:
         completion_tokens_details=None,
     )
 
-    # Grok 4.7 includes exactly 200k input tokens in its higher request tier.
-    if (
-        model in {"grok-4.7", "xai/grok-4.7", "oa_xai/grok-4.7"}
-        and usage.prompt_tokens == 200_000
-    ):
+    # Grok 4.7 variants include exactly 200k input tokens in their higher tier.
+    reference_model = _INCLUSIVE_200K_REFERENCE_MODELS.get(model)
+    if reference_model is not None and usage.prompt_tokens == 200_000:
         reference = calculate_xai_reference_cost(
-            model="xai/grok-4.7" if model == "grok-4.7" else model,
+            model=reference_model,
             prompt_tokens=usage.prompt_tokens,
             cache_read_input_tokens=(
                 getattr(usage.prompt_tokens_details, "cached_tokens", 0)
