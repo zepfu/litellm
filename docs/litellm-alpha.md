@@ -163,12 +163,12 @@ The current alpha alias YAML exposes these test paths:
 - `work` references `work-other`, then high-effort `gpt-6-luna`. The helper
   orders scheduled `sota-zai` and `sota-deepseek`, then `sota-moonshot` and
   `sota-xai`.
-- `expert` references `expert-other` before OpenAI `gpt-6.2-astra`;
+- `expert` references `expert-other` before OpenAI `gpt-6.3-astra`;
   `expert-other` orders nightly Alibaba Qwen Max, Cursor Grok, then native xAI.
 - `auto-review` references `auto-review-other`, then low-effort
   `gpt-6-luna`. The helper orders scheduled Z.AI GLM 5.3 Flash and Alibaba
   DeepSeek V4.1 Flash, both at low effort.
-- `sota-openai` uses OpenAI `gpt-6.2-astra`.
+- `sota-openai` uses OpenAI `gpt-6.3-astra`.
 - `sota-zai` uses GLM-5.4 through Z.AI Coding Plan, then GLM-5.3 through
   Z.AI Coding Plan and Alibaba Token Plan.
   `sota-meta` uses native Muse Code `muse-wonder-1.0-contributor`.

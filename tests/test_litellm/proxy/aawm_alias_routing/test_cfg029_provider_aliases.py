@@ -102,7 +102,7 @@ _OPERATIONAL_ALIAS_ORDER = {
         ("REF", "expert-other", None, 100),
         (
             "openai",
-            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "codex_responses",
             0,
         ),
@@ -160,7 +160,7 @@ _OPERATIONAL_ALIAS_ORDER = {
         ("REF", "auto-review", None, 100),
     ],
     "sota-openai": [
-        ("openai", "gpt-6.2-astra", "codex_responses", 100),
+        ("openai", "gpt-6.3-astra", "codex_responses", 100),
     ],
 }
 _WITHDRAWN_OX_ALPHA_MODELS = frozenset(
