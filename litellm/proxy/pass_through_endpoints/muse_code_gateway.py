@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Optional
 
@@ -1574,7 +1574,7 @@ def _log_gateway_failure(
     return summary
 
 
-async def _stream_response(
+async def _stream_response(  # noqa: PLR0915
     response: httpx.Response,
     client: httpx.AsyncClient,
     *,
@@ -1590,6 +1590,7 @@ async def _stream_response(
     inbound_model_alias: str | None = None,
 ) -> AsyncIterator[bytes]:
     body_iterator: Any = response.aiter_raw()
+    adapted_usage_recorded = False
     usage_observer = (
         _NativeMuseUsageObserver() if capture_native_usage else None
     )
@@ -1601,14 +1602,49 @@ async def _stream_response(
     )
     start_time = (
         datetime.now(UTC)
-        if usage_observer is not None or capture_tool_activity
+        if usage_observer is not None or capture_adapted_tool_activity
         else None
     )
+
+    async def _record_adapted_usage(chunks: bytes) -> None:
+        nonlocal adapted_usage_recorded
+        if (
+            adapted_usage_recorded
+            or not capture_adapted_tool_activity
+            or start_time is None
+        ):
+            return
+        observer = _NativeMuseUsageObserver()
+        observer.feed(chunks)
+        terminal = observer.finish()
+        if terminal is None:
+            return
+        await _record_adapted_muse_session_history_success(
+            request=request,
+            request_payload=request_payload,
+            terminal=terminal,
+            upstream_request_id=(
+                response.headers.get("x-request-id")
+                or response.headers.get("x-fb-request-id")
+            ),
+            start_time=start_time,
+            end_time=datetime.now(UTC),
+            provider_bound_body=provider_bound_body,
+            output_chunks=chunks,
+            record_tool_activity=capture_tool_activity,
+            inbound_model_alias=inbound_model_alias,
+        )
+        adapted_usage_recorded = True
+
     if alias_subscription_snapshots is not None:
+        async def _complete_alias_epilogue(terminal: bytes) -> None:
+            record_aawm_route_rollup_turn(route_kwargs)
+            await _record_adapted_usage(terminal)
+
         body_iterator = _stream_muse_code_alias_response(
             body_iterator,
             subscription_snapshots=alias_subscription_snapshots,
-            on_epilogue_complete=lambda: record_aawm_route_rollup_turn(route_kwargs),
+            on_epilogue_complete=_complete_alias_epilogue,
         )
     try:
         async for chunk in body_iterator:
@@ -1663,20 +1699,7 @@ async def _stream_response(
                     or response.headers.get("x-fb-request-id")
                 )
                 end_time = datetime.now(UTC)
-                if capture_adapted_tool_activity:
-                    await _record_adapted_muse_session_history_success(
-                        request=request,
-                        request_payload=request_payload,
-                        terminal=terminal,
-                        upstream_request_id=upstream_request_id,
-                        start_time=start_time,
-                        end_time=end_time,
-                        provider_bound_body=provider_bound_body,
-                        output_chunks=bytes(tool_activity_chunks or b""),
-                        record_tool_activity=capture_tool_activity,
-                        inbound_model_alias=inbound_model_alias,
-                    )
-                else:
+                if not capture_adapted_tool_activity:
                     await _record_native_muse_session_history_success(
                         request=request,
                         request_payload=request_payload,
@@ -1685,10 +1708,14 @@ async def _stream_response(
                         start_time=start_time,
                         end_time=end_time,
                     )
-        elif (
-            capture_tool_activity
+        if capture_adapted_tool_activity:
+            await _record_adapted_usage(bytes(tool_activity_chunks or b""))
+        if (
+            not adapted_usage_recorded
+            and capture_tool_activity
             and tool_activity_chunks is not None
             and start_time is not None
+            and (usage_observer is None or usage_observer.finish() is None)
         ):
             await _record_adapted_muse_tool_activity(
                 request_payload=request_payload,
@@ -2044,7 +2071,7 @@ async def _stream_muse_code_alias_response(  # noqa: PLR0915
     body_iterator: Any,
     *,
     subscription_snapshots: list[dict[str, Any]],
-    on_epilogue_complete: Callable[[], None],
+    on_epilogue_complete: Callable[[bytes], Awaitable[None]],
 ) -> AsyncIterator[bytes]:
     """Consume a bounded native epilogue before releasing unchanged completion."""
 
@@ -2162,7 +2189,7 @@ async def _stream_muse_code_alias_response(  # noqa: PLR0915
             if done_block is not None or eof:
                 if terminal is not None:
                     # The downstream coordinator closes immediately after this yield.
-                    on_epilogue_complete()
+                    await on_epilogue_complete(terminal)
                     yield terminal + (done_block or b"")
                 return
     finally:

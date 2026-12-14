@@ -8874,9 +8874,14 @@ def _muse_code_alias_tool_activity_stream(
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.sse import (
         _iter_sse_event_blocks_with_separator,
     )
+    from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
+        _NativeMuseUsageObserver,
+        _record_adapted_muse_tool_activity,
+    )
 
     delivered_sse = bytearray()
     started_at = datetime.now(UTC)
+    usage_observer = _NativeMuseUsageObserver()
 
     async def _provenance_iterator() -> Any:
         event_blocks = _iter_sse_event_blocks_with_separator(original_iterator)
@@ -8921,21 +8926,19 @@ def _muse_code_alias_tool_activity_stream(
                 delivered = event_block + ("\n\n" if has_separator else "")
                 if len(delivered_sse) < 8 * 1024 * 1024:
                     delivered_sse.extend(delivered.encode())
+                usage_observer.feed(delivered.encode())
                 yield delivered
         finally:
             try:
-                from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
-                    _record_adapted_muse_tool_activity,
-                )
-
-                await _record_adapted_muse_tool_activity(
-                    request_payload={"model": adapter_model},
-                    session_id="",
-                    chunks=bytes(delivered_sse),
-                    start_time=started_at,
-                    end_time=datetime.now(UTC),
-                    provider_bound_body=provider_bound_body,
-                )
+                if usage_observer.finish() is None:
+                    await _record_adapted_muse_tool_activity(
+                        request_payload={"model": adapter_model},
+                        session_id="",
+                        chunks=bytes(delivered_sse),
+                        start_time=started_at,
+                        end_time=datetime.now(UTC),
+                        provider_bound_body=provider_bound_body,
+                    )
             finally:
                 try:
                     await event_blocks.aclose()
