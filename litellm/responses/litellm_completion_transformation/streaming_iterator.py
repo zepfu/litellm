@@ -31,6 +31,7 @@ from litellm.types.llms.openai import (
     ReasoningSummaryTextDoneEvent,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponseInputParam,
     ResponsesAPIOptionalRequestParams,
@@ -1204,12 +1205,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 return self._pending_tool_events.pop(0)
 
             self.finished = self.is_stream_finished()
-            response_completed_event = self._emit_response_completed_event(
+            response_terminal_event = self._emit_response_completed_event(
                 self.litellm_model_response
             )
-            if response_completed_event is not None:
+            if response_terminal_event is not None:
                 self.finished = True
-                return response_completed_event
+                return response_terminal_event
 
         fallback = self._fallback_terminal_response_event()
         self.finished = True
@@ -1598,7 +1599,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _emit_response_completed_event(
         self, litellm_model_response: ModelResponse
-    ) -> Optional[ResponseCompletedEvent]:
+    ) -> Optional[ResponsesAPIStreamingResponse]:
         try:
             if not litellm_model_response:
                 return None
@@ -1660,6 +1661,25 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 litellm_metadata=self.litellm_metadata,
             )
 
+            if encoded_response.status == "completed":
+                return ResponseCompletedEvent(
+                    type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+                    response=encoded_response,
+                )
+            incomplete_details = encoded_response.incomplete_details
+            incomplete_reason = (
+                incomplete_details.get("reason")
+                if isinstance(incomplete_details, dict)
+                else getattr(incomplete_details, "reason", None)
+            )
+            if (
+                encoded_response.status == "incomplete"
+                and incomplete_reason == "max_output_tokens"
+            ):
+                return ResponseIncompleteEvent(
+                    type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
+                    response=encoded_response,
+                )
             return ResponseCompletedEvent(
                 type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
                 response=encoded_response,
