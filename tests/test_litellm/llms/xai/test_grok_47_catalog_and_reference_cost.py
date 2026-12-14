@@ -92,6 +92,52 @@ def test_should_keep_grok_47_catalog_entries_in_parity() -> None:
         assert cursor_grok != managed
 
 
+def test_should_map_grok_47_build_fast_official_reference_rates() -> None:
+    for catalog_path in CATALOG_PATHS:
+        catalog = json.loads(catalog_path.read_text())
+        native = catalog["xai/grok-4.7"]
+        build_fast = catalog["xai/grok-4.7-build-fast"]
+
+        assert build_fast["created"] == native["created"]
+        assert build_fast["owned_by"] == "xai"
+        assert build_fast["max_input_tokens"] == 500000
+        assert build_fast["max_output_tokens"] == 500000
+        assert build_fast["max_tokens"] == 500000
+        assert build_fast["mode"] == "responses"
+        assert build_fast["provider_specific_entry"] == native[
+            "provider_specific_entry"
+        ]
+        assert build_fast["supports_function_calling"] is True
+        assert build_fast["supports_reasoning"] is True
+        assert build_fast["supports_tool_choice"] is True
+        assert build_fast["supports_vision"] is True
+        assert build_fast["supports_xhigh_reasoning_effort"] is True
+        assert build_fast["source"] == "https://docs.grok.com/developers/pricing.md"
+        assert build_fast["verified"] == "2026-12-13"
+        assert build_fast["input_cost_per_token"] == pytest.approx(4e-6)
+        assert build_fast["cache_read_input_token_cost"] == pytest.approx(1e-6)
+        assert build_fast["output_cost_per_token"] == pytest.approx(1.2e-5)
+        assert build_fast["input_cost_per_token_above_200k_tokens"] == pytest.approx(
+            6e-6
+        )
+        assert build_fast[
+            "cache_read_input_token_cost_above_200k_tokens"
+        ] == pytest.approx(1.5e-6)
+        assert build_fast["output_cost_per_token_above_200k_tokens"] == pytest.approx(
+            1.8e-5
+        )
+        assert "input_cost_per_image_token" not in build_fast
+
+
+def test_should_resolve_bare_grok_47_build_fast_for_xai() -> None:
+    model_info = litellm.get_model_info(
+        model="grok-4.7-build-fast",
+        custom_llm_provider="xai",
+    )
+
+    assert model_info["key"] == "xai/grok-4.7-build-fast"
+
+
 def test_should_advertise_grok_47_xhigh_support_and_encrypted_reasoning_history() -> None:
     for catalog_path in CATALOG_PATHS:
         catalog = json.loads(catalog_path.read_text())
@@ -267,6 +313,50 @@ def test_should_price_grok_47_from_the_exact_catalog_entry() -> None:
 
     assert baseline["reference_cost_total_usd"] == pytest.approx(0.23)
     assert changed["reference_cost_total_usd"] == pytest.approx(0.31)
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "tier", "expected_prompt_cost", "expected_output_cost"),
+    (
+        (199_999, "base", 0.649996, 0.012),
+        (200_000, "above_200k_tokens", 0.975, 0.018),
+        (200_001, "above_200k_tokens", 0.975006, 0.018),
+    ),
+)
+@pytest.mark.parametrize(
+    "model", ("grok-4.7-build-fast", "xai/grok-4.7-build-fast")
+)
+def test_should_price_grok_47_build_fast_at_the_inclusive_200k_boundary(
+    model: str,
+    prompt_tokens: int,
+    tier: str,
+    expected_prompt_cost: float,
+    expected_output_cost: float,
+) -> None:
+    cached_tokens = 50_000
+    completion_tokens = 1_000
+    prompt_cost, output_cost = cost_per_token(
+        model=model,
+        usage=Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            prompt_tokens_details={"cached_tokens": cached_tokens},
+        ),
+    )
+    reference = calculate_xai_reference_cost(
+        model="xai/grok-4.7-build-fast",
+        prompt_tokens=prompt_tokens,
+        cache_read_input_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+    )
+
+    assert prompt_cost == pytest.approx(expected_prompt_cost)
+    assert output_cost == pytest.approx(expected_output_cost)
+    assert reference["reference_cost_tier"] == tier
+    assert reference["reference_cost_total_usd"] == pytest.approx(
+        expected_prompt_cost + expected_output_cost
+    )
 
 
 def test_should_record_grok_47_reference_provenance_without_invoice_cost() -> None:
