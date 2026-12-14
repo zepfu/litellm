@@ -1549,6 +1549,25 @@ counter fields; broad command-text regex matches are retained only as bounded
 example context because shell heredocs and generated notes can mention
 `git commit` without executing it.
 
+The history window uses `COALESCE(end_time, start_time, created_at)`. A call
+that started before the cutoff still qualifies if it ended in the window.
+Tool activity has its own `created_at` cutoff.
+
+To index this window on Thoth, run the following once as the table owner
+during a low-I/O maintenance window. The concurrent build scans the table
+twice and adds index maintenance to writes. The script refreshes planner
+statistics and prints the index definition. No sidecar restart is needed.
+
+```sh
+psql -X -d aawm_tristore \
+  -f scripts/apply_session_history_observed_at_index_2026_12_14.sql
+```
+
+If the build fails, inspect the definition and validity of
+`public.session_history_observed_at_idx` before retrying. The script stops
+on a duplicate name. Verify the range scan with `EXPLAIN` and compare buffer
+reads and duration on the next scheduled run.
+
 Wait-accounting checkpoints are not completed provider usage. A row is treated
 as a checkpoint for repository/provider coverage only when `call_type` and
 `end_time` are null, `metadata` contains `wait_accounting`, and every token,
