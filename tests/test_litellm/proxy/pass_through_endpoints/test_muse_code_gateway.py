@@ -1686,7 +1686,7 @@ async def test_codex_muse_omits_tools_meta_subscription_rejects(
 
 
 @pytest.mark.asyncio
-async def test_codex_muse_stream_records_function_call_tool_activity(
+async def test_codex_muse_stream_records_function_call_usage(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.integrations.aawm_session_history.record import (
@@ -1708,7 +1708,12 @@ async def test_codex_muse_stream_records_function_call_tool_activity(
             "status": "completed",
             "model": "muse-spark-1.3-contributor",
             "output": [function_call],
-            "usage": {"input_tokens": 3, "output_tokens": 2},
+            "usage": {
+                "input_tokens": 1000,
+                "input_tokens_details": {"cached_tokens": 400},
+                "output_tokens": 100,
+                "total_tokens": 1100,
+            },
         },
     }
     sse = (
@@ -1769,7 +1774,7 @@ async def test_codex_muse_stream_records_function_call_tool_activity(
         "stream": True,
         "prompt_cache_key": session_id,
     }
-    request = _codex_responses_request(body)
+    request = _codex_responses_request(body, headers={"session_id": session_id})
 
     response = await muse_code_gateway.proxy_muse_code_responses_candidate(
         request,
@@ -1786,8 +1791,20 @@ async def test_codex_muse_stream_records_function_call_tool_activity(
     assert len(requests) == 1
     parsed = muse_code_gateway._response_output_items_from_sse(rendered)
     assert any(item.get("type") == "function_call" for item in parsed)
-    assert recorded
+    assert len(recorded) == 1
     kwargs, result, start_time, end_time = recorded[0]
+    assert result["id"] == "resp_pwd"
+    assert result["model"] == "muse-spark-1.3-contributor"
+    assert result["usage"]["input_tokens"] == 1000
+    assert result["usage"]["output_tokens"] == 100
+    assert result["output"] == [function_call]
+    metadata = kwargs["litellm_params"]["metadata"]
+    assert metadata["client_user_agent"] == "codex-cli/0.144.6"
+    assert metadata["muse_code_inbound_client"]["user_agent"] == (
+        "codex-cli/0.144.6"
+    )
+    assert metadata["tags"] == ["route:muse_code", "muse-code", "codex-cli"]
+    assert "muse-native-cli" not in metadata["tags"]
     record = _build_session_history_record(
         kwargs=kwargs,
         result=result,
@@ -1797,7 +1814,24 @@ async def test_codex_muse_stream_records_function_call_tool_activity(
     assert record is not None
     assert record.get("litellm_call_id")
     assert record.get("session_id") == session_id
-    assert "exec_command" in json.dumps(record, default=str)
+    assert record["provider"] == "muse_code"
+    assert record["model"] == "muse-spark-1.3-contributor"
+    assert record["provider_response_id"] == "resp_pwd"
+    assert record["input_tokens"] == 1000
+    assert record["output_tokens"] == 100
+    assert record["cache_read_input_tokens"] == 400
+    assert record["tool_call_count"] == 1
+    assert record["tool_names"] == ["exec_command"]
+    assert record["tool_activity"][0]["tool_name"] == "exec_command"
+    assert record["tool_activity"][0]["arguments"] == {"cmd": "pwd"}
+    assert record["metadata"]["request_tags"] == [
+        "route:muse_code",
+        "muse-code",
+        "codex-cli",
+    ]
+    assert record["metadata"]["reference_cost_status"] == "priced"
+    assert record["metadata"]["reference_cost_total_usd"] == pytest.approx(0.001235)
+    assert record["metadata"]["actual_invoice_cost_known"] is False
 
 
 @pytest.mark.asyncio
@@ -1908,11 +1942,230 @@ async def test_codex_muse_alias_adapts_apply_patch_for_resolved_wonder_model(
 
 
 @pytest.mark.asyncio
-async def test_codex_muse_alias_stream_resolves_after_host_install(
+async def test_codex_muse_alias_lazy_stream_records_usage_and_tool_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.aawm_session_history.record import (
+        _build_session_history_record,
+    )
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    monkeypatch.setattr(
+        llm_passthrough_endpoints,
+        "_AAWM_VALIDATE_RESPONSES_STREAM_MAX_BUFFERED_CHUNKS",
+        0,
+    )
+    function_call = {
+        "type": "function_call",
+        "id": "fc_lazy_pwd",
+        "call_id": "call_lazy_pwd",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"pwd\"}",
+        "status": "completed",
+    }
+    response_body = {
+        "id": "resp_lazy_pwd",
+        "object": "response",
+        "status": "completed",
+        "model": "muse-wonder-1.0-contributor",
+        "output": [function_call],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+    completed_event = (
+        "event: response.completed\n"
+        + "data: "
+        + json.dumps(
+            {"type": "response.completed", "response": response_body},
+            separators=(",", ":"),
+        )
+        + "\n\n"
+    ).encode()
+    terminal_blocks = b"data: [DONE]\n\n"
+    split_at = completed_event.index(b"\n\n") + 2
+
+    class _LazyStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield completed_event[:split_at]
+            await asyncio.sleep(0.01)
+            yield completed_event[split_at:]
+            yield terminal_blocks
+
+        async def aclose(self) -> None:
+            return None
+
+    _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_LazyStream(),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    recorded = _capture_muse_success_callback(monkeypatch)
+    session_id = "77777777-7777-4777-8777-777777777777"
+    body = {
+        "model": "sota-meta",
+        "input": "Run pwd.",
+        "stream": True,
+        "prompt_cache_key": session_id,
+    }
+    request = _codex_responses_request(body, headers={"session_id": session_id})
+    response = await llm_passthrough_endpoints._perform_codex_auto_agent_muse_code_responses_request(
+        request=request,
+        candidate={
+            "route_family": "muse_code",
+            "model": "muse-wonder-1.0-contributor",
+        },
+        request_body=body,
+    )
+
+    rendered = bytearray()
+    sent_messages: list[dict[str, Any]] = []
+
+    async def _receive() -> dict[str, Any]:
+        await asyncio.sleep(3600)
+        return {"type": "http.disconnect"}
+
+    async def _send(message: dict[str, Any]) -> None:
+        sent_messages.append(message)
+
+    await response(request.scope, _receive, _send)
+    for message in sent_messages:
+        if message["type"] == "http.response.body":
+            rendered.extend(message.get("body", b""))
+
+    assert bytes(rendered).endswith(terminal_blocks)
+    assert len(recorded) == 1
+    kwargs, result, start_time, end_time = recorded[0]
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result=result,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert record is not None
+    assert record["input_tokens"] == 10
+    assert record["output_tokens"] == 5
+    assert record["tool_call_count"] == 1
+    assert record["tool_activity"][0]["arguments"] == {"cmd": "pwd"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_alias", [False, True])
+async def test_codex_muse_stream_without_usage_records_tool_fallback_once(
+    monkeypatch: pytest.MonkeyPatch,
+    managed_alias: bool,
+) -> None:
+    from litellm.integrations.aawm_session_history.record import (
+        _build_session_history_record,
+    )
+
+    function_call = {
+        "type": "function_call",
+        "id": "fc_fallback_pwd",
+        "call_id": "call_fallback_pwd",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"pwd\"}",
+        "status": "completed",
+    }
+    response_body = {
+        "id": "resp_fallback_pwd",
+        "object": "response",
+        "status": "completed",
+        "model": "muse-spark-1.3-contributor",
+        "output": [function_call],
+    }
+    sse = (
+        "event: response.output_item.done\n"
+        + "data: "
+        + json.dumps(
+            {"type": "response.output_item.done", "item": function_call},
+            separators=(",", ":"),
+        )
+        + "\n\n"
+    ).encode() + _muse_completed_sse(response_body)
+    _set_upstream(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200,
+            stream=_RawAsyncByteStream((sse,)),
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        ),
+    )
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: "muse-host-bearer",
+    )
+    recorded = _capture_muse_success_callback(monkeypatch)
+    session_id = "88888888-8888-4888-8888-888888888888"
+    model = "sota-meta" if managed_alias else "muse-spark-1.3-contributor"
+    body = {
+        "model": model,
+        "input": "Run pwd.",
+        "stream": True,
+        "prompt_cache_key": session_id,
+    }
+    headers = {
+        "session_id": session_id,
+        "authorization": "Bearer muse-test-bearer",
+    }
+
+    request = _codex_responses_request(body, headers=headers)
+    if managed_alias:
+        from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+        response = await llm_passthrough_endpoints._perform_codex_auto_agent_muse_code_responses_request(
+            request=request,
+            candidate={
+                "route_family": "muse_code",
+                "model": "muse-spark-1.3-contributor",
+            },
+            request_body=body,
+        )
+    else:
+        response = await muse_code_gateway.maybe_proxy_muse_code_responses(request)
+        assert response is not None
+
+    async def _receive() -> dict[str, Any]:
+        await asyncio.sleep(3600)
+        return {"type": "http.disconnect"}
+
+    async def _send(_message: dict[str, Any]) -> None:
+        return None
+
+    await response(request.scope, _receive, _send)
+
+    assert len(recorded) == 1
+    kwargs, result, start_time, end_time = recorded[0]
+    assert not isinstance(result, dict)
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result=result,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    assert record is not None
+    assert record["tool_call_count"] == 1
+    assert record["tool_activity"][0]["arguments"] == {"cmd": "pwd"}
+
+
+@pytest.mark.asyncio
+async def test_codex_muse_alias_stream_resolves_after_host_install(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The installed alias performer must see helpers added after install."""
 
+    from litellm.integrations.aawm_session_history.record import (
+        _build_session_history_record,
+    )
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
         _perform_codex_auto_agent_muse_code_responses_request,
     )
@@ -1931,8 +2184,14 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
             "id": "resp_alias_pwd",
             "object": "response",
             "status": "completed",
-            "model": "muse-spark-1.3-contributor",
+            "model": "muse-wonder-1.0-contributor",
             "output": [function_call],
+            "usage": {
+                "input_tokens": 1000,
+                "input_tokens_details": {"cached_tokens": 400},
+                "output_tokens": 100,
+                "total_tokens": 1100,
+            },
         },
     }
     sse = (
@@ -1940,6 +2199,9 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
         + b"data: "
         + json.dumps(completed, separators=(",", ":")).encode()
         + b"\n\n"
+        + b"event: response.subscription_usage\n"
+        + b'data: {"type":"response.subscription_usage","subscription":{"remaining":1}}\n\n'
+        + b"data: [DONE]\n\n"
     )
 
     class _ReplayStream(httpx.AsyncByteStream):
@@ -1963,20 +2225,34 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
         "load_muse_code_server_bearer",
         lambda: "muse-host-bearer",
     )
+    recorded = _capture_muse_success_callback(monkeypatch)
+    session_id = "55555555-5555-5555-5555-555555555555"
     request = _codex_responses_request(
-        {"model": "meta_basic", "stream": True}
+        {"model": "sota-meta", "stream": True},
+        headers={
+            "session_id": session_id,
+            "x-litellm-call-id": "muse-alias-litellm-call",
+            "x-request-id": "muse-alias-client-request",
+        },
     )
 
     response = await _perform_codex_auto_agent_muse_code_responses_request(
         request=request,
         candidate={
             "route_family": "muse_code",
-            "model": "muse-spark-1.3-contributor",
+            "model": "muse-wonder-1.0-contributor",
         },
         request_body={
-            "model": "meta_basic",
+            "model": "sota-meta",
             "input": "Run pwd.",
             "stream": True,
+            "prompt_cache_key": session_id,
+            "litellm_metadata": {
+                "agent_role": "muse-worker",
+                "agent_id": "66666666-6666-4666-8666-666666666666",
+                "thread_source": "subagent",
+                "requested_model_alias": "sota-meta",
+            },
             "tools": [
                 {
                     "type": "function",
@@ -1997,4 +2273,53 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
     async for chunk in response.body_iterator:
         rendered += chunk if isinstance(chunk, bytes) else str(chunk).encode()
     assert b"exec_command" in rendered
-    assert json.loads(requests[0].content)["model"] == "muse-spark-1.3-contributor"
+    assert b"aawm_route_identity" in rendered
+    assert b"response.subscription_usage" not in rendered
+    forwarded = json.loads(requests[0].content)
+    assert forwarded["model"] == "muse-wonder-1.0-contributor"
+    for field in ("litellm_metadata", "agent_role", "agent_id", "thread_source"):
+        assert field not in forwarded
+    assert len(recorded) == 1
+    usage_kwargs, usage_result, usage_start, usage_end = recorded[0]
+    assert usage_result["model"] == "muse-wonder-1.0-contributor"
+    assert usage_result["usage"]["input_tokens"] == 1000
+    assert usage_result["usage"]["output_tokens"] == 100
+    assert usage_result["output"] == [function_call]
+    usage_metadata = usage_kwargs["litellm_params"]["metadata"]
+    assert usage_metadata["session_id"] == session_id
+    assert usage_metadata["requested_model_alias"] == "sota-meta"
+    assert usage_metadata["client_user_agent"] == "codex-cli/0.144.6"
+    assert usage_metadata["agent_role"] == "muse-worker"
+    assert usage_metadata["agent_id"] == "66666666-6666-4666-8666-666666666666"
+    assert usage_metadata["thread_source"] == "subagent"
+    assert usage_metadata["tags"] == ["route:muse_code", "muse-code", "codex-cli"]
+    assert "muse-native-cli" not in usage_metadata["tags"]
+    usage_record = _build_session_history_record(
+        kwargs=usage_kwargs,
+        result=usage_result,
+        start_time=usage_start,
+        end_time=usage_end,
+    )
+    assert usage_record is not None
+    assert usage_record["provider"] == "muse_code"
+    assert usage_record["model"] == "muse-wonder-1.0-contributor"
+    assert usage_record["provider_response_id"] == "resp_alias_pwd"
+    assert usage_record["input_tokens"] == 1000
+    assert usage_record["output_tokens"] == 100
+    assert usage_record["cache_read_input_tokens"] == 400
+    assert usage_record["inbound_model_alias"] == "sota-meta"
+    assert usage_record["agent_name"] == "muse-worker"
+    assert usage_record["agent_id"] == "66666666-6666-4666-8666-666666666666"
+    assert usage_record["tool_call_count"] == 1
+    assert usage_record["tool_names"] == ["exec_command"]
+    assert usage_record["tool_activity"][0]["arguments"] == {"cmd": "pwd"}
+    assert usage_record["metadata"]["request_tags"] == [
+        "route:muse_code",
+        "muse-code",
+        "codex-cli",
+    ]
+    assert usage_record["metadata"]["reference_cost_status"] == "priced"
+    assert usage_record["metadata"]["reference_cost_total_usd"] == pytest.approx(
+        0.00448
+    )
+    assert usage_record["metadata"]["actual_invoice_cost_known"] is False

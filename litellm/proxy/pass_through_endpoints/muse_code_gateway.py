@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Optional
 
@@ -524,6 +524,95 @@ async def _record_native_muse_session_history_success(
             "Muse Code native session-history success callback failed (%s)",
             type(exc).__name__,
         )
+
+
+async def _record_adapted_muse_session_history_success(
+    *,
+    request: Request,
+    request_payload: _GatewayRequestPayload,
+    terminal: dict[str, Any],
+    upstream_request_id: str | None,
+    start_time: datetime,
+    end_time: datetime,
+    provider_bound_body: dict[str, Any] | None,
+    output_chunks: bytes,
+    record_tool_activity: bool,
+    inbound_model_alias: str | None,
+) -> None:
+    kwargs = _build_native_muse_session_history_kwargs(
+        request=request,
+        request_payload=request_payload,
+        terminal=terminal,
+        upstream_request_id=upstream_request_id,
+    )
+    if kwargs is None:
+        return
+    attribution = muse_code_adapted_client_attribution(request)
+    metadata = kwargs["litellm_params"]["metadata"]
+    tags = ["route:muse_code", "muse-code", "codex-cli"]
+    metadata["tags"] = tags
+    metadata["muse_code_inbound_client"] = attribution
+    if attribution.get("user_agent"):
+        metadata["client_user_agent"] = attribution["user_agent"]
+    if inbound_model_alias:
+        metadata["requested_model_alias"] = inbound_model_alias
+        metadata["model_alias_label"] = inbound_model_alias
+    if isinstance(provider_bound_body, dict):
+        request_metadata = provider_bound_body.get("litellm_metadata")
+        for key in ("agent_role", "agent_id", "thread_source"):
+            value = (
+                request_metadata.get(key)
+                if isinstance(request_metadata, dict)
+                else None
+            )
+            if isinstance(value, str) and value.strip():
+                metadata[key] = value.strip()
+    kwargs["standard_logging_object"]["metadata"] = dict(metadata)
+    kwargs["standard_logging_object"]["request_tags"] = tags
+    kwargs["litellm_params"]["proxy_server_request"] = {
+        "headers": dict(request.headers),
+        "body": provider_bound_body or {},
+    }
+    response_id = _bounded_native_identity(terminal.get("response_id"))
+    response_model = _bounded_native_identity(terminal.get("response_model"))
+    result = {
+        "object": "response",
+        "status": "completed",
+        "model": response_model or kwargs["model"],
+        "usage": terminal["usage"],
+        "output": _response_output_items_from_sse(output_chunks),
+    }
+    if response_id is not None:
+        result["id"] = response_id
+    try:
+        from litellm.integrations.aawm_agent_identity import (
+            aawm_agent_identity_instance,
+        )
+
+        await aawm_agent_identity_instance.async_log_success_event(
+            kwargs,
+            result,
+            start_time,
+            end_time,
+        )
+    except Exception as exc:  # noqa: BLE001 - history telemetry must not alter delivered streams
+        verbose_proxy_logger.warning(
+            "Muse Code adapted session-history success callback failed (%s)",
+            type(exc).__name__,
+        )
+    if not record_tool_activity:
+        return
+    await _record_adapted_muse_tool_activity(
+        request_payload=request_payload,
+        session_id=_muse_code_session_id(
+            request,
+            provider_bound_body=provider_bound_body,
+        ),
+        chunks=output_chunks,
+        start_time=start_time,
+        end_time=end_time,
+        provider_bound_body=provider_bound_body,
+    )
 
 
 def is_muse_code_facade_enabled() -> bool:
@@ -1485,7 +1574,7 @@ def _log_gateway_failure(
     return summary
 
 
-async def _stream_response(
+async def _stream_response(  # noqa: PLR0915
     response: httpx.Response,
     client: httpx.AsyncClient,
     *,
@@ -1498,23 +1587,64 @@ async def _stream_response(
     alias_subscription_snapshots: Optional[list[dict[str, Any]]] = None,
     capture_native_usage: bool = False,
     capture_adapted_tool_activity: bool = False,
+    inbound_model_alias: str | None = None,
 ) -> AsyncIterator[bytes]:
     body_iterator: Any = response.aiter_raw()
+    adapted_usage_recorded = False
     usage_observer = (
         _NativeMuseUsageObserver() if capture_native_usage else None
     )
-    capture_tool_activity = capture_adapted_tool_activity and not capture_native_usage
-    tool_activity_chunks = bytearray() if capture_tool_activity else None
+    capture_tool_activity = (
+        capture_adapted_tool_activity and alias_subscription_snapshots is None
+    )
+    tool_activity_chunks = (
+        bytearray() if capture_adapted_tool_activity else None
+    )
     start_time = (
         datetime.now(UTC)
-        if usage_observer is not None or capture_tool_activity
+        if usage_observer is not None or capture_adapted_tool_activity
         else None
     )
+
+    async def _record_adapted_usage(chunks: bytes) -> None:
+        nonlocal adapted_usage_recorded
+        if (
+            adapted_usage_recorded
+            or not capture_adapted_tool_activity
+            or start_time is None
+        ):
+            return
+        observer = _NativeMuseUsageObserver()
+        observer.feed(chunks)
+        terminal = observer.finish()
+        if terminal is None:
+            return
+        await _record_adapted_muse_session_history_success(
+            request=request,
+            request_payload=request_payload,
+            terminal=terminal,
+            upstream_request_id=(
+                response.headers.get("x-request-id")
+                or response.headers.get("x-fb-request-id")
+            ),
+            start_time=start_time,
+            end_time=datetime.now(UTC),
+            provider_bound_body=provider_bound_body,
+            output_chunks=chunks,
+            record_tool_activity=capture_tool_activity,
+            inbound_model_alias=inbound_model_alias,
+        )
+        adapted_usage_recorded = True
+
     if alias_subscription_snapshots is not None:
+        async def _complete_alias_epilogue(terminal: bytes) -> None:
+            record_aawm_route_rollup_turn(route_kwargs)
+            await _record_adapted_usage(terminal)
+
         body_iterator = _stream_muse_code_alias_response(
             body_iterator,
             subscription_snapshots=alias_subscription_snapshots,
-            on_epilogue_complete=lambda: record_aawm_route_rollup_turn(route_kwargs),
+            on_epilogue_complete=_complete_alias_epilogue,
         )
     try:
         async for chunk in body_iterator:
@@ -1564,21 +1694,28 @@ async def _stream_response(
         if usage_observer is not None and start_time is not None:
             terminal = usage_observer.finish()
             if terminal is not None:
-                await _record_native_muse_session_history_success(
-                    request=request,
-                    request_payload=request_payload,
-                    terminal=terminal,
-                    upstream_request_id=(
-                        response.headers.get("x-request-id")
-                        or response.headers.get("x-fb-request-id")
-                    ),
-                    start_time=start_time,
-                    end_time=datetime.now(UTC),
+                upstream_request_id = (
+                    response.headers.get("x-request-id")
+                    or response.headers.get("x-fb-request-id")
                 )
+                end_time = datetime.now(UTC)
+                if not capture_adapted_tool_activity:
+                    await _record_native_muse_session_history_success(
+                        request=request,
+                        request_payload=request_payload,
+                        terminal=terminal,
+                        upstream_request_id=upstream_request_id,
+                        start_time=start_time,
+                        end_time=end_time,
+                    )
+        if capture_adapted_tool_activity:
+            await _record_adapted_usage(bytes(tool_activity_chunks or b""))
         if (
-            capture_tool_activity
+            not adapted_usage_recorded
+            and capture_tool_activity
             and tool_activity_chunks is not None
             and start_time is not None
+            and (usage_observer is None or usage_observer.finish() is None)
         ):
             await _record_adapted_muse_tool_activity(
                 request_payload=request_payload,
@@ -1724,6 +1861,7 @@ async def _proxy_muse_code_request(
     catalog: bool,
     request_body: Optional[bytes] = None,
     alias_subscription_snapshots: Optional[list[dict[str, Any]]] = None,
+    inbound_model_alias: str | None = None,
 ) -> Response:
     register_aawm_route_rollup_access_log_replacement(request)
     if request_body is None:
@@ -1842,11 +1980,14 @@ async def _proxy_muse_code_request(
                 session_id=session_id,
                 provider_bound_body=provider_bound_body,
                 alias_subscription_snapshots=alias_subscription_snapshots,
+                inbound_model_alias=inbound_model_alias,
                 capture_native_usage=(
                     not catalog
                     and is_sse_response
-                    and alias_subscription_snapshots is None
-                    and _is_muse_client_identity(request)
+                    and (
+                        _is_muse_client_identity(request)
+                        or alias_subscription_snapshots is not None
+                    )
                 ),
                 capture_adapted_tool_activity=(
                     not catalog
@@ -1930,7 +2071,7 @@ async def _stream_muse_code_alias_response(  # noqa: PLR0915
     body_iterator: Any,
     *,
     subscription_snapshots: list[dict[str, Any]],
-    on_epilogue_complete: Callable[[], None],
+    on_epilogue_complete: Callable[[bytes], Awaitable[None]],
 ) -> AsyncIterator[bytes]:
     """Consume a bounded native epilogue before releasing unchanged completion."""
 
@@ -2048,7 +2189,7 @@ async def _stream_muse_code_alias_response(  # noqa: PLR0915
             if done_block is not None or eof:
                 if terminal is not None:
                     # The downstream coordinator closes immediately after this yield.
-                    on_epilogue_complete()
+                    await on_epilogue_complete(terminal)
                     yield terminal + (done_block or b"")
                 return
     finally:
@@ -2063,6 +2204,8 @@ async def _stream_muse_code_alias_response(  # noqa: PLR0915
 async def proxy_muse_code_responses_candidate(
     request: Request,
     request_body: dict[str, Any],
+    *,
+    inbound_model_alias: str | None = None,
 ) -> Response:
     """Use the native gateway for a managed alias without changing ingress state."""
 
@@ -2114,7 +2257,10 @@ async def proxy_muse_code_responses_candidate(
                 raise exc
             restored_input[index] = {**item, "encrypted_content": native_content}
         prepared_body = {**request_body, "input": restored_input}
-    provider_body, _ = sanitize_wire_envelope(prepared_body)
+    provider_body, _ = sanitize_wire_envelope(
+        prepared_body,
+        preserve_top_level_keys=("litellm_metadata",),
+    )
     subscription_snapshots: list[dict[str, Any]] = []
     try:
         response = await _proxy_muse_code_request(
@@ -2125,6 +2271,7 @@ async def proxy_muse_code_responses_candidate(
                 provider_body, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8"),
             alias_subscription_snapshots=subscription_snapshots,
+            inbound_model_alias=inbound_model_alias,
         )
     except HTTPException as exc:
         if exc.status_code == 401:

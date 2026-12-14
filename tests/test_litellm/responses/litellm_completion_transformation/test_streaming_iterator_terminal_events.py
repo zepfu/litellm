@@ -39,6 +39,7 @@ def _pong_model_response_stream_chunks(
     *,
     response_id: str,
     model: str,
+    finish_reason: str = "stop",
 ) -> list[ModelResponseStream]:
     """Real chat.completion.chunk objects that assemble to assistant content PONG."""
     return [
@@ -98,7 +99,7 @@ def _pong_model_response_stream_chunks(
             system_fingerprint=None,
             choices=[
                 StreamingChoices(
-                    finish_reason="stop",
+                    finish_reason=finish_reason,
                     index=0,
                     delta=Delta(
                         provider_specific_fields=None,
@@ -254,11 +255,61 @@ async def test_completion_streaming_iterator_pong_chunks_emit_response_completed
 
 
 @pytest.mark.asyncio
-async def test_completion_streaming_iterator_emits_terminal_when_completed_transform_raises():
-    """_emit_response_completed_event may raise after response.created was sent.
+async def test_completion_streaming_iterator_length_emits_matching_incomplete_terminal():
+    """A token-capped chat stream must not use response.completed for incomplete."""
+    model = "openrouter/qwen/qwen3.6-flash:none"
+    response_id = "chatcmpl-ohmypi-output-limit"
+    wrapper = _real_custom_stream_wrapper(
+        model=model,
+        completion_stream=ModelResponseListIterator(
+            model_responses=_pong_model_response_stream_chunks(
+                response_id=response_id,
+                model=model,
+                finish_reason="length",
+            )
+        ),
+        response_id=response_id,
+    )
+    iterator = LiteLLMCompletionStreamingIterator(
+        model=model,
+        litellm_custom_stream_wrapper=wrapper,
+        request_input="Reply with exactly the word PONG.",
+        responses_api_request={},
+        custom_llm_provider="openrouter",
+    )
+
+    chunks = await _collect_sse_chunks(iterator)
+    terminal_payload = next(
+        _sse_data_payload(chunk)
+        for chunk in chunks
+        if _sse_event_name(chunk) in {"response.completed", "response.incomplete"}
+    )
+    terminal_response = terminal_payload["response"]
+    created_response = next(
+        _sse_data_payload(chunk)["response"]
+        for chunk in chunks
+        if _sse_event_name(chunk) == "response.created"
+    )
+
+    assert terminal_payload["type"] == "response.incomplete"
+    assert terminal_response["status"] == "incomplete"
+    assert terminal_response["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert terminal_response["id"] == created_response["id"]
+    terminal_usage = terminal_response["usage"]
+    assert terminal_usage is not None
+    assert terminal_response["usage"]["output_tokens"] == 2
+    assert terminal_usage["total_tokens"] == (
+        terminal_usage["input_tokens"] + terminal_usage["output_tokens"]
+    )
+    assert terminal_response["output"][0]["content"][0]["text"] == "PONG"
+
+
+@pytest.mark.asyncio
+async def test_completion_streaming_iterator_emits_terminal_when_transform_raises():
+    """_emit_response_terminal_event may raise after response.created was sent.
 
     `_ensure_terminal_done_event` currently only swallows StopAsyncIteration /
-    StopIteration. A transform/usage/pydantic failure on the completed event
+    StopIteration. A transform/usage/pydantic failure on the terminal event
     must still return a terminal Responses event instead of aborting the
     iterator, or Ohmypi retries until the budget is exhausted.
     """
@@ -285,7 +336,7 @@ async def test_completion_streaming_iterator_emits_terminal_when_completed_trans
     def _raise_transform_failed(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("transform failed")
 
-    iterator._emit_response_completed_event = _raise_transform_failed  # type: ignore[method-assign]
+    iterator._emit_response_terminal_event = _raise_transform_failed  # type: ignore[method-assign]
 
     events = await _exhaust_async_iterator(iterator)
     event_types = [_event_type(event) for event in events]
@@ -294,7 +345,7 @@ async def test_completion_streaming_iterator_emits_terminal_when_completed_trans
     assert any(
         event_type in _TERMINAL_EVENT_TYPES for event_type in event_types
     ), (
-        "completed-event transform failure must still emit a terminal "
+        "terminal-event transform failure must still emit a terminal "
         f"Responses event; got {event_types}"
     )
 
