@@ -96,7 +96,6 @@ def _load_xai_reference_pricing(
         "input_cost_per_token",
         "cache_read_input_token_cost",
         "output_cost_per_token",
-        "input_cost_per_image_token",
     )
     if any(
         _nonnegative_float(model_info.get(rate_field)) is None
@@ -128,7 +127,8 @@ def calculate_xai_reference_cost(
     uncached_input_tokens = whole_request_tokens - cached_input_tokens
     output_tokens = _nonnegative_int(completion_tokens)
     high_tier = whole_request_tokens > threshold_tokens or (
-        model in {"xai/grok-4.7", "oa_xai/grok-4.7"}
+        model
+        in {"xai/grok-4.7", "oa_xai/grok-4.7", "xai/grok-4.7-build-fast"}
         and whole_request_tokens == threshold_tokens
     )
     active_tier = configured_tier if high_tier else "base"
