@@ -1654,11 +1654,21 @@ async def test_codex_muse_omits_tools_meta_subscription_rejects(
             "update_goal",
         )
     ]
+    empty_namespace = {
+        "type": "namespace",
+        "name": "goals",
+        "tools": rejected[1:],
+    }
+    nonempty_namespace = {
+        "type": "namespace",
+        "name": "workspace",
+        "tools": [kept_tool, rejected[0]],
+    }
     body = {
         "model": "muse-spark-1.3-contributor",
         "input": "Reply exactly pong.",
         "stream": False,
-        "tools": [kept_tool, *rejected],
+        "tools": [kept_tool, empty_namespace, nonempty_namespace, *rejected],
     }
     request = _codex_responses_request(body)
 
@@ -1669,9 +1679,10 @@ async def test_codex_muse_omits_tools_meta_subscription_rejects(
 
     assert response.status_code == 200
     forwarded = json.loads(requests[0].content)
-    names = [tool.get("name") for tool in forwarded["tools"]]
-    assert names == ["exec_command"]
-    assert forwarded["tools"][0]["parameters"]["properties"]["cmd"]["type"] == "string"
+    assert forwarded["tools"] == [
+        kept_tool,
+        {**nonempty_namespace, "tools": [kept_tool]},
+    ]
 
 
 @pytest.mark.asyncio

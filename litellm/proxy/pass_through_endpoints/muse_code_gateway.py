@@ -1004,6 +1004,8 @@ def _omit_subscription_rejected_tools(tools: list[Any]) -> list[Any]:
         nested = tool.get("tools")
         if isinstance(nested, list):
             filtered_nested = _omit_subscription_rejected_tools(nested)
+            if tool.get("type") == "namespace" and nested and not filtered_nested:
+                continue
             if filtered_nested != nested:
                 tool = {**tool, "tools": filtered_nested}
         kept.append(tool)
