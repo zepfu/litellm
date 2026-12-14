@@ -8988,6 +8988,7 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
     response = await proxy_muse_code_responses_candidate(
         request=request,
         request_body=request_body,
+        inbound_model_alias=canonical_request_body.get("model"),
     )
     response = await _validate_codex_auto_agent_responses_payload(
         response,

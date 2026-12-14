@@ -1708,7 +1708,12 @@ async def test_codex_muse_stream_records_function_call_usage(
             "status": "completed",
             "model": "muse-spark-1.3-contributor",
             "output": [function_call],
-            "usage": {"input_tokens": 3, "output_tokens": 2},
+            "usage": {
+                "input_tokens": 1000,
+                "input_tokens_details": {"cached_tokens": 400},
+                "output_tokens": 100,
+                "total_tokens": 1100,
+            },
         },
     }
     sse = (
@@ -1790,8 +1795,16 @@ async def test_codex_muse_stream_records_function_call_usage(
     kwargs, result, start_time, end_time = recorded[0]
     assert result["id"] == "resp_pwd"
     assert result["model"] == "muse-spark-1.3-contributor"
-    assert result["usage"]["input_tokens"] == 3
-    assert result["usage"]["output_tokens"] == 2
+    assert result["usage"]["input_tokens"] == 1000
+    assert result["usage"]["output_tokens"] == 100
+    assert result["output"] == [function_call]
+    metadata = kwargs["litellm_params"]["metadata"]
+    assert metadata["client_user_agent"] == "codex-cli/0.144.6"
+    assert metadata["muse_code_inbound_client"]["user_agent"] == (
+        "codex-cli/0.144.6"
+    )
+    assert metadata["tags"] == ["route:muse_code", "muse-code", "codex-cli"]
+    assert "muse-native-cli" not in metadata["tags"]
     record = _build_session_history_record(
         kwargs=kwargs,
         result=result,
@@ -1804,8 +1817,21 @@ async def test_codex_muse_stream_records_function_call_usage(
     assert record["provider"] == "muse_code"
     assert record["model"] == "muse-spark-1.3-contributor"
     assert record["provider_response_id"] == "resp_pwd"
-    assert record["input_tokens"] == 3
-    assert record["output_tokens"] == 2
+    assert record["input_tokens"] == 1000
+    assert record["output_tokens"] == 100
+    assert record["cache_read_input_tokens"] == 400
+    assert record["tool_call_count"] == 1
+    assert record["tool_names"] == ["exec_command"]
+    assert record["tool_activity"][0]["tool_name"] == "exec_command"
+    assert record["tool_activity"][0]["arguments"] == {"cmd": "pwd"}
+    assert record["metadata"]["request_tags"] == [
+        "route:muse_code",
+        "muse-code",
+        "codex-cli",
+    ]
+    assert record["metadata"]["reference_cost_status"] == "priced"
+    assert record["metadata"]["reference_cost_total_usd"] == pytest.approx(0.001235)
+    assert record["metadata"]["actual_invoice_cost_known"] is False
 
 
 @pytest.mark.asyncio
@@ -1987,7 +2013,11 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
     session_id = "55555555-5555-5555-5555-555555555555"
     request = _codex_responses_request(
         {"model": "sota-meta", "stream": True},
-        headers={"session_id": session_id},
+        headers={
+            "session_id": session_id,
+            "x-litellm-call-id": "muse-alias-litellm-call",
+            "x-request-id": "muse-alias-client-request",
+        },
     )
 
     response = await _perform_codex_auto_agent_muse_code_responses_request(
@@ -2001,6 +2031,12 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
             "input": "Run pwd.",
             "stream": True,
             "prompt_cache_key": session_id,
+            "litellm_metadata": {
+                "agent_role": "muse-worker",
+                "agent_id": "66666666-6666-4666-8666-666666666666",
+                "thread_source": "subagent",
+                "requested_model_alias": "sota-meta",
+            },
             "tools": [
                 {
                     "type": "function",
@@ -2025,13 +2061,25 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
     assert b"response.subscription_usage" not in rendered
     assert json.loads(requests[0].content)["model"] == "muse-wonder-1.0-contributor"
     assert len(recorded) == 2
+    assert len(
+        [record for record in recorded if isinstance(record[1], dict)]
+    ) == 1
     usage_kwargs, usage_result, usage_start, usage_end = next(
         record for record in recorded if isinstance(record[1], dict)
     )
     assert usage_result["model"] == "muse-wonder-1.0-contributor"
     assert usage_result["usage"]["input_tokens"] == 1000
     assert usage_result["usage"]["output_tokens"] == 100
-    assert usage_kwargs["litellm_params"]["metadata"]["session_id"] == session_id
+    assert usage_result["output"] == [function_call]
+    usage_metadata = usage_kwargs["litellm_params"]["metadata"]
+    assert usage_metadata["session_id"] == session_id
+    assert usage_metadata["requested_model_alias"] == "sota-meta"
+    assert usage_metadata["client_user_agent"] == "codex-cli/0.144.6"
+    assert usage_metadata["agent_role"] == "muse-worker"
+    assert usage_metadata["agent_id"] == "66666666-6666-4666-8666-666666666666"
+    assert usage_metadata["thread_source"] == "subagent"
+    assert usage_metadata["tags"] == ["route:muse_code", "muse-code", "codex-cli"]
+    assert "muse-native-cli" not in usage_metadata["tags"]
     usage_record = _build_session_history_record(
         kwargs=usage_kwargs,
         result=usage_result,
@@ -2045,10 +2093,21 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
     assert usage_record["input_tokens"] == 1000
     assert usage_record["output_tokens"] == 100
     assert usage_record["cache_read_input_tokens"] == 400
+    assert usage_record["inbound_model_alias"] == "sota-meta"
+    assert usage_record["agent_name"] == "muse-worker"
+    assert usage_record["agent_id"] == "66666666-6666-4666-8666-666666666666"
+    assert usage_record["tool_call_count"] == 1
+    assert usage_record["tool_names"] == ["exec_command"]
+    assert usage_record["metadata"]["request_tags"] == [
+        "route:muse_code",
+        "muse-code",
+        "codex-cli",
+    ]
     assert usage_record["metadata"]["reference_cost_status"] == "priced"
     assert usage_record["metadata"]["reference_cost_total_usd"] == pytest.approx(
         0.00448
     )
+    assert usage_record["metadata"]["actual_invoice_cost_known"] is False
     tool_kwargs, tool_result, tool_start, tool_end = next(
         record for record in recorded if not isinstance(record[1], dict)
     )
@@ -2060,4 +2119,6 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(
     )
     assert tool_record is not None
     assert tool_record["session_id"] == session_id
-    assert "exec_command" in json.dumps(tool_record, default=str)
+    assert tool_record["tool_call_count"] == 1
+    assert tool_record["tool_names"] == ["exec_command"]
+    assert tool_record["tool_activity"][0]["arguments"] == {"cmd": "pwd"}
