@@ -288,8 +288,11 @@ def _build_native_muse_session_history_kwargs(
     request_payload: _GatewayRequestPayload,
     terminal: dict[str, Any],
     upstream_request_id: str | None,
+    provider_bound_body: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    session_id = _bounded_native_identity(_muse_code_session_id(request))
+    session_id = _bounded_native_identity(
+        _muse_code_session_id(request, provider_bound_body=provider_bound_body)
+    )
     model = _bounded_native_identity(request_payload.get("model"))
     if not session_id or not model or model == "muse_code/unknown":
         return None
@@ -544,6 +547,7 @@ async def _record_adapted_muse_session_history_success(
         request_payload=request_payload,
         terminal=terminal,
         upstream_request_id=upstream_request_id,
+        provider_bound_body=provider_bound_body,
     )
     if kwargs is None:
         return
