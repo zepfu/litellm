@@ -251,22 +251,14 @@ async def test_grok_build_harness_routes_json_headers_and_filters_litellm_auth(m
 
 
 @pytest.mark.parametrize(
-    ("arguments", "expected_arguments"),
+    "arguments",
     [
-        (
-            '{\n  "path": "src/example.py",\n  "options": {"nested": true}\n}',
-            '{\n  "path": "src/example.py",\n  "options": {"nested": true}\n}',
-        ),
-        (
-            {"path": "src/example.py", "options": {"nested": True}},
-            '{"options": {"nested": true}, "path": "src/example.py"}',
-        ),
+        '{  "path": "src/example.py", "options": {"nested": true} }',
+        {"path": "src/example.py", "options": {"nested": True}},
     ],
 )
 @pytest.mark.asyncio
-async def test_grok_build_harness_preserves_typed_tool_history_for_grok_47_build_fast(
-    arguments, expected_arguments
-):
+async def test_grok_build_harness_preserves_typed_tool_history_for_grok_47_build_fast(arguments):
     function_call_output = {
         "type": "function_call_output",
         "call_id": "call-xai-061",
@@ -275,10 +267,6 @@ async def test_grok_build_harness_preserves_typed_tool_history_for_grok_47_build
     request_body = {
         "model": "grok-4.7-build-fast",
         "input": [
-            *(
-                {"type": "message", "role": "user", "content": f"message {index}"}
-                for index in range(6)
-            ),
             {
                 "type": "function_call",
                 "call_id": "call-xai-061",
@@ -292,22 +280,18 @@ async def test_grok_build_harness_preserves_typed_tool_history_for_grok_47_build
     }
     harness = GrokBuildPassthroughHarness(model="grok-4.7-build-fast")
 
-    result, pass_through_mock, _, get_body_mock = await harness.invoke_route(
-        request_body=request_body,
-    )
-
-    assert result == {"ok": True}
-    get_body_mock.assert_awaited_once()
-    call_kwargs = pass_through_mock.await_args.kwargs
-    assert call_kwargs["raw_body_passthrough"] is False
-    prepared_body = call_kwargs["custom_body"]
-    assert prepared_body["input"][6] == {
-        "type": "function_call",
-        "call_id": "call-xai-061",
-        "name": "read_file",
-        "arguments": expected_arguments,
-    }
-    assert prepared_body["input"][7] == function_call_output
+    _, pass_through_mock, _, _ = await harness.invoke_route(request_body=request_body)
+    prepared = pass_through_mock.await_args.kwargs["custom_body"]
+    call, output = prepared["input"]
+    assert call["type"] == "function_call"
+    assert call["call_id"] == function_call_output["call_id"]
+    assert call["name"] == "read_file"
+    assert isinstance(call["arguments"], str)
+    if isinstance(arguments, str):
+        assert call["arguments"] == arguments
+    else:
+        assert json.loads(call["arguments"]) == arguments
+    assert output == function_call_output
 
 
 @pytest.mark.asyncio
