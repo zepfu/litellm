@@ -2242,7 +2242,7 @@ async def test_codex_muse_alias_stream_resolves_after_host_install(  # noqa: PLR
             "model": "muse-wonder-1.0-contributor",
         },
         request_body={
-            "model": "sota-meta",
+            "model": "muse-wonder-1.0-contributor",
             "input": "Run pwd.",
             "stream": True,
             "prompt_cache_key": session_id,
