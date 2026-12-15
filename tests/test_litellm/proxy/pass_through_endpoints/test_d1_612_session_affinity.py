@@ -2121,6 +2121,220 @@ async def test_anthropic_nested_pre_egress_promotes_concrete_not_generic_attrs()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        None,
+        {"provider": "kimi_code"},
+        {"route_family": "codex_alibaba_token_plan_chat_completions_adapter"},
+        {"account_hash": "different-hash"},
+    ],
+    ids=["compatible", "provider", "route", "credential"],
+)
+async def test_anthropic_alibaba_candidate_owner_accepts_nested_continuation(
+    mismatch: Optional[dict[str, Any]],
+) -> None:
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        anthropic_adapter_calls as aac,
+    )
+
+    redis = _FakeRedisCache()
+    request = type("Req", (), {})()
+    request.state = type("State", (), {})()
+    session_identity = f"sess-anthropic-alibaba-{mismatch is not None}-{sorted(mismatch or {})}"
+    route_family = "anthropic_alibaba_token_plan_chat_completions_adapter"
+    candidate = {
+        "provider": "alibaba_token_plan",
+        "model": "alibaba_token_plan/glm-5.4",
+        "route_family": route_family,
+        "endpoint_contract": route_family,
+        "state_format": route_family,
+        "account_lane": "alibaba-lane",
+        "account_label": "alibaba-primary",
+        "account_hash": "alibaba-hash",
+    }
+    nested = {
+        **candidate,
+        "model": "glm-5.4",
+        "endpoint_contract": "anthropic_messages",
+        "state_format": "anthropic",
+        **(mismatch or {}),
+    }
+    body = {
+        "model": "glm-5.4",
+        "litellm_metadata": {
+            key: candidate[key]
+            for key in ("account_lane", "account_label", "account_hash")
+        },
+    }
+    if mismatch is not None and "account_hash" in mismatch:
+        body["litellm_metadata"]["account_hash"] = mismatch["account_hash"]
+
+    with _patch_dual(redis), patch.object(
+        durable_mod, "get_aawm_alias_routing_state_namespace", return_value="ns"
+    ), patch.object(
+        sa, "resolve_canonical_session_identity", return_value=session_identity
+    ):
+        reservation = await sa.guard_session_owner_before_egress(
+            session_identity=session_identity,
+            requested_attributes=candidate,
+        )
+        promoted = await sa.promote_session_owner_reservation(
+            session_identity=session_identity,
+            reservation_token=reservation.reservation_token,
+            attributes=candidate,
+        )
+        assert promoted.outcome is sa.SessionOwnerMutationOutcome.PROMOTED
+        selected = await sa.ensure_session_owner_guard_for_request(
+            request=request,
+            request_body=body,
+            session_identity=session_identity,
+            requested_attributes=candidate,
+            require_exact_attributes=True,
+        )
+        assert selected.decision is sa.SessionOwnerGuardDecision.COMPATIBLE_OWNER
+        assert selected.held_reservation is False
+
+        if mismatch is None:
+            await aac._ensure_anthropic_nested_session_owner_pre_egress(
+                request=request,
+                request_body=body,
+                provider=nested["provider"],
+                model=nested["model"],
+                route_family=nested["route_family"],
+                endpoint_contract=nested["endpoint_contract"],
+                state_format=nested["state_format"],
+                failure_phase="session_owner_anthropic_nested_pre_egress",
+            )
+            owner = await sa.get_session_owner_record(
+                session_identity=session_identity
+            )
+            assert owner[0] is not None
+            assert owner[0]["attributes"] == promoted.owner_record["attributes"]
+            return
+
+        with pytest.raises(HTTPException) as exc_info:
+            await aac._ensure_anthropic_nested_session_owner_pre_egress(
+                request=request,
+                request_body=body,
+                provider=nested["provider"],
+                model=nested["model"],
+                route_family=nested["route_family"],
+                endpoint_contract=nested["endpoint_contract"],
+                state_format=nested["state_format"],
+                failure_phase="session_owner_anthropic_nested_pre_egress",
+            )
+        assert exc_info.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_anthropic_nested_guardian_accepts_alibaba_candidate_continuation() -> None:
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        anthropic_adapter_calls as aac,
+    )
+
+    redis = _FakeRedisCache()
+    request = type("Req", (), {})()
+    request.state = type("State", (), {})()
+    session_identity = "sess-anthropic-alibaba-guardian"
+    route_family = "anthropic_alibaba_token_plan_chat_completions_adapter"
+    candidate = {
+        "provider": "alibaba_token_plan",
+        "model": "alibaba_token_plan/glm-5.4",
+        "route_family": route_family,
+        "endpoint_contract": route_family,
+        "state_format": route_family,
+        "account_lane": "alibaba-lane",
+        "account_label": "alibaba-primary",
+        "account_hash": "alibaba-hash",
+    }
+    body = {
+        "model": "glm-5.4",
+        "litellm_metadata": {
+            key: candidate[key]
+            for key in ("account_lane", "account_label", "account_hash")
+        },
+    }
+
+    with _patch_dual(redis), patch.object(
+        durable_mod, "get_aawm_alias_routing_state_namespace", return_value="ns"
+    ), patch.object(
+        sa, "resolve_canonical_session_identity", return_value=session_identity
+    ):
+        reservation = await sa.guard_session_owner_before_egress(
+            session_identity=session_identity,
+            requested_attributes=candidate,
+        )
+        promoted = await sa.promote_session_owner_reservation(
+            session_identity=session_identity,
+            reservation_token=reservation.reservation_token,
+            attributes=candidate,
+        )
+        assert promoted.outcome is sa.SessionOwnerMutationOutcome.PROMOTED
+
+        with patch.object(
+            sa,
+            "ensure_session_owner_guard_for_request",
+            wraps=sa.ensure_session_owner_guard_for_request,
+        ) as guardian:
+            await aac._ensure_anthropic_nested_session_owner_pre_egress(
+                request=request,
+                request_body=body,
+                provider=candidate["provider"],
+                model="glm-5.4",
+                route_family=route_family,
+                endpoint_contract="anthropic_messages",
+                state_format="anthropic",
+                failure_phase="session_owner_anthropic_nested_pre_egress",
+            )
+
+        guardian.assert_awaited_once()
+        lease = sa.get_request_session_owner_lease(request)
+        assert lease is not None
+        assert lease.decision == sa.SessionOwnerGuardDecision.COMPATIBLE_OWNER.value
+        assert lease.held_reservation is False
+        owner = await sa.get_session_owner_record(session_identity=session_identity)
+        assert owner[0] is not None
+        assert owner[0]["attributes"] == promoted.owner_record["attributes"]
+        assert owner[0]["attributes"]["endpoint_contract"] == route_family
+        assert owner[0]["attributes"]["state_format"] == route_family
+
+        await aac._ensure_anthropic_nested_session_owner_pre_egress(
+            request=request,
+            request_body=body,
+            provider=candidate["provider"],
+            model="glm-5.4",
+            route_family=route_family,
+            endpoint_contract="anthropic_messages",
+            state_format="anthropic",
+            failure_phase="session_owner_anthropic_nested_pre_egress",
+        )
+
+        other_session = "sess-anthropic-alibaba-other-session"
+        with patch.object(
+            sa,
+            "resolve_canonical_session_identity",
+            return_value=other_session,
+        ), pytest.raises(HTTPException) as exc_info:
+            await aac._ensure_anthropic_nested_session_owner_pre_egress(
+                request=request,
+                request_body=body,
+                provider=candidate["provider"],
+                model="glm-5.4",
+                route_family=route_family,
+                endpoint_contract="anthropic_messages",
+                state_format="anthropic",
+                failure_phase="session_owner_anthropic_nested_pre_egress",
+            )
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail["failure_phase"] == (
+            "session_owner_request_lease_identity_conflict"
+        )
+        assert exc_info.value.detail["attempted_provider_call"] is False
+
+
+@pytest.mark.asyncio
 async def test_codex_nested_concrete_same_owner_continuation_passes() -> None:
     """Valid nested Codex same-owner continuation must pass exact pre-egress guard.
 

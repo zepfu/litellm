@@ -31,6 +31,7 @@ from litellm.types.llms.openai import (
     ReasoningSummaryTextDoneEvent,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponseInputParam,
     ResponsesAPIOptionalRequestParams,
@@ -830,7 +831,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     ) -> None:
         """
         Attach stream-accumulated provider_specific_fields onto the aggregated
-        ModelResponse used for the terminal response.completed event.
+        ModelResponse used for the terminal Responses event.
 
         Stamps both:
         - ``response._hidden_params["provider_specific_fields"]`` (generic
@@ -1204,12 +1205,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 return self._pending_tool_events.pop(0)
 
             self.finished = self.is_stream_finished()
-            response_completed_event = self._emit_response_completed_event(
+            response_terminal_event = self._emit_response_terminal_event(
                 self.litellm_model_response
             )
-            if response_completed_event is not None:
+            if response_terminal_event is not None:
                 self.finished = True
-                return response_completed_event
+                return response_terminal_event
 
         fallback = self._fallback_terminal_response_event()
         self.finished = True
@@ -1596,9 +1597,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         chat_completion_delta: ChatCompletionDelta = choice.delta
         return chat_completion_delta.content or ""
 
-    def _emit_response_completed_event(
+    def _emit_response_terminal_event(
         self, litellm_model_response: ModelResponse
-    ) -> Optional[ResponseCompletedEvent]:
+    ) -> Optional[Union[ResponseCompletedEvent, ResponseIncompleteEvent]]:
         try:
             if not litellm_model_response:
                 return None
@@ -1660,8 +1661,18 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 litellm_metadata=self.litellm_metadata,
             )
 
-            return ResponseCompletedEvent(
-                type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+            terminal_event_type = (
+                ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
+                if encoded_response.status == "incomplete"
+                else ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+            )
+            terminal_event_class = (
+                ResponseIncompleteEvent
+                if encoded_response.status == "incomplete"
+                else ResponseCompletedEvent
+            )
+            return terminal_event_class(
+                type=terminal_event_type,
                 response=encoded_response,
             )
         except Exception:
