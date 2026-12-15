@@ -22,7 +22,13 @@ from litellm.responses.litellm_completion_transformation.streaming_iterator impo
     LiteLLMCompletionStreamingIterator,
 )
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
-from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+from litellm.types.utils import (
+    Delta,
+    ModelResponseStream,
+    PromptTokensDetails,
+    StreamingChoices,
+    Usage,
+)
 from litellm.utils import ModelResponseListIterator
 
 _TERMINAL_EVENT_TYPES = {
@@ -123,6 +129,7 @@ def _real_custom_stream_wrapper(
     model: str,
     completion_stream: Optional[Iterable[Any]],
     response_id: Optional[str] = None,
+    stream_options: Optional[dict[str, Any]] = None,
 ) -> CustomStreamWrapper:
     logging_obj = MagicMock()
     logging_obj.async_success_handler = AsyncMock(return_value=None)
@@ -135,6 +142,7 @@ def _real_custom_stream_wrapper(
         model=model,
         logging_obj=logging_obj,
         custom_llm_provider="openrouter",
+        stream_options=stream_options,
     )
     wrapper.response_id = response_id
     return wrapper
@@ -252,6 +260,51 @@ async def test_completion_streaming_iterator_pong_chunks_emit_response_completed
     )
     assembled = _completed_output_text(completed_events[-1])
     assert "PONG" in assembled, assembled
+
+
+@pytest.mark.asyncio
+async def test_completion_streaming_iterator_preserves_usage_details_from_dict_snapshots():
+    """Dict snapshots assembled at stream end must retain nested usage details."""
+    model = "zai_coding_plan/glm-5.3"
+    response_id = "chatcmpl-coding-plan-usage"
+    chunks = _pong_model_response_stream_chunks(
+        response_id=response_id,
+        model=model,
+    )
+    chunks[-1].usage = Usage(
+        prompt_tokens=17501,
+        completion_tokens=40,
+        total_tokens=17541,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=17472),
+        completion_tokens_details={"reasoning_tokens": 0},
+    )
+    wrapper = _real_custom_stream_wrapper(
+        model=model,
+        completion_stream=ModelResponseListIterator(model_responses=chunks),
+        response_id=response_id,
+        stream_options={"include_usage": True},
+    )
+    iterator = LiteLLMCompletionStreamingIterator(
+        model=model,
+        litellm_custom_stream_wrapper=wrapper,
+        request_input="Reply with exactly the word PONG.",
+        responses_api_request={},
+        custom_llm_provider="zai_coding_plan",
+    )
+
+    events = await _exhaust_async_iterator(iterator)
+    completed = next(
+        event
+        for event in events
+        if _event_type(event)
+        in {ResponsesAPIStreamEvents.RESPONSE_COMPLETED, "response.completed"}
+    )
+    response = completed.response
+    assert response.usage.input_tokens == 17501
+    assert response.usage.output_tokens == 40
+    assert response.usage.total_tokens == 17541
+    assert response.usage.input_tokens_details.cached_tokens == 17472
+    assert response.usage.output_tokens_details.reasoning_tokens == 0
 
 
 @pytest.mark.asyncio

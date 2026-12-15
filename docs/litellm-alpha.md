@@ -189,6 +189,13 @@ These are alpha-only testing paths for the current alpha root checkout. A passin
 alpha call is not `litellm-dev` or production acceptance, deployment evidence, or
 authorization to promote candidates or configuration to either environment.
 
+Z.AI Coding Plan streaming responses retain provider-reported cached input and
+reasoning token details in terminal usage. When stream options include usage,
+LiteLLM reads both nested usage details from dictionary snapshots and preserves
+them through the Responses transformation. Non-streaming responses already keep
+the provider values. This source behavior does not establish live Z.AI cache
+acceptance.
+
 For OpenRouter free candidates, the literal
 `free-models-per-day-high-balance` provider error is classified as
 OpenRouter-only `usage_limit_reached`, with exact candidate-scoped cooldown
