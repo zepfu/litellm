@@ -18,6 +18,7 @@ from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponsesAPIStreamingResponse,
 )
@@ -127,22 +128,20 @@ class LiteLLMResponsesInteractionsStreamingIterator:
                     model=self.model,
                 )
 
-        # Handle ResponseCompletedEvent -> interaction.complete
-        if isinstance(responses_chunk, ResponseCompletedEvent):
+        if isinstance(responses_chunk, (ResponseCompletedEvent, ResponseIncompleteEvent)):
             self.finished = True
             response = responses_chunk.response
-
-            # Send content.stop first if content was started
-            if self.sent_content_start:
-                # Note: We'll send this in the iterator, not here
-                pass
 
             # Send interaction.complete
             return InteractionsAPIStreamingResponse(
                 event_type="interaction.complete",
                 id=getattr(response, "id", None) or f"interaction_{id(self)}",
                 object="interaction",
-                status="completed",
+                status=(
+                    "incomplete"
+                    if isinstance(responses_chunk, ResponseIncompleteEvent)
+                    else "completed"
+                ),
                 model=self.model,
                 outputs=[
                     {
@@ -161,9 +160,6 @@ class LiteLLMResponsesInteractionsStreamingIterator:
 
     def __next__(self) -> InteractionsAPIStreamingResponse:
         """Get next chunk in sync mode."""
-        if self.finished:
-            raise StopIteration
-
         # Check if we have a pending interaction.complete to send
         if hasattr(self, "_pending_interaction_complete"):
             pending: InteractionsAPIStreamingResponse = getattr(
@@ -171,6 +167,9 @@ class LiteLLMResponsesInteractionsStreamingIterator:
             )
             delattr(self, "_pending_interaction_complete")
             return pending
+
+        if self.finished:
+            raise StopIteration
 
         # Use a loop instead of recursion to avoid stack overflow
         sync_iterator = cast(
@@ -226,9 +225,6 @@ class LiteLLMResponsesInteractionsStreamingIterator:
 
     async def __anext__(self) -> InteractionsAPIStreamingResponse:
         """Get next chunk in async mode."""
-        if self.finished:
-            raise StopAsyncIteration
-
         # Check if we have a pending interaction.complete to send
         if hasattr(self, "_pending_interaction_complete"):
             pending: InteractionsAPIStreamingResponse = getattr(
@@ -236,6 +232,9 @@ class LiteLLMResponsesInteractionsStreamingIterator:
             )
             delattr(self, "_pending_interaction_complete")
             return pending
+
+        if self.finished:
+            raise StopAsyncIteration
 
         # Use a loop instead of recursion to avoid stack overflow
         async_iterator = cast(

@@ -1079,6 +1079,20 @@ class TestResponsesRepairedOutputItemId:
 
 
 class TestResponsesSSEFromRepairedResponseBody:
+    def test_capped_body_keeps_incomplete_terminal_and_usage(self):
+        body = {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "usage": {"output_tokens": 8},
+            "output": [],
+        }
+        chunks = _run(_collect_agen(sse_mod._responses_sse_from_repaired_response_body(body)))
+        header, data = chunks[0].strip().splitlines()
+        assert header == "event: response.incomplete"
+        event = json.loads(data.removeprefix("data: "))
+        assert event["type"] == "response.incomplete"
+        assert event["response"] == body
+
     def test_message_item_event_order(self):
         body = {"output": [{"type": "message", "id": "msg_1", "content": []}]}
         chunks = _run(_collect_agen(sse_mod._responses_sse_from_repaired_response_body(body)))
