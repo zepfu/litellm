@@ -477,24 +477,30 @@ class ChunkProcessor:
             cache_creation_input_tokens = usage_chunk.get("cache_creation_input_tokens")
         if "cache_read_input_tokens" in usage_chunk:
             cache_read_input_tokens = usage_chunk.get("cache_read_input_tokens")
-        if hasattr(usage_chunk, "completion_tokens_details"):
-            if isinstance(usage_chunk.completion_tokens_details, dict):
+        completion_tokens_details_value = (
+            usage_chunk.get("completion_tokens_details")
+            if isinstance(usage_chunk, dict)
+            else getattr(usage_chunk, "completion_tokens_details", None)
+        )
+        if completion_tokens_details_value is not None:
+            if isinstance(completion_tokens_details_value, dict):
                 completion_tokens_details = CompletionTokensDetails(
-                    **usage_chunk.completion_tokens_details
+                    **completion_tokens_details_value
                 )
-            elif isinstance(
-                usage_chunk.completion_tokens_details, CompletionTokensDetails
-            ):
-                completion_tokens_details = usage_chunk.completion_tokens_details
-        if hasattr(usage_chunk, "prompt_tokens_details"):
-            if isinstance(usage_chunk.prompt_tokens_details, dict):
+            elif isinstance(completion_tokens_details_value, CompletionTokensDetails):
+                completion_tokens_details = completion_tokens_details_value
+        prompt_tokens_details_value = (
+            usage_chunk.get("prompt_tokens_details")
+            if isinstance(usage_chunk, dict)
+            else getattr(usage_chunk, "prompt_tokens_details", None)
+        )
+        if prompt_tokens_details_value is not None:
+            if isinstance(prompt_tokens_details_value, dict):
                 prompt_tokens_details = PromptTokensDetailsWrapper(
-                    **usage_chunk.prompt_tokens_details
+                    **prompt_tokens_details_value
                 )
-            elif isinstance(
-                usage_chunk.prompt_tokens_details, PromptTokensDetailsWrapper
-            ):
-                prompt_tokens_details = usage_chunk.prompt_tokens_details
+            elif isinstance(prompt_tokens_details_value, PromptTokensDetailsWrapper):
+                prompt_tokens_details = prompt_tokens_details_value
 
         return {
             "prompt_tokens": prompt_tokens,
