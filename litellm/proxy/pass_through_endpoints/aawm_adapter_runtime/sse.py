@@ -951,7 +951,7 @@ async def _responses_sse_from_repaired_response_body(
             {"output_index": index, "item": item},
         )
     yield _emit(
-        "response.completed",
+        "response.incomplete" if response_body.get("status") == "incomplete" else "response.completed",
         {"response": response_body},
     )
     yield "data: [DONE]\n\n"
