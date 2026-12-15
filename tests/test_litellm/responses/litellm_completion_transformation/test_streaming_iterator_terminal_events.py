@@ -305,6 +305,33 @@ async def test_completion_streaming_iterator_length_emits_matching_incomplete_te
 
 
 @pytest.mark.asyncio
+async def test_interactions_receives_capped_text_and_terminal():
+    from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
+        LiteLLMResponsesInteractionsStreamingIterator,
+    )
+
+    model = "openrouter/qwen/qwen3.6-flash:none"
+    response_id = "chatcmpl-interactions-limit"
+    chunks = _pong_model_response_stream_chunks(response_id=response_id, model=model, finish_reason="length")
+    wrapper = _real_custom_stream_wrapper(
+        model=model,
+        completion_stream=ModelResponseListIterator(model_responses=chunks),
+        response_id=response_id,
+    )
+    stream = LiteLLMCompletionStreamingIterator(
+        model=model, litellm_custom_stream_wrapper=wrapper, request_input="PONG",
+        responses_api_request={}, custom_llm_provider="openrouter",
+    )
+    interactions = LiteLLMResponsesInteractionsStreamingIterator(
+        model=model, litellm_custom_stream_wrapper=stream, request_input="PONG", optional_params={},
+    )
+    events = [event async for event in interactions]
+    assert [event.event_type for event in events[-2:]] == ["content.stop", "interaction.complete"]
+    assert events[-1].status == "incomplete"
+    assert events[-1].outputs == [{"type": "text", "text": "PONG"}]
+
+
+@pytest.mark.asyncio
 async def test_completion_streaming_iterator_emits_terminal_when_transform_raises():
     """_emit_response_terminal_event may raise after response.created was sent.
 
