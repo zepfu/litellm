@@ -250,6 +250,66 @@ async def test_grok_build_harness_routes_json_headers_and_filters_litellm_auth(m
     assert call_kwargs["passthrough_logging_metadata"] == metadata
 
 
+@pytest.mark.parametrize(
+    ("arguments", "expected_arguments"),
+    [
+        (
+            '{\n  "path": "src/example.py",\n  "options": {"nested": true}\n}',
+            '{\n  "path": "src/example.py",\n  "options": {"nested": true}\n}',
+        ),
+        (
+            {"path": "src/example.py", "options": {"nested": True}},
+            '{"options": {"nested": true}, "path": "src/example.py"}',
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_grok_build_harness_preserves_typed_tool_history_for_grok_47_build_fast(
+    arguments, expected_arguments
+):
+    function_call_output = {
+        "type": "function_call_output",
+        "call_id": "call-xai-061",
+        "output": "file contents",
+    }
+    request_body = {
+        "model": "grok-4.7-build-fast",
+        "input": [
+            *(
+                {"type": "message", "role": "user", "content": f"message {index}"}
+                for index in range(6)
+            ),
+            {
+                "type": "function_call",
+                "call_id": "call-xai-061",
+                "name": "read_file",
+                "arguments": arguments,
+                "id": "item-xai-061",
+                "status": "completed",
+            },
+            function_call_output,
+        ],
+    }
+    harness = GrokBuildPassthroughHarness(model="grok-4.7-build-fast")
+
+    result, pass_through_mock, _, get_body_mock = await harness.invoke_route(
+        request_body=request_body,
+    )
+
+    assert result == {"ok": True}
+    get_body_mock.assert_awaited_once()
+    call_kwargs = pass_through_mock.await_args.kwargs
+    assert call_kwargs["raw_body_passthrough"] is False
+    prepared_body = call_kwargs["custom_body"]
+    assert prepared_body["input"][6] == {
+        "type": "function_call",
+        "call_id": "call-xai-061",
+        "name": "read_file",
+        "arguments": expected_arguments,
+    }
+    assert prepared_body["input"][7] == function_call_output
+
+
 @pytest.mark.asyncio
 async def test_grok_build_harness_suppresses_privacy_retention_endpoint():
     """Privacy retention endpoint is intentionally suppressed (f2ceaacb56)."""

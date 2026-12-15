@@ -286,6 +286,7 @@ GROK_NATIVE_ROUTE_DESCRIPTORS: Mapping[str, XAIRouteDescriptor] = MappingProxyTy
             "grok-4.5",
             "grok-4.6",
             "grok-4.7",
+            "grok-4.7-build-fast",
         )
     }
 )

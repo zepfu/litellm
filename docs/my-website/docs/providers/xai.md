@@ -366,8 +366,8 @@ Grok Build, and unprofiled future models do not inherit the native policy.
 Malformed native output remains request-local and does not create a durable
 candidate cooldown.
 
-Native `xai/grok-4.6` and `xai/grok-4.7` also declare
-`native_responses_tool_history`. Their native
+Native `xai/grok-4.6`, `xai/grok-4.7`, and `xai/grok-4.7-build-fast`
+also declare `native_responses_tool_history`. Their native
 OIDC request projection preserves typed `function_call` and
 `function_call_output` pairs, their order, names, and `call_id` correlation.
 Arguments remain JSON strings; object arguments and outputs are serialized
