@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Optional
@@ -1105,6 +1106,51 @@ def _omit_subscription_rejected_tools(tools: list[Any]) -> list[Any]:
     return kept
 
 
+_CODEX_APP_PLUGIN_DESCRIPTION_SUFFIX = re.compile(
+    r" This tool is part of plugin `[^`]+`\.$"
+)
+
+
+def _normalize_codex_app_plugin_descriptions(tools: list[Any]) -> list[Any]:
+    """Keep Codex app tool descriptions stable across plugin discovery."""
+
+    normalized: list[Any] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            normalized.append(tool)
+            continue
+        if (
+            tool.get("type") == "namespace"
+            and isinstance(tool.get("name"), str)
+            and tool["name"].startswith("mcp__codex_apps__")
+            and isinstance(tool.get("tools"), list)
+        ):
+            updated_tools = []
+            for nested in tool["tools"]:
+                description = (
+                    nested.get("description")
+                    if isinstance(nested, dict) and nested.get("type") == "function"
+                    else None
+                )
+                updated_tool = nested
+                if isinstance(description, str):
+                    normalized_description = description.strip()
+                    match = _CODEX_APP_PLUGIN_DESCRIPTION_SUFFIX.search(
+                        normalized_description
+                    )
+                    if match:
+                        normalized_description = normalized_description[: match.start()]
+                    if normalized_description and not normalized_description.endswith(
+                        (".", "!", "?")
+                    ):
+                        normalized_description += "."
+                    updated_tool = {**nested, "description": normalized_description}
+                updated_tools.append(updated_tool)
+            tool = {**tool, "tools": updated_tools}
+        normalized.append(tool)
+    return normalized
+
+
 def _prepare_codex_muse_code_request_body(
     request: Request,
     request_body: bytes,
@@ -1125,15 +1171,16 @@ def _prepare_codex_muse_code_request_body(
     rewritten, _adapted_custom_tools = (
         _adapt_codex_custom_tools_to_functions_from_request_body(rewritten)
     )
-    changed = rewritten != parsed_body
     tools = rewritten.get("tools")
+    changed = rewritten != parsed_body
     if isinstance(tools, list):
+        tools = _normalize_codex_app_plugin_descriptions(tools)
         rewritten_tools = _rename_apply_patch_for_muse(
             _omit_subscription_rejected_tools(
                 _rewrite_muse_code_tool_schema(tools)
             )
         )
-        if rewritten_tools != tools:
+        if rewritten_tools != rewritten["tools"]:
             rewritten["tools"] = rewritten_tools
             changed = True
     tool_choice = rewritten.get("tool_choice")

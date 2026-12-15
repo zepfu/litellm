@@ -347,6 +347,11 @@ Leave that variable unset on `litellm-dev` and production. When unset,
   its optional numeric `limit` is nullable and required in the Meta request.
   Codex treats `null` as the default limit, and `tool_search_call` /
   `tool_search_output` items stay in continuation input.
+  For Codex app namespace members, LiteLLM trims description whitespace,
+  removes only a trailing generated `This tool is part of plugin ...` label,
+  and adds the same final period as the stock client. Delayed plugin discovery
+  therefore leaves the outbound tool prefix unchanged. Genuine descriptions,
+  schemas, and tool identities remain intact.
 - Approvals are local Muse/MSP, not Meta HTTP.
 - The Harness v2 Spark 1.3 contributor smoke test uses
   `scripts/harnessv2/config/overlays/codex_muse_spark_contributor.yaml`.

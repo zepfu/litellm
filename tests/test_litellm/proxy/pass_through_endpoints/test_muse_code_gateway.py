@@ -1686,6 +1686,96 @@ async def test_codex_muse_omits_tools_meta_subscription_rejects(
 
 
 @pytest.mark.asyncio
+async def test_codex_muse_normalizes_generated_app_plugin_descriptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parameters = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    }
+    app_tools = {
+        "type": "namespace",
+        "name": "mcp__codex_apps__github",
+        "description": "GitHub operations.",
+        "tools": [
+            {
+                "type": "function",
+                "name": "create_issue",
+                "description": "Create an issue at https://github.com/o-an-issue",
+                "parameters": parameters,
+            },
+            {
+                "type": "function",
+                "name": "create_page",
+                "description": "Create a page. Approval required before external changes. ",
+                "parameters": parameters,
+            },
+        ],
+    }
+    custom_tool = {
+        "type": "function",
+        "name": "custom_search",
+        "description": " Custom search. This tool is part of plugin `Custom`.",
+        "parameters": parameters,
+    }
+    forwarded_bodies = []
+    for labeled in (False, True):
+        body = {
+            "model": "muse-spark-1.3-contributor",
+            "input": "Reply exactly pong.",
+            "stream": False,
+            "tools": [json.loads(json.dumps(app_tools)), custom_tool],
+        }
+        if labeled:
+            descriptions = [
+                "Create an issue at https://github.com/o-an-issue. This tool is part of plugin `GitHub`.",
+                "Create a page. Approval required before external changes. This tool is part of plugin `GitHub`.",
+            ]
+            for tool, description in zip(body["tools"][0]["tools"], descriptions, strict=True):
+                tool["description"] = description
+        original_body = json.loads(json.dumps(body))
+        requests = _set_upstream(
+            monkeypatch,
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "id": "resp_meta_app_tools",
+                    "model": "muse-spark-1.3-contributor",
+                },
+                headers={"content-type": "application/json"},
+                request=request,
+            ),
+        )
+        monkeypatch.setattr(
+            muse_code_gateway,
+            "load_muse_code_server_bearer",
+            lambda: "muse-host-bearer",
+        )
+        request = _codex_responses_request(body)
+
+        response = await muse_code_gateway.proxy_muse_code_responses_candidate(request, body)
+
+        assert response.status_code == 200
+        assert len(requests) == 1
+        forwarded_bodies.append(json.loads(requests[0].content))
+        assert body == original_body
+
+    assert forwarded_bodies[0]["tools"] == forwarded_bodies[1]["tools"]
+    assert forwarded_bodies[0]["tools"][0]["tools"] == [
+        {
+            **app_tools["tools"][0],
+            "description": "Create an issue at https://github.com/o-an-issue.",
+        },
+        {
+            **app_tools["tools"][1],
+            "description": "Create a page. Approval required before external changes.",
+        },
+    ]
+    assert forwarded_bodies[0]["tools"][1] == custom_tool
+
+
+@pytest.mark.asyncio
 async def test_codex_muse_stream_records_function_call_usage(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
