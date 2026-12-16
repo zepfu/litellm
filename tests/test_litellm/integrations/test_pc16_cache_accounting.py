@@ -1413,3 +1413,99 @@ def test_preflight_false_is_unsent_and_a_missing_flag_is_not() -> None:
     assert text_unsent["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
     assert text_unsent["input_tokens"] == 0
     assert text_unsent.get("response_cost_usd") in (None, 0, 0.0)
+
+
+def _cause_kwargs(call_id: str, *, exception: BaseException | None = None) -> dict:
+    logging = _logged_send(_send_body())
+    kwargs = {
+        "litellm_call_id": call_id,
+        "user_api_key_dict": SimpleNamespace(token="hashed-proxy-token"),
+        "litellm_logging_obj": logging,
+        "additional_args": logging.model_call_details["additional_args"],
+        "standard_logging_object": {
+            "metadata": {},
+            "request_tags": [],
+            "error_information": {
+                "error_code": "caller-forged-logging-code",
+                "error_message": "logging body must-not-store-cause-body",
+            },
+        },
+    }
+    if exception is not None:
+        kwargs["exception"] = exception
+    return kwargs
+
+
+def test_caller_cause_is_absent_and_parsed_provider_code_stays_bounded() -> None:
+    import json
+
+    caller_body = 'caller body {"prompt":"secret-cause-text"} authorization: Bearer leaked-cause'
+    caller_code = "caller_forged_code"
+    forged = attach_pc16_generation_evidence(
+        metadata={
+            "session_id": "cause-session",
+            "logical_call_id": "call-forged",
+            "provider_reported_cause": caller_code,
+        },
+        kwargs=_cause_kwargs("call-forged"),
+        usage={"input_tokens": 4, "cache_read_input_tokens": 0},
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+    assert forged is not None
+    forged_attempt = forged["bounded_attempt"]
+    assert "provider_reported_cause" not in forged_attempt
+    assert forged["comparison"].get("provider_reported_cause") is None
+    assert caller_code not in json.dumps(forged)
+
+    class ProviderFailure(Exception):
+        def __init__(self, code: object, status_code: int | None = None) -> None:
+            super().__init__(caller_body)
+            self.code = code
+            self.status_code = status_code
+
+    parsed = attach_pc16_generation_evidence(
+        metadata={
+            "session_id": "cause-session",
+            "logical_call_id": "call-parsed",
+            "provider_reported_cause": caller_body,
+        },
+        kwargs=_cause_kwargs("call-parsed", exception=ProviderFailure("rate_limit_exceeded", 429)),
+        usage={"input_tokens": 4, "cache_read_input_tokens": 0},
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+    assert parsed is not None
+    assert parsed["bounded_attempt"]["provider_reported_cause"] == "rate_limit_exceeded"
+    assert parsed["comparison"]["provider_reported_cause"] == "rate_limit_exceeded"
+    rendered = json.dumps(parsed)
+    assert caller_body not in rendered
+    assert "secret-cause-text" not in rendered
+    assert "leaked-cause" not in rendered
+    assert "caller-forged-logging-code" not in rendered
+    assert "must-not-store-cause-body" not in rendered
+
+    dumped = attach_pc16_generation_evidence(
+        metadata={
+            "session_id": "cause-session",
+            "logical_call_id": "call-dumped",
+            "provider_reported_cause": caller_code,
+        },
+        kwargs=_cause_kwargs(
+            "call-dumped",
+            exception=ProviderFailure("x-request-id: abc\nset-cookie: dumped-cause-header", 503),
+        ),
+        usage={"input_tokens": 4, "cache_read_input_tokens": 0},
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+    assert dumped is not None
+    assert dumped["bounded_attempt"]["provider_reported_cause"] == "503"
+    assert dumped["comparison"]["provider_reported_cause"] == "503"
+    dumped_text = json.dumps(dumped)
+    assert "dumped-cause-header" not in dumped_text
+    assert caller_code not in dumped_text
+    assert caller_body not in dumped_text

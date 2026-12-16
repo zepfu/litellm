@@ -89,6 +89,9 @@ _FINGERPRINT_RETAINED_BOUND = 40
 _PC16_SESSION_HEADER_VALUE_BOUND = 512
 _PC16_SESSION_HEADER_COUNT_BOUND = 32
 _PC16_SESSION_HEADER_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+# A provider code is a short token or an HTTP status. Bodies and header
+# dumps do not match. Caller metadata is not a source.
+_PC16_CAUSE_CODE_RE = re.compile(r"(?:[1-5][0-9]{2}|[A-Za-z][A-Za-z0-9_-]{0,31})\Z")
 _PC16_EXCLUDED_HEADER_NAMES = frozenset(
     {
         "authorization",
@@ -1947,6 +1950,57 @@ def _dispatch_marks(bounded: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bounded_cause_code(value: Any) -> str | None:
+    """Return a short provider code. Free text, bodies, and header dumps are not one."""
+
+    if isinstance(value, bool) or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.casefold() in {"none", "null"}:
+        return None
+    if _PC16_CAUSE_CODE_RE.fullmatch(text) is None:
+        return None
+    return text
+
+
+def _status_cause_code(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 100 <= value <= 599:
+        return str(value)
+    return None
+
+
+def _parsed_exception_cause(exc: Any) -> str | None:
+    """Use a code the server already took from the provider exception.
+
+    The message, body, and headers are not a cause. A dict or string is
+    caller-mergeable and is not this exception.
+    """
+
+    if exc is None or isinstance(exc, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+        return None
+    code = getattr(exc, "code", None)
+    bounded = _bounded_cause_code(code)
+    if bounded is None:
+        bounded = _status_cause_code(code)
+    if bounded is not None:
+        return bounded
+    return _status_cause_code(getattr(exc, "status_code", None))
+
+
+def _server_parsed_provider_cause(kwargs: Any) -> str | None:
+    """Cause parsed onto the provider exception. Metadata is not read."""
+
+    if not isinstance(kwargs, Mapping):
+        return None
+    for key in ("exception", "original_exception"):
+        cause = _parsed_exception_cause(kwargs.get(key))
+        if cause is not None:
+            return cause
+    return None
+
+
 def _stored_bounded_attempt(bounded: dict[str, Any]) -> dict[str, Any] | None:
     """Copy one bounded attempt into durable evidence without registry markers."""
 
@@ -1955,6 +2009,13 @@ def _stored_bounded_attempt(bounded: dict[str, Any]) -> dict[str, Any] | None:
         return None
     for key in _PC16_REGISTRY_ONLY_KEYS:
         stored.pop(key, None)
+    # A caller string must not survive here. Only a code that is already
+    # bounded stays; anything else leaves the cause unknown.
+    cause = _bounded_cause_code(stored.get("provider_reported_cause"))
+    if cause is None:
+        stored.pop("provider_reported_cause", None)
+    else:
+        stored["provider_reported_cause"] = cause
     return stored
 
 
@@ -2020,9 +2081,9 @@ def _shipped_comparison(
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None, empty_dispatch
     bounded["final_wire"] = True
     _retain_ingress_session_header_digest(bounded, session_header_inputs)
-    cause = metadata.get("provider_reported_cause") if isinstance(metadata, Mapping) else None
-    if isinstance(cause, str) and cause.strip():
-        bounded["provider_reported_cause"] = cause.strip()
+    cause = _server_parsed_provider_cause(kwargs)
+    if cause is not None:
+        bounded["provider_reported_cause"] = cause
     if not _scope_ready(bounded):
         return _named_unavailable(build, attempt_id, "scope_mismatch"), None, empty_dispatch
     account_digest = bounded.get("account_scope_digest")
