@@ -226,17 +226,21 @@ Nous Solar Mini 4.5 (150), OpenRouter (130), then Alibaba Token Plan
 `alibaba_token_plan/deepseek-v4.1-flash` (100, `22:00-08:00 UTC+8`).
 These candidates have no configured reasoning-effort override.
 
-Alibaba candidates in `basic-other`, `work-other`, `expert-other`, and
+Alibaba candidates in `basic-other`, `expert-other`, and
 `auto-review-other` are gated
 by `start_time: "22:00:00"`, `end_time: "08:00:00"`,
 `utc_offset: "+08:00"`. The Z.AI Flash candidates in `basic-other` and
-`auto-review-other`, and the direct Z.AI GLM-5.4 candidate in `work-other`,
-use `start_time: "14:00:00"`, `end_time: "18:00:00"`,
+`auto-review-other` use `start_time: "14:00:00"`, `end_time: "18:00:00"`,
 `utc_offset: "+08:00"`, Monday through Friday, with `exclude: true`.
-That window is the weekday peak that is not eligible. Weekends and all other
-times remain eligible. The positive window includes `14:00` and excludes
-`18:00`. The Alibaba window includes `22:00` and excludes `08:00`. Direct
-`sota-zai` and `sota-deepseek` requests are eligible all day.
+`work-other` keeps `alias_reference: sota-zai` at priority 120 with that
+same parent exclusion. Its optional `provider_schedules` entry for
+`alibaba_token_plan` adds `23:00-09:00 UTC+8` only while that reference
+expands. The parent window is the weekday peak that is not eligible.
+Weekends and all other times remain eligible for the Z.AI leaf. The positive
+window includes `14:00` and excludes `18:00`. The Alibaba provider window
+includes `23:00` and excludes `09:00`. Direct `sota-zai` and `sota-deepseek`
+requests are eligible all day, and their cooldown identity stays on the
+owning alias.
 
 `sota-xai` follows native xAI/OIDC (`xai/grok-4.7`, priority 100), then
 managed xAI/OAuth (`oa_xai/grok-4.7`, priority 90). Cursor Grok stays on
@@ -468,16 +472,15 @@ The `work` alias is compiled from `work.yaml`. Candidate order is:
 It is a valid exact-name route, a valid `alias_reference` target, and an
 Ohmypi orchestration child.
 
-Its candidates are direct Z.AI Coding Plan `zai_coding_plan/glm-5.4`
-(priority 120, `reasoning_effort: max`, excluded Monday–Friday
-`14:00-18:00 UTC+8`), direct Alibaba Token Plan `alibaba_token_plan/glm-5.4`
-(priority 115, `reasoning_effort: max`, scheduled for the prior effective
-daily half-open window `23:00-09:00 UTC+8`), `alias_reference: sota-deepseek`
-(priority 110, scheduled for the daily half-open window `22:00-08:00 UTC+8`),
-`alias_reference: sota-moonshot`
+Its candidates are four references: `alias_reference: sota-zai`
+(priority 120, excluded Monday–Friday `14:00-18:00 UTC+8`, with an extra
+`alibaba_token_plan` provider schedule of `23:00-09:00 UTC+8`),
+`alias_reference: sota-deepseek` (priority 110, scheduled for the daily
+half-open window `22:00-08:00 UTC+8`), `alias_reference: sota-moonshot`
 (priority 90), and `alias_reference: sota-xai` (priority 80).
-The split keeps the nested Alibaba GLM-5.4 leaf available on its prior
-schedule when the Z.AI leaf is excluded. Direct `sota-zai` remains always
+Both GLM leaves stay owned by `sota-zai`. The provider schedule filters only
+the Alibaba leaf during expansion and does not change the parent exclusion,
+leaf order, or direct `sota-zai` selection. Direct `sota-zai` remains always
 selectable and is unchanged.
 `sota-xai` currently expands in this order: native xAI/OIDC `xai/grok-4.7`,
 then managed xAI/OAuth `oa_xai/grok-4.7`. Cursor Grok remains on
@@ -600,6 +603,14 @@ unrestricted by these gates.
 
 The schedule gate applies only to new affinity. Existing session owners are
 still found through `include_out_of_schedule` membership.
+
+An alias reference may also declare `provider_schedules`. Each entry names a
+registered provider and a schedule window. During expansion, that window is an
+extra gate on children of that provider. It does not replace the reference
+schedule, rewrite the target alias, change candidate order, or change cooldown
+identity. A provider without an entry keeps only its own gates. The same
+provider cannot appear twice on one reference. `include_out_of_schedule`
+preserves children that fail only this extra gate.
 
 The provider-native credential boundary applies: Opus uses
 `anthropic_messages` on both ingress projections and must egress exclusively

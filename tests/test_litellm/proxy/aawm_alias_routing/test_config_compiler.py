@@ -510,7 +510,6 @@ def test_canonical_zai_candidates_exclude_weekday_peak_at_fixed_utc_plus_8() -> 
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
     restricted_aliases = (
         "basic-other",
-        "work-other",
         "auto-review-other",
     )
 
@@ -528,6 +527,22 @@ def test_canonical_zai_candidates_exclude_weekday_peak_at_fixed_utc_plus_8() -> 
         assert candidate.schedule.timezone is None
         assert candidate.schedule.weekdays == (0, 1, 2, 3, 4)
         assert candidate.schedule.exclude is True
+
+    work_zai = next(
+        candidate
+        for candidate in snapshot.aliases["work-other"].candidates
+        if isinstance(candidate, AliasReference) and candidate.alias_name == "sota-zai"
+    )
+    assert work_zai.schedule is not None
+    assert work_zai.schedule.kind == "daily"
+    assert work_zai.schedule.start_time.isoformat() == "14:00:00"
+    assert work_zai.schedule.end_time.isoformat() == "18:00:00"
+    assert work_zai.schedule.utc_offset == dt.timedelta(hours=8)
+    assert work_zai.schedule.weekdays == (0, 1, 2, 3, 4)
+    assert work_zai.schedule.exclude is True
+    assert [(gate.provider, gate.schedule.start_time.isoformat(), gate.schedule.end_time.isoformat()) for gate in work_zai.provider_schedules] == [
+        ("alibaba_token_plan", "23:00:00", "09:00:00"),
+    ]
 
     sota_zai_candidate = snapshot.aliases["sota-zai"].candidates[0]
     assert sota_zai_candidate.provider == "zai_coding_plan"
@@ -596,6 +611,50 @@ aliases:
     assert snapshot_equivalent.config_hash == snapshot_scheduled.config_hash
 
 
+def test_provider_schedule_gate_compiles_on_alias_reference_and_changes_hash() -> None:
+    """An extra provider window is reference-scoped and part of the semantic digest."""
+    plain = """
+defaults: {}
+aliases:
+  - name: parent
+    candidates:
+      - alias_reference: child
+        priority: 120
+  - name: child
+    candidates:
+      - provider: zai_coding_plan
+        model: zai_coding_plan/glm-5.4
+        route_family: codex_zai_coding_plan_chat_completions_adapter
+        priority: 110
+      - provider: alibaba_token_plan
+        model: alibaba_token_plan/glm-5.4
+        route_family: codex_alibaba_token_plan_chat_completions_adapter
+        priority: 100
+"""
+    gated = plain.replace(
+        "priority: 120\n",
+        """priority: 120
+        provider_schedules:
+          - provider: alibaba_token_plan
+            schedule:
+              start_time: "23:00:00"
+              end_time: "09:00:00"
+              utc_offset: "+08:00"
+""",
+    )
+    snapshot_plain = compiler.compile_yaml(plain)
+    snapshot_gated = compiler.compile_yaml(gated)
+    reference = snapshot_gated.aliases["parent"].candidates[0]
+    assert isinstance(reference, AliasReference)
+    assert len(reference.provider_schedules) == 1
+    gate = reference.provider_schedules[0]
+    assert gate.provider == "alibaba_token_plan"
+    assert gate.schedule.start_time.isoformat() == "23:00:00"
+    assert gate.schedule.end_time.isoformat() == "09:00:00"
+    assert snapshot_plain.config_hash != snapshot_gated.config_hash
+    assert all(entry.schedule is None for entry in snapshot_gated.aliases["child"].candidates)
+
+
 def test_canonical_work_other_compiles_scheduled_deepseek_without_alibaba() -> None:
     """Work orders scheduled Z.AI and DeepSeek before Moonshot and xAI."""
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
@@ -604,15 +663,10 @@ def test_canonical_work_other_compiles_scheduled_deepseek_without_alibaba() -> N
     )
 
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
-    zai, alibaba, deepseek, moonshot, xai = snapshot.aliases["work-other"].candidates
-    assert isinstance(zai, RoutingCandidate)
-    assert isinstance(alibaba, RoutingCandidate)
-    assert isinstance(deepseek, AliasReference)
-    assert [(entry.provider, entry.model, entry.priority) for entry in (zai, alibaba)] == [
-        ("zai_coding_plan", "zai_coding_plan/glm-5.4", 120),
-        ("alibaba_token_plan", "alibaba_token_plan/glm-5.4", 115),
-    ]
-    assert [(entry.alias_name, entry.priority) for entry in (deepseek, moonshot, xai)] == [
+    zai, deepseek, moonshot, xai = snapshot.aliases["work-other"].candidates
+    assert all(isinstance(entry, AliasReference) for entry in (zai, deepseek, moonshot, xai))
+    assert [(entry.alias_name, entry.priority) for entry in (zai, deepseek, moonshot, xai)] == [
+        ("sota-zai", 120),
         ("sota-deepseek", 110),
         ("sota-moonshot", 90),
         ("sota-xai", 80),
@@ -622,17 +676,21 @@ def test_canonical_work_other_compiles_scheduled_deepseek_without_alibaba() -> N
     assert zai.schedule.start_time.isoformat() == "14:00:00"
     assert zai.schedule.end_time.isoformat() == "18:00:00"
     assert zai.schedule.exclude is True
-    assert alibaba.schedule is not None
-    assert alibaba.schedule.kind == "daily"
-    assert alibaba.schedule.start_time.isoformat() == "23:00:00"
-    assert alibaba.schedule.end_time.isoformat() == "09:00:00"
-    assert alibaba.schedule.exclude is False
+    assert [(gate.provider, gate.schedule.start_time.isoformat(), gate.schedule.end_time.isoformat(), gate.schedule.exclude) for gate in zai.provider_schedules] == [
+        ("alibaba_token_plan", "23:00:00", "09:00:00", False),
+    ]
     assert deepseek.schedule is not None
     assert deepseek.schedule.kind == "daily"
     assert deepseek.schedule.start_time.isoformat() == "22:00:00"
     assert deepseek.schedule.end_time.isoformat() == "08:00:00"
+    assert deepseek.provider_schedules == ()
     owner = snapshot.aliases["sota-deepseek"].candidates[0]
     assert owner.schedule is None
+    zai_owner = snapshot.aliases["sota-zai"].candidates
+    assert [(entry.provider, entry.model, entry.priority, entry.schedule) for entry in zai_owner] == [
+        ("zai_coding_plan", "zai_coding_plan/glm-5.4", 110, None),
+        ("alibaba_token_plan", "alibaba_token_plan/glm-5.4", 100, None),
+    ]
 
 
 def test_canonical_work_compiles_current_graph() -> None:

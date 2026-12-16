@@ -33,6 +33,7 @@ from .config_snapshot import (
     DispatchRule,
     DispatchSnapshot,
     ErrorRule,
+    ProviderScheduleGate,
     RoutingAlias,
     RoutingCandidate,
     RoutingSnapshot,
@@ -704,6 +705,32 @@ def _compile_candidate(candidate: schema.CandidateConfig, weight: float) -> Rout
     )
 
 
+def _compile_provider_schedules(
+    gates: tuple[schema.ProviderScheduleGateConfig, ...],
+) -> tuple[ProviderScheduleGate, ...]:
+    compiled: list[ProviderScheduleGate] = []
+    for gate in gates:
+        schedule = _compile_schedule(gate.schedule)
+        if schedule is None:
+            raise ConfigCompileError(
+                f"provider schedule {gate.provider!r} requires a schedule window"
+            )
+        compiled.append(ProviderScheduleGate(provider=gate.provider, schedule=schedule))
+    return tuple(compiled)
+
+
+def _canonical_provider_schedule_repr(
+    gates: tuple[ProviderScheduleGate, ...],
+) -> list[dict[str, object]]:
+    return [
+        {
+            "provider": gate.provider,
+            "schedule": _canonical_schedule_repr(gate.schedule),
+        }
+        for gate in gates
+    ]
+
+
 def _compile_alias_reference(
     alias_ref: schema.AliasReferenceCandidateConfig,
     *,
@@ -719,6 +746,7 @@ def _compile_alias_reference(
         tui_attached=alias_ref.tui_attached,
         tui_excluded=alias_ref.tui_excluded,
         schedule=_compile_schedule(alias_ref.schedule),
+        provider_schedules=_compile_provider_schedules(alias_ref.provider_schedules),
     )
 
 
@@ -803,17 +831,20 @@ def _canonical_snapshot_repr(aliases: dict[str, RoutingAlias]) -> str:
         canonical_candidates: list[dict[str, object]] = []
         for entry in alias.candidates:
             if isinstance(entry, AliasReference):
-                canonical_candidates.append(
-                    {
-                        "type": "alias_reference",
-                        "alias_name": entry.alias_name,
-                        "priority": entry.priority,
-                        "schedule": _canonical_schedule_repr(entry.schedule),
-                        "tui_attached": entry.tui_attached,
-                        "tui_excluded": entry.tui_excluded,
-                        "weight": entry.weight,
-                    }
-                )
+                reference_repr: dict[str, object] = {
+                    "type": "alias_reference",
+                    "alias_name": entry.alias_name,
+                    "priority": entry.priority,
+                    "schedule": _canonical_schedule_repr(entry.schedule),
+                    "tui_attached": entry.tui_attached,
+                    "tui_excluded": entry.tui_excluded,
+                    "weight": entry.weight,
+                }
+                if entry.provider_schedules:
+                    reference_repr["provider_schedules"] = _canonical_provider_schedule_repr(
+                        entry.provider_schedules
+                    )
+                canonical_candidates.append(reference_repr)
             else:  # RoutingCandidate
                 canonical_candidates.append(
                     {

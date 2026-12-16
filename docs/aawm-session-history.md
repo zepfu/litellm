@@ -2081,9 +2081,10 @@ last-resort leaf on the same alias.
 eligible during `22:00-08:00 UTC+8`.
 
 `work` first references `work-other`, then falls back to high-effort
-`gpt-6-luna`. The helper orders direct Z.AI GLM-5.4 (excluded Monday–Friday
-`14:00-18:00 UTC+8`), direct Alibaba GLM-5.4 (`23:00-09:00 UTC+8`),
-`sota-deepseek` (`22:00-08:00 UTC+8`), `sota-moonshot`, and `sota-xai`. `expert` references `expert-other` before the final
+`gpt-6-luna`. The helper orders `sota-zai` (priority 120, excluded
+Monday–Friday `14:00-18:00 UTC+8`, with Alibaba limited to
+`23:00-09:00 UTC+8` by a provider schedule), `sota-deepseek`
+(`22:00-08:00 UTC+8`), `sota-moonshot`, and `sota-xai`. `expert` references `expert-other` before the final
 OpenAI/Codex `gpt-6.1-terra` fallback. `expert-other` admits Alibaba Qwen Max
 during the same window, then uses Cursor Grok and native xAI.
 

@@ -45,6 +45,14 @@ class ErrorRule:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderScheduleGate:
+    """Extra schedule applied to one provider while expanding a reference."""
+
+    provider: str
+    schedule: ScheduleWindow
+
+
+@dataclass(frozen=True, slots=True)
 class AliasReference:
     """Reference to another alias as a weighted branch (CFG-009)."""
 
@@ -54,6 +62,7 @@ class AliasReference:
     tui_attached: Optional[str] = None
     tui_excluded: Optional[str] = None
     schedule: Optional[ScheduleWindow] = None
+    provider_schedules: tuple[ProviderScheduleGate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -394,6 +394,20 @@ class ErrorRuleConfig(BaseModel):
     cools: bool = True
 
 
+class ProviderScheduleGateConfig(BaseModel):
+    """Optional extra schedule applied to one provider while expanding a reference."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str
+    schedule: ScheduleWindowConfig
+
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, value: str) -> str:
+        return _require_registered_provider(value)
+
+
 class AliasReferenceCandidateConfig(BaseModel):
     """Reference to another alias as a weighted branch (CFG-009).
 
@@ -409,6 +423,22 @@ class AliasReferenceCandidateConfig(BaseModel):
     tui_attached: Optional[str] = None
     tui_excluded: Optional[str] = None
     schedule: Optional[ScheduleWindowConfig] = None
+    provider_schedules: tuple[ProviderScheduleGateConfig, ...] = ()
+
+    @field_validator("provider_schedules")
+    @classmethod
+    def _require_unique_provider_schedules(
+        cls,
+        value: tuple[ProviderScheduleGateConfig, ...],
+    ) -> tuple[ProviderScheduleGateConfig, ...]:
+        seen: set[str] = set()
+        for gate in value:
+            if gate.provider in seen:
+                raise ValueError(
+                    f"duplicate provider schedule {gate.provider!r} on one alias reference"
+                )
+            seen.add(gate.provider)
+        return value
 
     @field_validator("weight")
     @classmethod

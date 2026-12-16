@@ -584,6 +584,17 @@ def _snapshot_cooldown_identity_tag(
     )
 
 
+def _provider_schedule_gate_for_child(
+    entry: _AliasReference,
+    child: Mapping[str, Any],
+) -> Optional[_ScheduleWindow]:
+    provider = child.get("provider")
+    for gate in entry.provider_schedules:
+        if gate.provider == provider:
+            return gate.schedule
+    return None
+
+
 def _append_snapshot_alias_reference_candidates(
     resolved: list[dict[str, Any]],
     children: Sequence[dict[str, Any]],
@@ -591,8 +602,17 @@ def _append_snapshot_alias_reference_candidates(
     entry: _AliasReference,
     alias_name: str,
     distribution_strategy: Optional[str],
+    now_utc: datetime,
+    include_out_of_schedule: bool,
 ) -> None:
     for child in children:
+        provider_schedule = _provider_schedule_gate_for_child(entry, child)
+        if (
+            provider_schedule is not None
+            and not include_out_of_schedule
+            and not _is_schedule_window_active(provider_schedule, now_utc=now_utc)
+        ):
+            continue
         if len(resolved) >= _MAX_ALIAS_EXPANDED_CANDIDATES:
             _raise_snapshot_expanded_candidates(len(resolved) + 1)
         shaped = dict(child)
@@ -687,6 +707,8 @@ def _resolve_snapshot_alias_candidates(
                 entry=entry,
                 alias_name=alias.name,
                 distribution_strategy=alias.distribution_strategy,
+                now_utc=now_utc,
+                include_out_of_schedule=include_out_of_schedule,
             )
             continue
 

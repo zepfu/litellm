@@ -14,6 +14,7 @@ from html import escape
 
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_snapshot import (
     AliasReference,
+    ProviderScheduleGate,
     RoutingAlias,
     RoutingCandidate,
     RoutingSnapshot,
@@ -44,6 +45,7 @@ class _ReportRow:
     anthropic_route_family: str | None = None
     reasoning_effort: str | None = None
     schedule: ScheduleWindow | None = None
+    provider_schedules: tuple[ProviderScheduleGate, ...] = ()
 
     @property
     def label(self) -> str:
@@ -107,6 +109,7 @@ def _configured_rows(
                 target_alias=entry.alias_name,
                 target_exists=entry.alias_name in snapshot.aliases,
                 schedule=entry.schedule,
+                provider_schedules=entry.provider_schedules,
             )
         )
     return tuple(rows)
@@ -143,6 +146,11 @@ def _entry_restrictions(entry: RoutingCandidate | AliasReference) -> tuple[str, 
         restrictions.append(f"client excluded: {entry.tui_excluded}")
     if entry.schedule is not None:
         restrictions.append(f"schedule gate: {_schedule_label(entry.schedule)}")
+    if isinstance(entry, AliasReference):
+        for gate in entry.provider_schedules:
+            restrictions.append(
+                f"provider schedule gate: {gate.provider}: {_schedule_label(gate.schedule)}"
+            )
     return tuple(restrictions)
 
 
@@ -274,6 +282,11 @@ def _row_item(snapshot: RoutingSnapshot, row: _ReportRow, index: int) -> str:
         details.append(f"<div><dt>Reasoning effort</dt><dd>{escape(row.reasoning_effort)}</dd></div>")
     if row.schedule is not None:
         details.append(f"<div><dt>Schedule</dt><dd>{escape(_schedule_label(row.schedule))}</dd></div>")
+    for gate in row.provider_schedules:
+        details.append(
+            "<div><dt>Provider schedule</dt><dd>"
+            f"{escape(gate.provider)}: {escape(_schedule_label(gate.schedule))}</dd></div>"
+        )
     return (
         f"<li><article><h4>{index}. {target}</h4>"
         f"<dl><div><dt>Kind</dt><dd>{escape(kind)}</dd></div>"

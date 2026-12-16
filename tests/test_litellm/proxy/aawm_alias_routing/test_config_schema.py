@@ -362,6 +362,66 @@ def test_daily_schedule_requires_offset_and_rejects_mixed_forms() -> None:
     assert excluded.schedule.weekdays == (0, 4)
 
 
+def test_alias_reference_accepts_one_schedule_per_provider() -> None:
+    reference = schema.AliasReferenceCandidateConfig.model_validate(
+        {
+            "alias_reference": "sota-zai",
+            "priority": 120,
+            "provider_schedules": [
+                {
+                    "provider": "alibaba_token_plan",
+                    "schedule": {
+                        "start_time": "23:00:00",
+                        "end_time": "09:00:00",
+                        "utc_offset": "+08:00",
+                    },
+                }
+            ],
+        }
+    )
+    assert reference.provider_schedules[0].provider == "alibaba_token_plan"
+    with pytest.raises(ValidationError, match="duplicate provider schedule"):
+        schema.AliasReferenceCandidateConfig.model_validate(
+            {
+                "alias_reference": "sota-zai",
+                "provider_schedules": [
+                    {
+                        "provider": "alibaba_token_plan",
+                        "schedule": {
+                            "start_time": "23:00:00",
+                            "end_time": "09:00:00",
+                            "utc_offset": "+08:00",
+                        },
+                    },
+                    {
+                        "provider": "alibaba_token_plan",
+                        "schedule": {
+                            "start_time": "22:00:00",
+                            "end_time": "08:00:00",
+                            "utc_offset": "+08:00",
+                        },
+                    },
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match="not a registered"):
+        schema.AliasReferenceCandidateConfig.model_validate(
+            {
+                "alias_reference": "sota-zai",
+                "provider_schedules": [
+                    {
+                        "provider": "not-a-provider",
+                        "schedule": {
+                            "start_time": "23:00:00",
+                            "end_time": "09:00:00",
+                            "utc_offset": "+08:00",
+                        },
+                    }
+                ],
+            }
+        )
+
+
 def test_inheritance_resolves() -> None:
     """Typed inheritance (defaults -> alias -> candidate) merges without duplicate-definition ambiguity."""
     document = schema.RoutingConfigDocument.model_validate(

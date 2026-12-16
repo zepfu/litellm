@@ -167,9 +167,13 @@ def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
 
         glm_open = dt.datetime(2026, 8, 19, 16, 0, tzinfo=dt.timezone.utc)
         glm_closed = dt.datetime(2026, 8, 19, 2, 0, tzinfo=dt.timezone.utc)
-        glm_tail = dt.datetime(2026, 8, 19, 0, 30, tzinfo=dt.timezone.utc)
+        glm_tail = dt.datetime(2026, 8, 19, 1, 30, tzinfo=dt.timezone.utc)
+        just_before_peak_end = dt.datetime(2026, 8, 19, 9, 59, 59, tzinfo=dt.timezone.utc)
+        just_before_alibaba_end = dt.datetime(2026, 8, 19, 0, 59, 59, tzinfo=dt.timezone.utc)
         assert "zai_coding_plan/glm-5.4" not in models("work-other", weekday_peak)
         assert "alibaba_token_plan/glm-5.4" not in models("work-other", weekday_peak)
+        assert "zai_coding_plan/glm-5.4" not in models("work-other", just_before_peak_end)
+        assert models("work-other", weekday_end)[0] == "zai_coding_plan/glm-5.4"
         assert models("work-other", weekend)[0] == "zai_coding_plan/glm-5.4"
         assert "alibaba_token_plan/glm-5.4" not in models("work-other", weekend)
         work_open = models("work-other", glm_open)
@@ -178,14 +182,31 @@ def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
             "alibaba_token_plan/glm-5.4",
             "alibaba_token_plan/deepseek-v4-pro",
         ]
+        assert "alibaba_token_plan/glm-5.4" in models("work-other", just_before_alibaba_end)
         glm_only = models("work-other", glm_tail)
         assert glm_only[0] == "zai_coding_plan/glm-5.4"
-        assert "alibaba_token_plan/glm-5.4" in glm_only
+        assert "alibaba_token_plan/glm-5.4" not in glm_only
         assert "alibaba_token_plan/deepseek-v4-pro" not in glm_only
         after_glm = models("work-other", glm_closed)
         assert "alibaba_token_plan/glm-5.4" not in after_glm
         assert "alibaba_token_plan/deepseek-v4-pro" not in after_glm
         assert "zai_coding_plan/glm-5.4" in after_glm
+        preserved = snapshot_select._select_snapshot_candidates(
+            "work-other",
+            ingress="codex",
+            now_utc=glm_closed,
+            include_out_of_schedule=True,
+        )
+        assert [candidate["model"] for candidate in preserved[:2]] == [
+            "zai_coding_plan/glm-5.4",
+            "alibaba_token_plan/glm-5.4",
+        ]
+        assert all(
+            candidate["resolved_alias"] == "sota-zai"
+            and candidate["alias_reference"] == "sota-zai"
+            and candidate["cooldown_identity_tag"].startswith("alias:sota-zai:")
+            for candidate in preserved[:2]
+        )
 
         for now_utc in (weekday_peak, weekend, alibaba_open):
             sota_models = models("sota-zai", now_utc)
