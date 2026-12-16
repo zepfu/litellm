@@ -52,7 +52,8 @@ body. Source: the QwenCloud OpenAI chat API reference.
 | `qwen3.7-max`, `qwen3.7-plus` | `max` when set | `enable_thinking=true`. `reasoning_effort` is not a supported wire field |
 | `deepseek-v4-pro`, `glm-5.3` | `max` | `reasoning_effort=max` (native `high` or `max`; `low`/`medium` map to `high`; `xhigh` maps to `max`) |
 | `glm-5.4` | `max` | `reasoning_effort=max` (native `low`, `high`, or `max`; `medium` maps to `high`; `xhigh` maps to `max`) |
-| `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214` | omitted | no effort field; provider default is `high` |
+| `deepseek-v4.1-flash` | omitted | no effort field; provider default is `high` |
+| `deepseek-v4.1-flash-1214` | omitted | `reasoning_effort` maps explicit `low`, `high`, and `max`; omitted effort leaves the provider default `high` |
 | `qwen3.8-flash` | omitted | no effort field; provider default is unchanged |
 | `qwen3.8-max-preview` | — | reasoning effort is rejected |
 
