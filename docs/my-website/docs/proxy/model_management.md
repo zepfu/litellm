@@ -103,10 +103,9 @@ Config-driven alias routing uses:
   `gpt-6.1-terra` (priority 90) → `gpt-6.1-sol` (priority 80) → `gpt-6-astra`
   (priority 0), all with `reasoning_effort: low`
 - `basic` uses `basic-other` (110), then low-effort `gpt-6-luna` (0).
-- `basic-other`: Z.AI `glm-5.3-flash` (170, excluded Monday–Friday
-  `14:00-18:00 UTC+8`), Cohere (160), Nous (150), Alibaba
-  `deepseek-v4.1-flash-1214` (140, `22:00-08:00 UTC+8`), then OpenRouter
-  (130).
+- `basic-other`: Cohere (170), Nous (160), OpenRouter (150), Z.AI
+  `glm-5.3-flash` (140, excluded Monday–Friday `14:00-18:00 UTC+8`), then
+  Alibaba `deepseek-v4.1-flash-1214` (130, `22:00-08:00 UTC+8`).
 - `work` uses `work-other` (110), then medium-effort `gpt-6.2-sol` (0).
 - `work-other`: `sota-zai` (120, excluded Monday–Friday `14:00-18:00 UTC+8`,
   with an `alibaba_token_plan` provider schedule of `23:00-09:00 UTC+8`),

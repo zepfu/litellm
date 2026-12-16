@@ -220,11 +220,11 @@ thirteen mixed `orchestration_children`. Provider coverage is selected with
 The `basic` alias references `basic-other` (priority 110), then falls back to
 OpenAI `gpt-6-luna` (priority 0, `reasoning_effort: low`).
 
-`basic-other` orders Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash`
-(priority 170, excluded Monday–Friday `14:00-18:00 UTC+8` and otherwise
-eligible all day), Cohere (160), Nous Solar Mini 4.5 (150), Alibaba Token
-Plan `alibaba_token_plan/deepseek-v4.1-flash-1214` (140,
-`22:00-08:00 UTC+8`), then OpenRouter (130).
+`basic-other` orders Cohere (170), Nous Solar Mini 4.5 (160), OpenRouter
+Nemotron (150), Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash` (140,
+excluded Monday–Friday `14:00-18:00 UTC+8` and otherwise eligible all day),
+then Alibaba Token Plan `alibaba_token_plan/deepseek-v4.1-flash-1214` (130,
+`22:00-08:00 UTC+8`).
 These candidates have no configured reasoning-effort override.
 
 Alibaba candidates in `basic-other`, `expert-other`, and
