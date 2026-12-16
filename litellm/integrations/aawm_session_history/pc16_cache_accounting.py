@@ -268,6 +268,60 @@ def _interpret_explicit(raw: Any, semantic_source: str, *, write: bool = False) 
     return _from_int(value, semantic_source, write=write)
 
 
+def _detail_mapping(usage: Any) -> Mapping[str, Any] | None:
+    if not isinstance(usage, Mapping):
+        return None
+    for key in _OPENAI_DETAIL_KEYS:
+        value = usage.get(key)
+        if isinstance(value, Mapping):
+            return value
+    return None
+
+
+def _litellm_default_cache_zero(usage: Any) -> bool:
+    """True when a 0 is LiteLLM's reconstructed default, not a native counter.
+
+    ``_extract_cache_read_input_tokens`` and the metadata usage rebuild write
+    ``0`` when the provider omitted the field. That pair is not a miss.
+    A nested native dict that itself sets zero is not this case.
+    """
+    if usage is None:
+        return False
+    if isinstance(usage, Mapping):
+        if usage.get("cached_tokens_state") in {"positive", "explicit_zero", "missing"}:
+            return False
+        read_value = None
+        saw_read = False
+        for key in _ANTHROPIC_READ_KEYS:
+            if key in usage:
+                saw_read = True
+                read_value = usage.get(key)
+                break
+        details = _detail_mapping(usage)
+        if not saw_read or read_value != 0 or not isinstance(details, Mapping):
+            return False
+        if details.get("cached_tokens_field_present") is True:
+            return False
+        cached = details.get("cached_tokens", details.get("cachedTokens"))
+        return cached == 0
+    private_default = getattr(usage, "_cache_read_input_tokens", None)
+    fields = _fields_set(usage)
+    if private_default != 0 or fields is None:
+        return False
+    if any(key in fields for key in _ANTHROPIC_READ_KEYS):
+        return False
+    details = _details(usage)
+    if details is None:
+        return True
+    if _maybe(details, "cached_tokens_field_present") is True:
+        return False
+    from litellm.integrations.aawm_agent_identity.provider_cache import (
+        _provider_set_cached_tokens,
+    )
+
+    return not _provider_set_cached_tokens(details)
+
+
 def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     if _grok_timing_side_channel(metadata):
         # Timing side channels are not provider reads, even if a nested
@@ -275,6 +329,9 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
         return _missing()
     if usage is None:
         return _missing()
+    if _litellm_default_cache_zero(usage):
+        # A normalized default of 0 is unknown, not a native miss.
+        return _missing("unknown")
     semantic = _semantic_source(usage, metadata)
     candidates: list[int] = []
     saw_invalid = False
@@ -323,10 +380,30 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
 def _input_count(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     if usage is None:
         return _missing()
-    found = _first_explicit(usage, _INPUT_KEYS)
+    semantic = _semantic_source(usage, metadata)
+    # LiteLLM ``prompt_tokens`` already includes Anthropic cache read and
+    # cache write once. Do not add those counters again.
+    prompt = _first_explicit(usage, ("prompt_tokens",))
+    if prompt is not None:
+        return _interpret_explicit(prompt[1], semantic)
+    found = _first_explicit(usage, ("input_tokens", "input"))
     if found is None:
         return _missing()
-    return _interpret_explicit(found[1], _semantic_source(usage, metadata))
+    base = _interpret_explicit(found[1], semantic)
+    if base.get("count") is None:
+        return base
+    # Native Anthropic ``input_tokens`` excludes cache read and cache write.
+    # Include each explicit component once. Cache write is not a read.
+    extra = 0
+    read = _cached_read(usage, metadata)
+    write = _cache_write(usage, metadata)
+    if read.get("state") in {"positive", "explicit_zero"} and isinstance(read.get("count"), int):
+        extra += read["count"]
+    if write.get("state") in {"cache_creation", "explicit_zero"} and isinstance(write.get("count"), int):
+        extra += write["count"]
+    if extra == 0:
+        return base
+    return _from_int(base["count"] + extra, semantic)
 
 
 def _cache_write(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -490,23 +567,6 @@ def _normalize_provider_name(value: Any) -> str | None:
     return _PROVIDER_NAMES.get(lowered, lowered)
 
 
-def _xai_upstream(upstream: str | None, model: Any, route: Any) -> bool:
-    if upstream in {"xai", "grok", "oa_xai"}:
-        return True
-    model_text = str(model or "").strip().lower()
-    route_text = str(route or "").strip().lower()
-    if "grok-build" in model_text or model_text.startswith("grok"):
-        return True
-    return bool("grok" in route_text or "xai" in route_text)
-
-
-def _nous_upstream(upstream: str | None, route: Any) -> bool:
-    if upstream == "nous" or (upstream or "").startswith("nous/"):
-        return True
-    route_text = str(route or "").strip().lower()
-    return bool(route_text in _NOUS_ROUTES or "nousresearch" in route_text)
-
-
 def resolve_pc16_provider(
     upstream_provider: Any,
     model: Any,
@@ -515,24 +575,23 @@ def resolve_pc16_provider(
 ) -> str:
     """Return the actual upstream provider. Alias text is not evidence.
 
-    Codex traffic whose upstream is xAI or ``grok-build`` is ``xai``.
-    Nous is ``nous`` only when the upstream provider or its send route says
-    so. A Solar Mini model string is not guessed as Upstage or Nous.
+    A concrete upstream wins. Model text and route text do not override it.
+    ``grok-build`` and an xAI upstream are ``xai``. The word nous in a route
+    or a Nous alias does not replace a different upstream. Solar Mini keeps
+    the upstream name instead of a guessed Upstage or Nous provider.
     """
     del alias  # alias alone must not select a provider
     upstream = _normalize_provider_name(upstream_provider)
-    if _xai_upstream(upstream, model, route):
+    model_text = str(model or "").strip().lower()
+    if upstream in {"xai", "grok", "oa_xai"} or "grok-build" in model_text:
         return "xai"
-    if _nous_upstream(upstream, route):
-        return "nous"
-    model_text = str(model or "").lower()
     if "solar" in model_text:
-        # Compatibility adapters keep the real upstream name. Do not invent
-        # ``upstage`` or ``nous`` from the model string.
         return upstream or "unknown"
     if upstream is not None:
-        return upstream
+        return "nous" if upstream == "nous" or upstream.startswith("nous/") else upstream
     route_text = str(route or "").strip().lower()
+    if route_text in _NOUS_ROUTES:
+        return "nous"
     mapped = _ROUTE_PROVIDERS.get(route_text)
     if mapped is not None:
         return mapped
@@ -1183,6 +1242,184 @@ def _shipped_classification(
     return {"workload": "unknown"}
 
 
+def _ordinal_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int) and value >= 1:
+        return value
+    if isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+        if parsed >= 1:
+            return parsed
+    return default
+
+
+def _cancelled_dispatch(value: Any) -> bool:
+    if isinstance(value, str):
+        return "cancel" in value.lower()
+    if value is None:
+        return False
+    return "cancel" in type(value).__name__.lower()
+
+
+def _map_sealed_outcome(outcome: Any) -> str | None:
+    if outcome in {"synthetic", "pre_send_aborted"}:
+        return None
+    if outcome in {"dispatch_exception", "error"}:
+        return "failed"
+    if outcome == "disconnected":
+        return "cancelled"
+    if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
+        return outcome
+    return "failed"
+
+
+def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Ordinal and dispatch kind from sealed ``codex_prompt_cache_v1`` attempts."""
+    namespace = metadata.get("codex_prompt_cache_v1")
+    if not isinstance(namespace, Mapping):
+        return []
+    attempts = namespace.get("attempts")
+    if not isinstance(attempts, Mapping):
+        return []
+    specs: list[dict[str, Any]] = []
+    for key, entry in attempts.items():
+        if not isinstance(entry, Mapping):
+            continue
+        ordinal = _ordinal_int(entry.get("ordinal", key), 0)
+        if ordinal < 1:
+            continue
+        kind = entry.get("dispatch_kind")
+        if kind not in _DISPATCH_KINDS:
+            if entry.get("retry_parent") or entry.get("parent"):
+                kind = "retry"
+            elif entry.get("is_fallback") is True or entry.get("fallback") is True:
+                kind = "fallback"
+            elif ordinal == 1:
+                kind = "primary"
+            else:
+                kind = "retry"
+        outcome = _map_sealed_outcome(entry.get("terminal_outcome"))
+        if outcome is None:
+            continue
+        call_id = _clean_text(entry.get("litellm_call_id")) or _clean_text(entry.get("attempt_id"))
+        specs.append(
+            {
+                "attempt_ordinal": ordinal,
+                "dispatch_kind": kind,
+                "terminal_outcome": outcome,
+                "attempt_id": _clean_text(entry.get("attempt_id"))
+                or (f"{call_id}:{kind}:{ordinal}" if call_id else None),
+                "wire_model": entry.get("model"),
+                "sort": ordinal,
+            }
+        )
+    specs.sort(key=lambda item: item["sort"])
+    return specs
+
+
+def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
+    previous = metadata.get("previous_models")
+    if not isinstance(previous, list):
+        params = kwargs.get("litellm_params")
+        nested = params.get("litellm_metadata") if isinstance(params, Mapping) else None
+        if isinstance(nested, Mapping):
+            previous = nested.get("previous_models")
+    if not isinstance(previous, list):
+        return []
+    specs: list[dict[str, Any]] = []
+    for index, item in enumerate(previous, start=1):
+        if not isinstance(item, Mapping):
+            continue
+        nested_meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+        litellm_nested = item.get("litellm_metadata") if isinstance(item.get("litellm_metadata"), Mapping) else {}
+        fallback = (
+            item.get("is_fallback") is True
+            or nested_meta.get("is_fallback") is True
+            or litellm_nested.get("is_fallback") is True
+            or bool(item.get("fallback_model_group") or nested_meta.get("fallback_model_group"))
+        )
+        kind = "fallback" if fallback else "retry"
+        outcome = (
+            "cancelled"
+            if _cancelled_dispatch(item.get("exception_type")) or _cancelled_dispatch(item.get("exception_string"))
+            else "failed"
+        )
+        logical = (
+            _clean_text(metadata.get("logical_call_id"))
+            or _clean_text(metadata.get("aawm_logical_call_id"))
+            or _clean_text(kwargs.get("litellm_call_id"))
+            or "attempt"
+        )
+        specs.append(
+            {
+                "attempt_ordinal": index,
+                "dispatch_kind": kind,
+                "terminal_outcome": outcome,
+                "attempt_id": f"{logical}:{kind}:{index}",
+                "wire_model": item.get("model"),
+                "resolved_provider": item.get("custom_llm_provider"),
+                "sort": index,
+            }
+        )
+    return specs
+
+
+def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
+    sealed = _codex_attempt_specs(metadata)
+    if sealed:
+        return sealed
+    return _previous_model_specs(metadata, kwargs)
+
+
+def _attempt_snapshot(evidence: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in evidence.items() if key not in {"attempts", "conflicts"}}
+
+
+def _evidence_for_spec(
+    spec: Mapping[str, Any],
+    *,
+    metadata: Mapping[str, Any],
+    kwargs: Mapping[str, Any],
+    resolved_provider: Any,
+    wire_model: Any,
+    inbound_alias: Any,
+    route: Any,
+    endpoint: Any,
+    environment: Any,
+    deployed_revision: Any,
+) -> dict[str, Any] | None:
+    prior_meta = dict(metadata)
+    prior_meta["dispatch_kind"] = spec.get("dispatch_kind")
+    prior_meta["pc16_dispatch_kind"] = spec.get("dispatch_kind")
+    prior_meta["attempt_ordinal"] = spec.get("attempt_ordinal")
+    prior_meta["terminal_outcome"] = spec.get("terminal_outcome")
+    prior_meta["pc16_terminal_outcome"] = spec.get("terminal_outcome")
+    prior_meta.pop("attempted_retries", None)
+    prior_meta.pop("is_fallback", None)
+    prior_meta.pop("fallback", None)
+    if spec.get("attempt_id"):
+        prior_meta["attempt_id"] = spec.get("attempt_id")
+    else:
+        prior_meta.pop("attempt_id", None)
+    identity = build_pc16_attempt_identity(
+        metadata=prior_meta,
+        kwargs=kwargs,
+        resolved_provider=spec.get("resolved_provider") or resolved_provider,
+        wire_model=spec.get("wire_model") or wire_model,
+        route=route,
+        endpoint=endpoint,
+        environment=environment,
+        deployed_revision=deployed_revision,
+        inbound_alias=inbound_alias,
+    )
+    # The sealed outcome wins even when kwargs still carry the final exception.
+    identity["terminal_outcome"] = spec.get("terminal_outcome")
+    identity["dispatch_kind"] = spec.get("dispatch_kind")
+    identity["attempt_ordinal"] = spec.get("attempt_ordinal")
+    return build_pc16_attempt_evidence(identity=identity, usage=None, metadata=prior_meta)
+
+
 def attach_pc16_generation_evidence(
     *,
     metadata: Any,
@@ -1225,7 +1462,7 @@ def attach_pc16_generation_evidence(
             "route": _clean_text(route),
             "scope_digest": scope.get("scope_digest") if isinstance(scope, Mapping) else None,
         }
-        return attach_pc16_cache_evidence(
+        evidence = attach_pc16_cache_evidence(
             metadata,
             identity=identity,
             usage=usage,
@@ -1235,6 +1472,41 @@ def attach_pc16_generation_evidence(
             classification_context=extension_context,
             request_kwargs=call,
         )
+        if not isinstance(evidence, dict):
+            return evidence
+        attempts: dict[str, Any] = {}
+        for spec in _prior_dispatches(metadata, call):
+            prior = _evidence_for_spec(
+                spec,
+                metadata=metadata,
+                kwargs=call,
+                resolved_provider=resolved_provider,
+                wire_model=wire_model,
+                inbound_alias=inbound_alias,
+                route=route,
+                endpoint=endpoint,
+                environment=environment,
+                deployed_revision=deployed_revision,
+            )
+            if not isinstance(prior, dict):
+                continue
+            prior_id = _clean_text(prior.get("attempt_id"))
+            if prior_id is None:
+                continue
+            attempts[prior_id] = _attempt_snapshot(prior)
+        current_id = _clean_text(evidence.get("attempt_id")) or "attempt"
+        sealed = attempts.get(current_id)
+        if isinstance(sealed, dict) and sealed.get("terminal_outcome") in {"failed", "cancelled"}:
+            if evidence.get("terminal_outcome") not in {"failed", "cancelled"}:
+                # A later partial or success observation must not replace the
+                # sealed failed or cancelled dispatch.
+                evidence.clear()
+                evidence.update(sealed)
+        else:
+            attempts[current_id] = _attempt_snapshot(evidence)
+        if attempts:
+            evidence["attempts"] = attempts
+        return evidence
     except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return None
 
@@ -1512,5 +1784,54 @@ def generation_route_inventory() -> list[dict[str, str]]:
             "paid",
             "supported",
             "cachedContentTokenCount is the native Gemini read when the usage field is set.",
+        ),
+        _inventory_row(
+            "local",
+            "direct",
+            "free",
+            "unsupported",
+            "Alpha local generation qwen3-heretic-gguf does not expose native prompt-cache usage.",
+        ),
+        _inventory_row(
+            "local",
+            "direct",
+            "free",
+            "unsupported",
+            "Alpha local generation ministral3-3b-adjudicator-q4-k-m does not expose native prompt-cache usage.",
+        ),
+        _inventory_row(
+            "openrouter",
+            "direct",
+            "unknown",
+            "unobserved",
+            "Direct openrouter/qwen/qwen3.5-flash-02-23. No OpenRouter-native cache field is read.",
+        ),
+        _inventory_row(
+            "openrouter",
+            "direct",
+            "unknown",
+            "unobserved",
+            "Direct openrouter/qwen/qwen3.6-flash. No OpenRouter-native cache field is read.",
+        ),
+        _inventory_row(
+            "openrouter",
+            "direct",
+            "free",
+            "unobserved",
+            "Direct openrouter/deepseek/deepseek-v4-flash:free. No OpenRouter-native cache field is read.",
+        ),
+        _inventory_row(
+            "openrouter",
+            "direct",
+            "unknown",
+            "unobserved",
+            "Direct openrouter/inclusionai/ling-2.6-flash. No OpenRouter-native cache field is read.",
+        ),
+        _inventory_row(
+            "openrouter",
+            "direct",
+            "unknown",
+            "unobserved",
+            "Direct openrouter/* wildcard. No OpenRouter-native cache field is read.",
         ),
     ]

@@ -9,6 +9,8 @@ This module is intentionally SQL-only (no runtime side effects) so scripts can
 import constants without loading the full agent-identity callback surface.
 """
 
+from typing import Any
+
 _AAWM_SESSION_HISTORY_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS public.session_history (
     id BIGSERIAL PRIMARY KEY,
@@ -1574,16 +1576,226 @@ ON CONFLICT (litellm_call_id) DO UPDATE SET
     ),
 """
 
+# --- PC16 cache evidence: one call keeps every dispatched attempt ----------
+#
+# The generic metadata merge is shallow ``stored || incoming`` and would
+# replace ``pc16_cache_evidence_v1`` with a later partial object. Attempts are
+# merged by ``attempt_id`` under the same ``ON CONFLICT`` row lock:
+#
+# * the same attempt id replays equal and changes nothing
+# * a different attempt id is kept beside the first
+# * a contradictory replay keeps the first sealed attempt and sets a sticky
+#   conflict; it does not destroy that attempt
+# * an incoming object with no attempt id cannot erase stored attempts
+PC16_CACHE_EVIDENCE_KEY = "pc16_cache_evidence_v1"
+_PC16_CACHE_EVIDENCE_STORED = "session_history.metadata -> 'pc16_cache_evidence_v1'"
+_PC16_CACHE_EVIDENCE_INCOMING = "EXCLUDED.metadata -> 'pc16_cache_evidence_v1'"
+
+
+def _pc16_cache_evidence_attempts_sql(side: str) -> str:
+    """Normalize one evidence value to an attempts object keyed by attempt id."""
+    return (
+        "CASE "
+        "WHEN jsonb_typeof(" + side + ") IS DISTINCT FROM 'object' THEN '{}'::jsonb "
+        "WHEN jsonb_typeof(" + side + " -> 'attempts') = 'object' THEN " + side + " -> 'attempts' "
+        "WHEN jsonb_typeof(" + side + " -> 'attempt_id') = 'string' "
+        "AND " + side + " ? 'terminal_outcome' "
+        "THEN jsonb_build_object(" + side + " ->> 'attempt_id', (" + side + " - 'attempts') - 'conflicts') "
+        "ELSE '{}'::jsonb END"
+    )
+
+
+_PC16_STORED_ATTEMPTS = _pc16_cache_evidence_attempts_sql(_PC16_CACHE_EVIDENCE_STORED)
+_PC16_INCOMING_ATTEMPTS = _pc16_cache_evidence_attempts_sql(_PC16_CACHE_EVIDENCE_INCOMING)
+
+PC16_CACHE_EVIDENCE_ATTEMPTS_MERGE_SQL = """
+            COALESCE(
+                (
+                    SELECT jsonb_object_agg(keys.key, COALESCE(stored.value, incoming.value))
+                    FROM (
+                        SELECT key FROM jsonb_each(__STORED_ATTEMPTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__INCOMING_ATTEMPTS__)
+                    ) AS keys
+                    LEFT JOIN jsonb_each(__STORED_ATTEMPTS__) AS stored ON stored.key = keys.key
+                    LEFT JOIN jsonb_each(__INCOMING_ATTEMPTS__) AS incoming ON incoming.key = keys.key
+                ),
+                '{}'::jsonb
+            )
+"""
+
+PC16_CACHE_EVIDENCE_CONFLICTS_MERGE_SQL = """
+            COALESCE(
+                (
+                    SELECT jsonb_object_agg(keys.key, 'true'::jsonb)
+                    FROM (
+                        SELECT key FROM jsonb_each(__STORED_CONFLICTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__INCOMING_CONFLICTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__STORED_ATTEMPTS__)
+                        UNION
+                        SELECT key FROM jsonb_each(__INCOMING_ATTEMPTS__)
+                    ) AS keys
+                    LEFT JOIN jsonb_each(__STORED_CONFLICTS__) AS stored ON stored.key = keys.key
+                    LEFT JOIN jsonb_each(__INCOMING_CONFLICTS__) AS incoming ON incoming.key = keys.key
+                    LEFT JOIN jsonb_each(__STORED_ATTEMPTS__) AS stored_attempt
+                        ON stored_attempt.key = keys.key
+                    LEFT JOIN jsonb_each(__INCOMING_ATTEMPTS__) AS incoming_attempt
+                        ON incoming_attempt.key = keys.key
+                    WHERE COALESCE((stored.value = 'true'::jsonb), FALSE)
+                       OR COALESCE((incoming.value = 'true'::jsonb), FALSE)
+                       OR (
+                            stored_attempt.value IS NOT NULL
+                            AND incoming_attempt.value IS NOT NULL
+                            AND stored_attempt.value <> incoming_attempt.value
+                       )
+                ),
+                '{}'::jsonb
+            )
+"""
+
+
+def _pc16_conflicts_sql(side: str) -> str:
+    return (
+        "CASE WHEN jsonb_typeof(" + side + ") = 'object' "
+        "AND jsonb_typeof(" + side + " -> 'conflicts') = 'object' "
+        "THEN " + side + " -> 'conflicts' ELSE '{}'::jsonb END"
+    )
+
+
+PC16_CACHE_EVIDENCE_MERGE_SQL = """
+    CASE
+        WHEN jsonb_typeof(__STORED__) IS DISTINCT FROM 'object'
+         AND jsonb_typeof(__INCOMING__) IS DISTINCT FROM 'object'
+            THEN '{}'::jsonb
+        WHEN __INCOMING_ATTEMPTS__ = '{}'::jsonb
+            THEN COALESCE(__STORED__, '{}'::jsonb)
+        WHEN __STORED_ATTEMPTS__ = __INCOMING_ATTEMPTS__
+         AND __CONFLICTS_MERGE__ = '{}'::jsonb
+         AND jsonb_typeof(__STORED__ -> 'attempts') IS DISTINCT FROM 'object'
+            THEN __STORED__
+        ELSE
+            jsonb_build_object('schema_version', 1, 'attempts', __ATTEMPTS_MERGE__)
+            || CASE
+                WHEN __CONFLICTS_MERGE__ = '{}'::jsonb THEN '{}'::jsonb
+                ELSE jsonb_build_object('conflicts', __CONFLICTS_MERGE__)
+            END
+    END
+"""
+
+
+def _pc16_attempt_snapshot(value: dict) -> dict:
+    return {key: item for key, item in value.items() if key not in {"attempts", "conflicts"}}
+
+
+def _pc16_attempt_entries(value: Any) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    found: dict = {}
+    attempts = value.get("attempts")
+    if isinstance(attempts, dict):
+        for key, item in attempts.items():
+            if not isinstance(item, dict):
+                continue
+            attempt_id = item.get("attempt_id") if isinstance(item.get("attempt_id"), str) else str(key)
+            found[attempt_id] = _pc16_attempt_snapshot(item)
+    attempt_id = value.get("attempt_id")
+    if isinstance(attempt_id, str) and attempt_id and "terminal_outcome" in value:
+        found.setdefault(attempt_id, _pc16_attempt_snapshot(value))
+    return found
+
+
+def _pc16_conflict_flags(*values: Any) -> dict:
+    flags: dict = {}
+    for value in values:
+        if not isinstance(value, dict):
+            continue
+        conflicts = value.get("conflicts")
+        if not isinstance(conflicts, dict):
+            continue
+        for key, flag in conflicts.items():
+            if flag is True:
+                flags[str(key)] = True
+    return flags
+
+
+def merge_pc16_cache_evidence(stored: Any, incoming: Any) -> Any:
+    """Merge two ``pc16_cache_evidence_v1`` values. First sealed attempt wins.
+
+    This is the Python form of ``PC16_CACHE_EVIDENCE_MERGE_SQL``. A later
+    partial object does not replace a stored attempt. Distinct attempt ids
+    are both kept. An equal replay of the same attempt id changes nothing.
+    A contradictory replay keeps the first payload and records a conflict.
+    """
+    if not isinstance(stored, dict):
+        return incoming if isinstance(incoming, dict) else stored
+    if not isinstance(incoming, dict):
+        return stored
+    incoming_attempts = _pc16_attempt_entries(incoming)
+    if not incoming_attempts:
+        return stored
+    stored_attempts = _pc16_attempt_entries(stored)
+    conflicts = _pc16_conflict_flags(stored, incoming)
+    merged = dict(stored_attempts)
+    for attempt_id, attempt in incoming_attempts.items():
+        current = merged.get(attempt_id)
+        if current is None:
+            merged[attempt_id] = attempt
+            continue
+        if current != attempt:
+            conflicts[attempt_id] = True
+    if stored_attempts == incoming_attempts and not conflicts and not isinstance(stored.get("attempts"), dict):
+        return stored
+    result = {"schema_version": 1, "attempts": merged}
+    if conflicts:
+        result["conflicts"] = conflicts
+    return result
+
+
+_PC16_CACHE_EVIDENCE_MERGED_SQL = (
+    "jsonb_build_object('pc16_cache_evidence_v1', "
+    + _codex_prompt_cache_fill(
+        PC16_CACHE_EVIDENCE_MERGE_SQL,
+        stored=_PC16_CACHE_EVIDENCE_STORED,
+        incoming=_PC16_CACHE_EVIDENCE_INCOMING,
+        stored_attempts=_PC16_STORED_ATTEMPTS,
+        incoming_attempts=_PC16_INCOMING_ATTEMPTS,
+        attempts_merge=_codex_prompt_cache_fill(
+            PC16_CACHE_EVIDENCE_ATTEMPTS_MERGE_SQL,
+            stored_attempts=_PC16_STORED_ATTEMPTS,
+            incoming_attempts=_PC16_INCOMING_ATTEMPTS,
+        ).strip(),
+        conflicts_merge=_codex_prompt_cache_fill(
+            PC16_CACHE_EVIDENCE_CONFLICTS_MERGE_SQL,
+            stored_conflicts=_pc16_conflicts_sql(_PC16_CACHE_EVIDENCE_STORED),
+            incoming_conflicts=_pc16_conflicts_sql(_PC16_CACHE_EVIDENCE_INCOMING),
+            stored_attempts=_PC16_STORED_ATTEMPTS,
+            incoming_attempts=_PC16_INCOMING_ATTEMPTS,
+        ).strip(),
+    ).strip()
+    + ")"
+)
+
 _AAWM_SESSION_HISTORY_INSERT_TAIL_SQL = """
     metadata = COALESCE(session_history.metadata, '{}'::jsonb)
         || (
-            (COALESCE(EXCLUDED.metadata, '{}'::jsonb) - 'wait_accounting')
-            - 'codex_prompt_cache_v1'
+            (
+                (COALESCE(EXCLUDED.metadata, '{}'::jsonb) - 'wait_accounting')
+                - 'codex_prompt_cache_v1'
+            )
+            - 'pc16_cache_evidence_v1'
         )
         || CASE
             WHEN session_history.metadata ? 'codex_prompt_cache_v1'
               OR EXCLUDED.metadata ? 'codex_prompt_cache_v1'
             THEN __MERGED_METADATA__
+            ELSE '{}'::jsonb
+        END
+        || CASE
+            WHEN session_history.metadata ? 'pc16_cache_evidence_v1'
+              OR EXCLUDED.metadata ? 'pc16_cache_evidence_v1'
+            THEN __PC16_MERGED_METADATA__
             ELSE '{}'::jsonb
         END
 """
@@ -1593,6 +1805,7 @@ _AAWM_SESSION_HISTORY_INSERT_SQL = (
     + _codex_prompt_cache_fill(
         _AAWM_SESSION_HISTORY_INSERT_TAIL_SQL,
         merged_metadata=CODEX_PROMPT_CACHE_MERGED_METADATA_SQL,
+        pc16_merged_metadata=_PC16_CACHE_EVIDENCE_MERGED_SQL,
     )
 ).strip()
 

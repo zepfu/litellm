@@ -10101,9 +10101,10 @@ def test_log_failure_event_enqueues_provider_error_without_quota(monkeypatch) ->
 
     enqueue_mock.assert_called_once()
     queued_record = enqueue_mock.call_args.args[0]
-    assert queued_record["_skip_session_history"] is True
+    assert queued_record.get("_skip_session_history") is not True
     assert "rate_limit_observations" not in queued_record
     assert queued_record["provider_error_observations"][0]["error_class"] == "provider_5xx"
+    assert queued_record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
 
 
 def test_log_failure_event_handles_recursive_passthrough_payload(monkeypatch) -> None:
