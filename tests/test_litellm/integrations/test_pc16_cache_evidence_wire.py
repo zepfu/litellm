@@ -657,8 +657,8 @@ def test_session_relation_follows_durable_evidence_not_comparison_reason():
         "relation-idle",
         session="gap-session",
         body=_body([_message("gap"), _message("later")]),
-        start_time=1_691,
-        end_time=1_701,
+        start_time=1_701,
+        end_time=1_711,
     )
     assert idle["classification"]["session_relation"] == "idle_gap"
     assert idle["classification"]["phase"] == "cold"
