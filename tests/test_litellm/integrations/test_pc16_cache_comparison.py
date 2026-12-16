@@ -726,6 +726,49 @@ def test_unstamped_compaction_on_empty_chain_does_not_cross_to_a_delayed_send():
         assert comparison["predecessor_attempt_id"] is None
         assert comparison["reason"] != "retention_expired"
 
+        record_pc16_durable_acceptance(
+            [
+                _acceptance_record(
+                    "stamped-boundary",
+                    start=30,
+                    end=31,
+                    messages=["summary", "stamped"],
+                    compaction=True,
+                ),
+                _acceptance_record("post-a", start=40, end=41, messages=["m0", "post-a"]),
+                _acceptance_record("post-b", start=60, end=61, messages=["m0", "post-a", "post-b"]),
+            ]
+        )
+        chain = pc16_cache_comparison._PREDECESSOR_REGISTRY[("principal-a", "alpha", "session-a")]
+        ordered_ids = [
+            item.get("attempt_id")
+            for item in sorted(chain, key=pc16_cache_comparison._attempt_sort_key)
+            if isinstance(item, dict)
+        ]
+        post_a_index = ordered_ids.index("post-a")
+        assert ordered_ids.index("post-b") > post_a_index
+        assert "compact" not in ordered_ids[post_a_index:]
+        assert "pre-boundary" not in ordered_ids[post_a_index:]
+
+        at_50 = _attempt("lookup-50", messages=["m0", "post-a", "now"], started_at=50.0, completed_at=51.0)
+        chosen, reason = lookup_pc16_registered_predecessor(at_50)
+        assert reason is None and chosen is not None and chosen["attempt_id"] == "post-a"
+        compared = build_pc16_comparison(current=at_50, predecessor=chosen, nearer_rejected_reason=reason)
+        assert compared["availability"] == "available" and compared["reason"] is None
+        assert compared["predecessor_attempt_id"] == "post-a"
+
+        at_70 = _attempt(
+            "lookup-70",
+            messages=["m0", "post-a", "post-b", "now"],
+            started_at=70.0,
+            completed_at=71.0,
+        )
+        chosen, reason = lookup_pc16_registered_predecessor(at_70)
+        assert reason is None and chosen is not None and chosen["attempt_id"] == "post-b"
+        compared = build_pc16_comparison(current=at_70, predecessor=chosen, nearer_rejected_reason=reason)
+        assert compared["availability"] == "available" and compared["reason"] is None
+        assert compared["predecessor_attempt_id"] == "post-b"
+
         clear_pc16_predecessor_registry()
         record_pc16_durable_acceptance(
             [

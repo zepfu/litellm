@@ -20,7 +20,11 @@ stamped attempt does not jump ahead of a newer stamped send. A compaction
 with no dispatch timestamp is placed at the newest stamp already accepted.
 It does not sort after later stamped sends. Those later sends match the
 newest post-compaction predecessor. The boundary still stops a match across
-the compaction. A different trusted principal does not share that
+the compaction. An unstamped compaction with no accepted stamp stays
+unorderable and does not sit after later stamped sends once a stamped
+compaction establishes a boundary. It still blocks a delayed send that has
+no demonstrated order across that first unstamped compaction. A different
+trusted principal does not share that
 predecessor. A restart leaves the in-process registry empty. Each session
 chain keeps at most 32 newest eligible attempts and the compaction boundary
 that still gates them. Older eligible attempts are dropped. The registry

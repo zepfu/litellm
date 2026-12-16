@@ -823,6 +823,17 @@ def _attempt_sort_key(attempt: dict) -> tuple[float, int, int]:
     return (frontier, 1, seq_value)
 
 
+def _compaction_boundary_key(attempt: dict) -> tuple[int, float, int, int]:
+    """Prefer a real finite compaction stamp over an unorderable infinity key.
+
+    The infinity sentinel still sorts after finite stamps. It is not a newer
+    boundary than a compaction that carries a real stamp, and it is not epoch 0.
+    """
+
+    stamp, placement, seq_value = _attempt_sort_key(attempt)
+    return (int(math.isfinite(stamp)), stamp, placement, seq_value)
+
+
 def _dispatched_before(prior: dict, current: dict) -> bool:
     current_stamp = _as_epoch(current.get("started_at"))
     if current_stamp is None:
@@ -1078,12 +1089,14 @@ def _trim_predecessor_chain(chain: list[dict]) -> list[dict]:
     A length drop sticks on the surviving same-side attempts so the oldest
     retained content attempt is not later treated as the first follow-up.
     A newer compaction boundary starts a new side and does not inherit that
-    prefix loss.
+    prefix loss. An unorderable compaction does not outrank a later
+    compaction with a real finite stamp, so it is not kept after sends proved
+    past that stamp.
     """
 
     items = [item for item in chain if isinstance(item, dict)]
     compactions = [item for item in items if _is_compaction(item)]
-    boundary = max(compactions, key=_attempt_sort_key) if compactions else None
+    boundary = max(compactions, key=_compaction_boundary_key) if compactions else None
     eligible = [item for item in items if not _is_compaction(item)]
     if boundary is not None:
         boundary_key = _attempt_sort_key(boundary)
@@ -1168,8 +1181,11 @@ def record_pc16_durable_acceptance(records: list) -> None:
     stays in the chain so the next request cannot match across it. An
     unstamped compaction is placed at the newest finite stamp already
     accepted, not after later stamped sends. With no accepted stamp it stays
-    unorderable and is not placed at epoch 0. The chain keeps the newest
-    eligible attempts and that compaction boundary. The registry keeps a
+    unorderable and is not placed at epoch 0. A later real compaction stamp
+    replaces that unorderable boundary. Sends proved after the stamp resume,
+    and a delayed send with no demonstrated order across the unstamped
+    compaction stays on the far side. The chain keeps the newest eligible
+    attempts and that compaction boundary. The registry keeps a
     finite number of session keys and evicts by acceptance sequence, not by
     a time TTL.
     Callers must invoke this only after persist has succeeded.
