@@ -1,6 +1,7 @@
 -- Read-only PC16 prompt-cache report. One jsonb parameter, one column: report.
 -- Primary scan is litellm_environment plus start_time in (since, until].
--- Null start_time is gap evidence only. Lookbehind is a second start_time branch.
+-- Null start_time is gap evidence only, bounded by created_at in (since, until].
+-- Lookbehind is a second start_time branch.
 -- end_time is never a scan predicate. Rates are sums over the measured population.
 WITH params AS (
     SELECT CASE
@@ -69,6 +70,8 @@ null_start_rows AS (
     WHERE b.ok
       AND sh.litellm_environment = b.environment
       AND sh.start_time IS NULL
+      AND sh.created_at > b.since_ts
+      AND sh.created_at <= b.until_ts
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
 ),
 lookbehind_rows AS (
@@ -95,11 +98,24 @@ annotated AS (
     SELECT
         combined.*,
         CASE
-            WHEN jsonb_typeof(COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1') = 'object'
-            THEN COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1'
+            WHEN evidence_raw.raw_object IS NULL THEN NULL
+            WHEN jsonb_typeof(evidence_raw.raw_object->'schema_version') = 'number'
+             AND (evidence_raw.raw_object->>'schema_version')::numeric = 1
+            THEN evidence_raw.raw_object
+            WHEN jsonb_typeof(evidence_raw.raw_object->'schema_version') = 'string'
+             AND btrim(evidence_raw.raw_object->>'schema_version') ~ '^[+-]?[0-9]+(\.[0-9]+)?$'
+             AND btrim(evidence_raw.raw_object->>'schema_version')::numeric = 1
+            THEN evidence_raw.raw_object
             ELSE NULL
         END AS evidence
     FROM combined
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN jsonb_typeof(COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1') = 'object'
+            THEN COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1'
+            ELSE NULL
+        END AS raw_object
+    ) AS evidence_raw
 ),
 keyed AS (
     SELECT
@@ -149,9 +165,28 @@ features AS (
         b.phase_filter,
         b.attempt_filter,
         CASE
-            WHEN jsonb_typeof(deduped.evidence->'classification') = 'object'
-            THEN deduped.evidence->'classification'
-            ELSE NULL
+            WHEN deduped.evidence IS NULL THEN NULL
+            ELSE COALESCE(
+                CASE
+                    WHEN jsonb_typeof(deduped.evidence->'classification') = 'object'
+                    THEN deduped.evidence->'classification'
+                    ELSE '{}'::jsonb
+                END,
+                '{}'::jsonb
+            ) || COALESCE((
+                SELECT jsonb_object_agg(field.key, field.value)
+                FROM jsonb_each(
+                    jsonb_build_object(
+                        'workload', deduped.evidence->'workload',
+                        'phase', deduped.evidence->'phase',
+                        'first_followup', deduped.evidence->'first_followup',
+                        'workload_source', deduped.evidence->'workload_source',
+                        'workload_reason', deduped.evidence->'workload_reason',
+                        'workload_confidence', deduped.evidence->'workload_confidence'
+                    )
+                ) AS field(key, value)
+                WHERE jsonb_typeof(field.value) IS DISTINCT FROM 'null'
+            ), '{}'::jsonb)
         END AS classification,
         CASE
             WHEN jsonb_typeof(deduped.evidence->'comparison') = 'object'
@@ -275,6 +310,10 @@ classed AS (
             WHEN features.evidence IS NULL THEN 'low'
             ELSE 'high'
         END AS history_confidence,
+        CASE
+            WHEN features.evidence IS NULL THEN 'missing_producer_evidence'
+            ELSE NULLIF(BTRIM(features.classification->>'workload_reason'), '')
+        END AS history_reason,
         CASE
             WHEN features.evidence IS NULL THEN 'historical'
             ELSE 'producer'
@@ -610,6 +649,7 @@ grouped AS (
         population.first_followup,
         population.history_kind,
         population.history_confidence,
+        population.history_reason,
         population.attempt_class,
         population.baseline,
         population.scope_break,
@@ -670,6 +710,7 @@ grouped AS (
         population.first_followup,
         population.history_kind,
         population.history_confidence,
+        population.history_reason,
         population.attempt_class,
         population.baseline,
         population.scope_break,
@@ -697,6 +738,7 @@ numbered_groups AS (
                 grouped.first_followup NULLS FIRST,
                 grouped.history_kind,
                 grouped.history_confidence,
+                grouped.history_reason NULLS FIRST,
                 grouped.attempt_class,
                 grouped.baseline,
                 grouped.scope_break,
@@ -751,6 +793,7 @@ SELECT jsonb_build_object(
                 'first_followup', numbered_groups.first_followup,
                 'history_kind', numbered_groups.history_kind,
                 'history_confidence', numbered_groups.history_confidence,
+                'history_reason', numbered_groups.history_reason,
                 'attempt_class', numbered_groups.attempt_class,
                 'baseline', numbered_groups.baseline,
                 'scope_break', numbered_groups.scope_break,

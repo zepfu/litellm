@@ -38,7 +38,7 @@ DIGEST = "ab" * 32
 SECRET = "sk-test-secret-value"
 RAW_PROMPT = "raw prompt text should not leak"
 
-_TIME_COLUMNS = {"start_time", "end_time"}
+_TIME_COLUMNS = {"start_time", "end_time", "created_at"}
 _BOOL_COLUMNS = {
     "provider_cache_miss",
     "empty_completion_failure",
@@ -60,6 +60,7 @@ _COLUMNS = (
     "call_type",
     "start_time",
     "end_time",
+    "created_at",
     "input_tokens",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
@@ -297,6 +298,10 @@ def _assert_contract(report: dict[str, Any]) -> None:
         assert group["estimated_cost_usd"] is None
         assert group["prefix_change_measured"] >= 0
         assert group["unexplained_prefix_changes"] <= group["prefix_change_measured"]
+        assert "history_reason" in group
+        if group["estimate_quality"] == "historical":
+            assert group["history_reason"] == "missing_producer_evidence"
+            assert group["history_confidence"] == "low"
         if group["baseline"]:
             assert group["workload"] == "ordinary"
             assert group["attempt_class"] == "sent"
@@ -342,6 +347,7 @@ def fixture_database() -> Any:
                 call_type text,
                 start_time timestamptz,
                 end_time timestamptz,
+                created_at timestamptz,
                 input_tokens integer,
                 cache_read_input_tokens integer,
                 cache_creation_input_tokens integer,
@@ -989,11 +995,96 @@ def test_truncation_wins_over_a_complete_scan(database: str) -> None:
     assert report["coverage"]["counted_sends"] == 3
 
 
+def test_top_level_evidence_fields_establish_an_ordinary_baseline(database: str) -> None:
+    def top_level(attempt_id: str, schema_version: object, workload_reason: str | None = None) -> dict[str, Any]:
+        evidence: dict[str, Any] = {
+            "schema_version": schema_version,
+            "attempt_id": attempt_id,
+            "dispatch_kind": "primary",
+            "terminal_outcome": "completed",
+            "resolved_provider": "openai",
+            "wire_model": "gpt-5.4",
+            "endpoint": "responses",
+            "mirrored_observation": False,
+            "workload": "ordinary",
+            "workload_source": "trusted_launch",
+            "phase": "cold",
+            "input": _count("positive", 20),
+            "cached_read": _count("positive", 4),
+            "cache_write": _count("explicit_zero"),
+        }
+        if workload_reason is not None:
+            evidence["workload_reason"] = workload_reason
+        return evidence
+
+    _insert(
+        database,
+        [
+            _row(
+                "top-level",
+                "top",
+                "2026-12-15T08:00:00Z",
+                metadata={"pc16_cache_evidence_v1": top_level("top-level", 1)},
+            ),
+            _row(
+                "top-level-text",
+                "top-text",
+                "2026-12-15T08:01:00Z",
+                metadata={"pc16_cache_evidence_v1": top_level("top-level-text", "1", "launch_note")},
+            ),
+            _row(
+                "wrong-schema",
+                "stale",
+                "2026-12-15T08:02:00Z",
+                metadata={"pc16_cache_evidence_v1": top_level("wrong-schema", 2)},
+            ),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    numeric = _group(report, estimate_quality="producer", history_reason=None)
+    assert numeric["baseline"] is True
+    assert numeric["workload"] == "ordinary"
+    assert numeric["workload_source"] == "trusted_launch"
+    assert numeric["attempts"] == 1
+    labeled = _group(report, history_reason="launch_note")
+    assert labeled["baseline"] is True
+    assert labeled["workload_source"] == "trusted_launch"
+    stale = _group(report, estimate_quality="historical")
+    assert stale["baseline"] is False
+    assert stale["workload"] == "unknown"
+    assert stale["workload_source"] is None
+    assert stale["history_reason"] == "missing_producer_evidence"
+
+
 def test_null_start_time_is_a_gap_and_not_a_send(database: str) -> None:
     _insert(
         database,
         [
-            _row("null-start", "gap", None, start_time=None, end_time=None),
+            _row(
+                "null-start",
+                "gap",
+                None,
+                start_time=None,
+                end_time=None,
+                created_at="2026-12-15T11:00:00Z",
+            ),
+            _row(
+                "null-before",
+                "before",
+                None,
+                start_time=None,
+                end_time=None,
+                created_at=SINCE,
+            ),
+            _row(
+                "null-after",
+                "after",
+                None,
+                start_time=None,
+                end_time=None,
+                created_at="2026-12-16T00:00:01Z",
+            ),
             _row("real", "gap", "2026-12-15T11:00:00Z", input_tokens=4, cache_read_input_tokens=1),
         ],
     )
