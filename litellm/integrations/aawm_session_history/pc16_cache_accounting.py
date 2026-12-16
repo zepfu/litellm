@@ -11,6 +11,7 @@ import importlib
 import inspect
 import re
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 PC16_CACHE_EVIDENCE_KEY = "pc16_cache_evidence_v1"
@@ -623,6 +624,8 @@ def build_pc16_attempt_evidence(
         ),
         "mirrored_observation": safe_identity.get("mirrored_observation") is True,
         "account_scope": _account_scope(safe_identity.get("account_scope")),
+        "started_at": _attempt_epoch(safe_identity.get("started_at")),
+        "completed_at": _attempt_epoch(safe_identity.get("completed_at")),
     }
     evidence.update(
         normalize_pc16_native_counts(
@@ -1277,6 +1280,49 @@ def _server_workload_flags(metadata: Any) -> dict[str, bool]:
     return flags
 
 
+def _attempt_epoch(value: Any) -> float | None:
+    """UTC epoch seconds for one attempt clock.
+
+    Numbers, numeric strings, and datetimes match comparison ``_as_epoch``.
+    RFC3339 seal timestamps are converted here so the stored value is a
+    number. A non-numeric string that is not a zoned timestamp stays null.
+    """
+
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            return float(cleaned)
+        except ValueError:
+            return _rfc3339_epoch(cleaned)
+    timestamp = getattr(value, "timestamp", None)
+    if callable(timestamp):
+        try:
+            return float(timestamp())
+        except (TypeError, ValueError, OSError):
+            return None
+    return None
+
+
+def _rfc3339_epoch(value: str) -> float | None:
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        return float(parsed.timestamp())
+    except (TypeError, ValueError, OSError):
+        return None
+
+
 def _logging_clock(kwargs: Any, name: str) -> Any:
     if not isinstance(kwargs, Mapping):
         return None
@@ -1290,6 +1336,41 @@ def _logging_clock(kwargs: Any, name: str) -> Any:
         if camel is not None and standard.get(camel) is not None:
             return standard.get(camel)
     return None
+
+
+def _assign_attempt_clocks(
+    identity: dict[str, Any],
+    matched_spec: Mapping[str, Any] | None,
+    call: Mapping[str, Any],
+) -> None:
+    """Put this attempt's own clocks on identity before evidence is built."""
+
+    if matched_spec is not None:
+        identity["started_at"] = matched_spec.get("started_at")
+        identity["completed_at"] = matched_spec.get("completed_at")
+        return
+    identity["started_at"] = _attempt_epoch(_logging_clock(call, "start_time"))
+    identity["completed_at"] = _attempt_epoch(_logging_clock(call, "end_time"))
+    if identity.get("terminal_outcome") == "unsent":
+        identity["started_at"] = None
+        identity["completed_at"] = None
+
+
+def _comparison_clock(
+    identity: Mapping[str, Any],
+    kwargs: Any,
+    field: str,
+    logging_name: str,
+) -> float | None:
+    """Use the attempt clock already chosen for this identity.
+
+    A missing key falls back to this callback's own logging clock. A present
+    null stays null, so a sealed attempt does not borrow the row clock.
+    """
+
+    if field in identity:
+        return _attempt_epoch(identity.get(field))
+    return _attempt_epoch(_logging_clock(kwargs, logging_name))
 
 
 def _side_channel(metadata: Any, count_metadata: Any) -> bool:
@@ -1397,8 +1478,8 @@ def _shipped_comparison(
         "retention": _retention(body),
         "session_headers": session_headers,
         "compaction": _compaction_requested(metadata, identity),
-        "started_at": _logging_clock(kwargs, "start_time"),
-        "completed_at": _logging_clock(kwargs, "end_time"),
+        "started_at": _comparison_clock(identity, kwargs, "started_at", "start_time"),
+        "completed_at": _comparison_clock(identity, kwargs, "completed_at", "end_time"),
         "proxy_response_cache": proxy_response_cache is True,
     }
     if ingress is not None:
@@ -1537,6 +1618,21 @@ def _map_sealed_outcome(outcome: Any) -> str | None:
     return "failed"
 
 
+def _sealed_attempt_times(entry: Mapping[str, Any], outcome: str) -> tuple[float | None, float | None]:
+    """Dispatch and completion epochs from this seal only.
+
+    ``followup_started_at_utc`` is not the dispatch start. An unsent attempt
+    has neither clock. A missing seal field stays null.
+    """
+
+    if outcome == "unsent":
+        return None, None
+    return (
+        _attempt_epoch(entry.get("dispatched_at_utc")),
+        _attempt_epoch(entry.get("native_terminal_observed_at_utc")),
+    )
+
+
 def _sealed_component(field: Any) -> Any:
     """One ``to_attempt_fields`` usage component. Absent stays absent."""
 
@@ -1641,11 +1737,14 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
         if outcome == "unsent":
             kind = "reservation"
         call_id = _clean_text(entry.get("litellm_call_id"))
+        started_at, completed_at = _sealed_attempt_times(entry, outcome)
         specs.append(
             {
                 "attempt_ordinal": ordinal,
                 "dispatch_kind": kind,
                 "terminal_outcome": outcome,
+                "started_at": started_at,
+                "completed_at": completed_at,
                 "attempt_id": _sealed_attempt_id(
                     explicit=_clean_text(entry.get("attempt_id")),
                     call_id=call_id,
@@ -1705,6 +1804,8 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
                 "attempt_id": f"{logical}:{kind}:{index}",
                 "wire_model": item.get("model"),
                 "resolved_provider": item.get("custom_llm_provider"),
+                "started_at": None,
+                "completed_at": None,
                 "sort": index,
             }
         )
@@ -1794,6 +1895,8 @@ def _evidence_for_spec(
     identity["attempt_ordinal"] = spec.get("attempt_ordinal")
     if spec.get("attempt_id"):
         identity["attempt_id"] = spec.get("attempt_id")
+    identity["started_at"] = spec.get("started_at")
+    identity["completed_at"] = spec.get("completed_at")
     # Sealed native tokens only. Do not replace them with a missing usage.
     return build_pc16_attempt_evidence(
         identity=identity,
@@ -1853,6 +1956,7 @@ def attach_pc16_generation_evidence(
         if matched_spec is not None and matched_spec.get("terminal_outcome") == "unsent":
             identity["terminal_outcome"] = "unsent"
             identity["dispatch_kind"] = "reservation"
+        _assign_attempt_clocks(identity, matched_spec, call)
         if usage is None and isinstance(matched_spec, Mapping) and matched_spec.get("native_usage"):
             usage = matched_spec.get("native_usage")
         count_metadata = _count_metadata_for_side_channel(

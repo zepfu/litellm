@@ -1,5 +1,6 @@
 """Native PC16 cache-count and attempt-identity tests."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -864,6 +865,9 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
                     "litellm_call_id": "call-sealed",
                     "terminal_outcome": "completed",
                     "model": "gpt-6-luna",
+                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
+                    "dispatched_at_utc": "2026-12-16T00:00:10Z",
+                    "native_terminal_observed_at_utc": "2026-12-16T00:00:12Z",
                     "account_label": "raw-account-label",
                     "account_hash": "ab" * 32,
                     "input_tokens": {
@@ -882,6 +886,8 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
                     "litellm_call_id": "call-sealed-retry",
                     "terminal_outcome": "failed",
                     "retry_parent": {"litellm_call_id": "call-sealed", "ordinal": 1},
+                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
+                    "dispatched_at_utc": "2026-12-16T00:01:00Z",
                     "model": "gpt-6-luna",
                     "account_label": "raw-account-label",
                     "input_tokens": {"state": "reported", "value": 40, "source": "response.usage.input_tokens"},
@@ -898,6 +904,8 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
         metadata=metadata,
         kwargs={
             "litellm_call_id": "call-sealed",
+            "start_time": datetime(2026, 12, 16, 0, 5, tzinfo=UTC),
+            "end_time": datetime(2026, 12, 16, 0, 5, 30, tzinfo=UTC),
             "standard_logging_object": {"metadata": {}, "request_tags": []},
         },
         usage=None,
@@ -919,6 +927,16 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
     assert attempts["call-sealed-retry"]["logical_call_id"] == "logical-sealed"
     assert attempts["call-sealed-retry"]["attempt_id"] != evidence["attempt_id"]
     assert attempts["call-sealed-retry"]["input"]["count"] == 40
+    primary_started = datetime.fromisoformat("2026-12-16T00:00:10+00:00").timestamp()
+    primary_completed = datetime.fromisoformat("2026-12-16T00:00:12+00:00").timestamp()
+    retry_started = datetime.fromisoformat("2026-12-16T00:01:00+00:00").timestamp()
+    row_started = datetime(2026, 12, 16, 0, 5, tzinfo=UTC).timestamp()
+    assert attempts["call-sealed"]["started_at"] == primary_started
+    assert attempts["call-sealed"]["completed_at"] == primary_completed
+    assert attempts["call-sealed-retry"]["started_at"] == retry_started
+    assert attempts["call-sealed-retry"]["completed_at"] is None
+    assert attempts["call-sealed"]["started_at"] != row_started
+    assert attempts["call-sealed-retry"]["started_at"] != attempts["call-sealed"]["started_at"]
     rendered = json.dumps(evidence)
     assert "raw-account-label" not in rendered
     assert evidence["account_scope"]["status"] == "unavailable"
@@ -933,6 +951,7 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
                     "ordinal": 1,
                     "litellm_call_id": "call-aborted",
                     "terminal_outcome": "pre_send_aborted",
+                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
                     "model": "gpt-6-luna",
                     "account_label": "raw-account-label",
                     "input_tokens": {"state": "absent", "value": None, "source": None},
@@ -945,6 +964,8 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
         metadata=aborted,
         kwargs={
             "litellm_call_id": "call-aborted",
+            "start_time": datetime(2026, 12, 16, 0, 5, tzinfo=UTC),
+            "end_time": datetime(2026, 12, 16, 0, 5, 30, tzinfo=UTC),
             "standard_logging_object": {"metadata": {}, "request_tags": []},
         },
         usage={"prompt_tokens": 10, "completion_tokens": 1},
@@ -957,5 +978,7 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
     assert unsent["attempt_id"] == "call-aborted"
     assert list(unsent["attempts"]) == ["call-aborted"]
     assert unsent["attempts"]["call-aborted"]["terminal_outcome"] == "unsent"
+    assert unsent["attempts"]["call-aborted"]["started_at"] is None
+    assert unsent["attempts"]["call-aborted"]["completed_at"] is None
     assert "raw-account-label" not in json.dumps(unsent)
     assert "response_cost_usd" not in unsent
