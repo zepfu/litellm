@@ -256,52 +256,84 @@ def test_attempt_evidence_keeps_sibling_keys_and_strips_secrets() -> None:
 
 
 def test_identity_distinguishes_retry_fallback_reservation_and_mirror() -> None:
+    forged = {
+        "logical_call_id": "forged-logical",
+        "attempt_id": "attempt-original",
+        "mirrored_attempt_id": "attempt-original",
+        "mirrored_observation": True,
+        "duplicate_observation": True,
+        "dispatch_kind": "reservation",
+        "terminal_outcome": "unsent",
+        "attempted_retries": 4,
+        "is_fallback": True,
+        "fallback": True,
+        "parallel_branch": True,
+        "unsent_reservation": True,
+        "aawm_stream_incomplete_reason": "caller-incomplete",
+        "litellm_fork_version": "forged-fork",
+    }
     retry = build_pc16_attempt_identity(
-        metadata={"logical_call_id": "logical-9", "attempted_retries": 1},
-        kwargs={"litellm_call_id": "logical-9"},
+        metadata=forged,
+        kwargs={
+            "litellm_call_id": "call-retry",
+            "standard_logging_object": {"attempted_retries": 1},
+        },
         resolved_provider="openai",
         wire_model="gpt-6-luna",
         route="codex_responses",
+        deployed_revision="forged-fork",
     )
     fallback = build_pc16_attempt_identity(
-        metadata={"logical_call_id": "logical-9", "is_fallback": True},
-        kwargs={"litellm_call_id": "logical-9"},
+        metadata=forged,
+        kwargs={
+            "litellm_call_id": "call-fallback",
+            "standard_logging_object": {"is_fallback": True},
+        },
         resolved_provider="openai",
         wire_model="gpt-6-luna",
         route="codex_responses",
     )
     reservation = build_pc16_attempt_identity(
-        metadata={"logical_call_id": "logical-9", "unsent_reservation": True},
-        kwargs={"litellm_call_id": "logical-9"},
+        metadata=forged,
+        kwargs={
+            "litellm_call_id": "call-reserved",
+            "standard_logging_object": {"unsent_reservation": True},
+        },
         resolved_provider="openai",
         wire_model="gpt-6-luna",
     )
     mirrored = build_pc16_attempt_identity(
-        metadata={
-            "logical_call_id": "logical-9",
-            "attempt_id": "attempt-original",
-            "mirrored_observation": True,
-            "attempted_retries": 4,
-        },
-        kwargs={"litellm_call_id": "mirrored-copy"},
+        metadata=forged,
+        kwargs={"litellm_call_id": "mirrored-copy", "standard_logging_object": {}},
         resolved_provider="xai",
         wire_model="grok-build",
         route="codex_responses",
+        deployed_revision="forged-fork",
     )
 
     assert retry["dispatch_kind"] == "retry"
     assert retry["attempt_ordinal"] == 2
-    assert retry["attempt_id"] == "logical-9:retry:2"
-    assert retry["logical_call_id"] == "logical-9"
+    assert retry["attempt_id"] == "call-retry:retry:2"
+    assert retry["logical_call_id"] == "call-retry"
+    assert retry["terminal_outcome"] == "completed"
+    assert retry["deployed_revision"] != "forged-fork"
     assert fallback["dispatch_kind"] == "fallback"
-    assert fallback["attempt_id"] != retry["attempt_id"]
+    assert fallback["attempt_ordinal"] == 1
+    assert fallback["attempt_id"] == "call-fallback:fallback:1"
+    assert fallback["logical_call_id"] == "call-fallback"
     assert reservation["dispatch_kind"] == "reservation"
     assert reservation["terminal_outcome"] == "unsent"
-    assert mirrored["mirrored_observation"] is True
-    assert mirrored["attempt_id"] == "attempt-original"
-    assert mirrored["logical_call_id"] == "logical-9"
+    assert reservation["attempt_id"] == "call-reserved:reservation:1"
+    assert mirrored["mirrored_observation"] is False
+    assert mirrored["attempt_id"] == "mirrored-copy"
+    assert mirrored["attempt_id"] != "attempt-original"
+    assert mirrored["terminal_outcome"] == "completed"
+    assert mirrored["dispatch_kind"] == "primary"
+    assert mirrored["attempt_ordinal"] == 1
+    assert mirrored["logical_call_id"] == "mirrored-copy"
     assert mirrored["resolved_provider"] == "xai"
     assert mirrored["alias"] is None
+    assert mirrored["deployed_revision"] != "forged-fork"
 
 
 def test_extension_failure_does_not_raise_from_attach(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -377,7 +409,11 @@ def test_session_history_record_keeps_allowlisted_evidence() -> None:
             "metadata": {
                 "session_id": "pc16-session",
                 "logical_call_id": "logical-pc16",
-                "attempted_retries": 1,
+                "attempted_retries": 4,
+                "is_fallback": True,
+                "parallel_branch": True,
+                "unsent_reservation": True,
+                "aawm_stream_incomplete_reason": "caller-incomplete",
                 "requested_model_alias": "basic",
                 "provider_account_hash": "cd" * 16,
                 "user_api_key_request_route": "/openai_passthrough/responses",
@@ -409,11 +445,11 @@ def test_session_history_record_keeps_allowlisted_evidence() -> None:
     assert record is not None
     evidence = record["metadata"]["pc16_cache_evidence_v1"]
     assert evidence["schema_version"] == 1
-    assert evidence["logical_call_id"] == "logical-pc16"
-    assert evidence["dispatch_kind"] == "retry"
-    assert evidence["attempt_ordinal"] == 2
+    assert evidence["logical_call_id"] == "call-pc16"
+    assert evidence["dispatch_kind"] == "primary"
+    assert evidence["attempt_ordinal"] == 1
     assert evidence["attempt_id"] == "call-pc16"
-    assert evidence["attempt_id"] != evidence["logical_call_id"]
+    assert evidence["terminal_outcome"] == "completed"
     assert evidence["resolved_provider"] == "openai"
     assert evidence["wire_model"] == "gpt-6-luna"
     assert evidence["alias"] == "basic"
@@ -623,11 +659,11 @@ def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None
     cancelled = attempts["logical-multi:fallback:2"]
     assert failed["dispatch_kind"] == "retry"
     assert failed["terminal_outcome"] == "failed"
-    assert failed["logical_call_id"] == "logical-multi"
+    assert failed["logical_call_id"] == "call-final"
     assert cancelled["dispatch_kind"] == "fallback"
     assert cancelled["terminal_outcome"] == "cancelled"
-    assert cancelled["logical_call_id"] == failed["logical_call_id"]
-    assert evidence["logical_call_id"] == failed["logical_call_id"]
+    assert cancelled["logical_call_id"] == "call-final"
+    assert evidence["logical_call_id"] == "call-final"
     assert len({failed["attempt_id"], cancelled["attempt_id"], evidence["attempt_id"]}) == 3
     assert attempts[evidence["attempt_id"]]["terminal_outcome"] == "completed"
     assert len(attempts) == 3
@@ -1020,61 +1056,119 @@ def test_token_principal_digest_and_user_id_is_not_a_principal() -> None:
     assert "bounded_attempt" not in unmarked
 
 
-def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
-    import json
+def _isolated_codex_transport(monkeypatch: pytest.MonkeyPatch, logical_request_id: str) -> dict:
+    """Stand-in transport. The real module is not part of this proof."""
 
-    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
-        mark_pc16_server_sealed_attempt,
+    import sys
+    from types import ModuleType
+
+    from starlette.requests import Request
+
+    module_name = "litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_prompt_cache_transport"
+    attempts: dict = {}
+    namespace = {
+        "version": 1,
+        "logical_request_id": logical_request_id,
+        "followup_started_at_utc": "2026-12-16T00:09:00Z",
+        "canonical_session_id": "0196c8c1-1111-7ccc-a1a1-000000000001",
+        "environment": "dev",
+        "predecessor": None,
+    }
+    stub = ModuleType(module_name)
+
+    def get_prompt_cache_attempt(_request: Request, ordinal: int):
+        record = attempts.get(ordinal)
+        if record is None:
+            return None
+        return SimpleNamespace(to_safe_mapping=lambda: dict(record))
+
+    def get_logical_prompt_cache_context(_request: Request):
+        return SimpleNamespace(to_namespace_mapping=lambda: dict(namespace))
+
+    stub.get_prompt_cache_attempt = get_prompt_cache_attempt  # type: ignore[attr-defined]
+    stub.get_logical_prompt_cache_context = get_logical_prompt_cache_context  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, module_name, stub)
+    from litellm.proxy.pass_through_endpoints import aawm_adapter_runtime
+
+    monkeypatch.setattr(aawm_adapter_runtime, "codex_prompt_cache_transport", stub, raising=False)
+    return {"attempts": attempts, "namespace": namespace}
+
+
+def _seal_context(**overrides):
+    base = {
+        "followup_started_at_utc": "2026-12-16T00:09:00Z",
+        "history_litellm_call_id": "call-sealed",
+        "retry_parent": None,
+        "dispatch_state": "dispatched",
+        "dispatched_at_utc": "2026-12-16T00:00:10Z",
+        "account_label": "raw-account-label",
+        "account_hash": "hash-a",
+        "model": "gpt-6-luna",
+        "is_follow_up": False,
+        "turn_state": {
+            "received": "received",
+            "verified": "verified",
+            "final_header_present": True,
+        },
+        "comparison": None,
+        "promotion_ticket": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def _usage_projection(native, prompt_tokens: int, cached_tokens: int, observed_at: str | None):
+    return native.NativeResponseProjection(
+        native_terminal_observed_at_utc=observed_at,
+        input_tokens=native.NativeUsage("reported", prompt_tokens, native._INPUT_TOKENS_PATH),
+        cached_tokens=native.NativeUsage("reported", cached_tokens, native._CACHED_TOKENS_PATH),
     )
 
+
+def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
+    )
+
+    transport = _isolated_codex_transport(monkeypatch, "logical-sealed")
+    request = Request({"type": "http", "method": "POST", "path": "/x"})
+    transport["attempts"][1] = _seal_context()
+    transport["attempts"][2] = _seal_context(
+        history_litellm_call_id="call-sealed-retry",
+        retry_parent={"litellm_call_id": "call-sealed", "ordinal": 1},
+        dispatched_at_utc="2026-12-16T00:01:00Z",
+    )
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=1,
+            terminal_outcome="completed",
+            projection=_usage_projection(native, 100, 80, "2026-12-16T00:00:12Z"),
+        )
+        is not None
+    )
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=2,
+            terminal_outcome="failed",
+            projection=_usage_projection(native, 40, 10, None),
+        )
+        is not None
+    )
     metadata = {
         "session_id": "sealed-session",
         "logical_call_id": "logical-sealed",
         "provider_account_hash": "ab" * 32,
-        "codex_prompt_cache_v1": {
-            "attempts": {
-                "1": {
-                    "ordinal": 1,
-                    "litellm_call_id": "call-sealed",
-                    "terminal_outcome": "completed",
-                    "model": "gpt-6-luna",
-                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
-                    "dispatched_at_utc": "2026-12-16T00:00:10Z",
-                    "native_terminal_observed_at_utc": "2026-12-16T00:00:12Z",
-                    "account_label": "raw-account-label",
-                    "account_hash": "ab" * 32,
-                    "input_tokens": {
-                        "state": "reported",
-                        "value": 100,
-                        "source": "response.usage.input_tokens",
-                    },
-                    "cached_tokens": {
-                        "state": "reported",
-                        "value": 80,
-                        "source": "response.usage.input_tokens_details.cached_tokens",
-                    },
-                },
-                "2": {
-                    "ordinal": 2,
-                    "litellm_call_id": "call-sealed-retry",
-                    "terminal_outcome": "failed",
-                    "retry_parent": {"litellm_call_id": "call-sealed", "ordinal": 1},
-                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
-                    "dispatched_at_utc": "2026-12-16T00:01:00Z",
-                    "model": "gpt-6-luna",
-                    "account_label": "raw-account-label",
-                    "input_tokens": {"state": "reported", "value": 40, "source": "response.usage.input_tokens"},
-                    "cached_tokens": {
-                        "state": "reported",
-                        "value": 10,
-                        "source": "response.usage.input_tokens_details.cached_tokens",
-                    },
-                },
-            }
-        },
     }
-    for entry in metadata["codex_prompt_cache_v1"]["attempts"].values():
-        mark_pc16_server_sealed_attempt(entry)
+    native.publish_prompt_cache_attempts(request=request, metadata=metadata, litellm_call_id="call-sealed")
+    native.publish_prompt_cache_attempts(request=request, metadata=metadata, litellm_call_id="call-sealed-retry")
     evidence = attach_pc16_generation_evidence(
         metadata=metadata,
         kwargs={
@@ -1117,25 +1211,40 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
     assert evidence["account_scope"]["status"] == "unavailable"
     assert "response_cost" not in evidence
 
+
+def test_sealed_pre_send_is_unsent(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
+    )
+
+    aborted_transport = _isolated_codex_transport(monkeypatch, "logical-aborted")
+    aborted_request = Request({"type": "http", "method": "POST", "path": "/x"})
+    aborted_transport["attempts"][1] = _seal_context(
+        history_litellm_call_id="call-aborted",
+        dispatch_state="pre_send_aborted",
+        dispatched_at_utc=None,
+    )
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=aborted_request,
+            ordinal=1,
+            terminal_outcome="failed",
+        )
+        is not None
+    )
     aborted = {
         "session_id": "aborted-session",
         "logical_call_id": "logical-aborted",
-        "codex_prompt_cache_v1": {
-            "attempts": {
-                "1": {
-                    "ordinal": 1,
-                    "litellm_call_id": "call-aborted",
-                    "terminal_outcome": "pre_send_aborted",
-                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
-                    "model": "gpt-6-luna",
-                    "account_label": "raw-account-label",
-                    "input_tokens": {"state": "absent", "value": None, "source": None},
-                    "cached_tokens": {"state": "absent", "value": None, "source": None},
-                }
-            }
-        },
     }
-    mark_pc16_server_sealed_attempt(aborted["codex_prompt_cache_v1"]["attempts"]["1"])
+    native.publish_prompt_cache_attempts(
+        request=aborted_request,
+        metadata=aborted,
+        litellm_call_id="call-aborted",
+    )
     unsent = attach_pc16_generation_evidence(
         metadata=aborted,
         kwargs={
@@ -1237,7 +1346,7 @@ def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts(
     assert evidence is not None
     attempts = evidence["attempts"]
     primary = attempts["call-same"]
-    retry = attempts["logical-same:retry:2"]
+    retry = attempts["call-same:retry:2"]
     assert primary["dispatch_kind"] == "primary"
     assert primary["terminal_outcome"] == "failed"
     assert primary["input"]["count"] == 12
@@ -1246,10 +1355,11 @@ def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts(
     assert retry["terminal_outcome"] == "completed"
     assert retry["input"]["count"] == 80
     assert retry["cached_read"]["count"] == 9
-    assert retry["logical_call_id"] == primary["logical_call_id"] == "logical-same"
+    assert retry["logical_call_id"] == primary["logical_call_id"] == "call-same"
     assert retry["attempt_id"] != primary["attempt_id"]
     assert "forged-primary" not in attempts
-    assert evidence["attempt_id"] == "logical-same:retry:2"
+    assert "logical-same:retry:2" not in attempts
+    assert evidence["attempt_id"] == "call-same:retry:2"
     replay = attach_pc16_generation_evidence(
         metadata=metadata,
         kwargs=kwargs,
@@ -1262,26 +1372,31 @@ def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts(
     assert _attempt_counts(replay) == _attempt_counts(evidence)
 
 
-def test_capped_previous_models_keep_sealed_attempt_ids() -> None:
-    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
-        mark_pc16_server_sealed_attempt,
+def test_capped_previous_models_keep_sealed_attempt_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
     )
 
-    attempts = {}
+    transport = _isolated_codex_transport(monkeypatch, "logical-cap")
+    request = Request({"type": "http", "method": "POST", "path": "/x"})
     previous_models = []
     for ordinal, retries, prompt_tokens in ((4, 3, 40), (5, 4, 50), (6, 5, 60)):
-        sealed = {
-            "ordinal": ordinal,
-            "litellm_call_id": f"call-cap-{ordinal}",
-            "terminal_outcome": "failed",
-            "dispatch_kind": "retry",
-            "attempt_id": f"sealed-cap-{ordinal}",
-            "model": "gpt-6-luna",
-            "input_tokens": {"state": "reported", "value": 1, "source": "response.usage.input_tokens"},
-            "cached_tokens": {"state": "absent", "value": None, "source": None},
-        }
-        mark_pc16_server_sealed_attempt(sealed)
-        attempts[str(ordinal)] = sealed
+        transport["attempts"][ordinal] = _seal_context(
+            history_litellm_call_id=f"call-cap-{ordinal}",
+            retry_parent={"litellm_call_id": "call-cap-1", "ordinal": 1},
+            dispatched_at_utc="2026-12-16T00:00:10Z",
+        )
+        assert (
+            native.seal_prompt_cache_attempt(
+                request=request,
+                ordinal=ordinal,
+                terminal_outcome="failed",
+                projection=_usage_projection(native, 1, 0, None),
+            )
+            is not None
+        )
         previous_models.append(
             {
                 "model": "gpt-6-luna",
@@ -1292,25 +1407,29 @@ def test_capped_previous_models_keep_sealed_attempt_ids() -> None:
                 "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 1},
             }
         )
-    dropped = {
-        "ordinal": 2,
-        "litellm_call_id": "call-cap-2",
-        "terminal_outcome": "failed",
-        "dispatch_kind": "retry",
-        "attempt_id": "sealed-cap-2",
-        "model": "gpt-6-luna",
-        "input_tokens": {"state": "reported", "value": 2, "source": "response.usage.input_tokens"},
-        "cached_tokens": {"state": "absent", "value": None, "source": None},
+    transport["attempts"][2] = _seal_context(
+        history_litellm_call_id="call-cap-2",
+        retry_parent={"litellm_call_id": "call-cap-1", "ordinal": 1},
+        dispatched_at_utc="2026-12-16T00:00:04Z",
+    )
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=2,
+            terminal_outcome="failed",
+            projection=_usage_projection(native, 2, 0, None),
+        )
+        is not None
+    )
+    metadata = {
+        "session_id": "cap-session",
+        "logical_call_id": "logical-cap",
+        "previous_models": previous_models,
     }
-    mark_pc16_server_sealed_attempt(dropped)
-    attempts["2"] = dropped
+    for call_id in ("call-cap-4", "call-cap-5", "call-cap-6", "call-cap-2"):
+        native.publish_prompt_cache_attempts(request=request, metadata=metadata, litellm_call_id=call_id)
     evidence = attach_pc16_generation_evidence(
-        metadata={
-            "session_id": "cap-session",
-            "logical_call_id": "logical-cap",
-            "codex_prompt_cache_v1": {"attempts": attempts},
-            "previous_models": previous_models,
-        },
+        metadata=metadata,
         kwargs={
             "litellm_call_id": "call-final",
             "standard_logging_object": {"metadata": {}, "request_tags": []},
@@ -1321,15 +1440,156 @@ def test_capped_previous_models_keep_sealed_attempt_ids() -> None:
     )
     assert evidence is not None
     stored = evidence["attempts"]
-    assert set(stored) == {"sealed-cap-4", "sealed-cap-5", "sealed-cap-6", "call-final"}
-    assert stored["sealed-cap-4"]["attempt_ordinal"] == 4
-    assert stored["sealed-cap-4"]["input"]["count"] == 40
-    assert stored["sealed-cap-5"]["input"]["count"] == 50
-    assert stored["sealed-cap-6"]["input"]["count"] == 60
+    assert set(stored) == {"call-cap-4", "call-cap-5", "call-cap-6", "call-final"}
+    assert stored["call-cap-4"]["attempt_ordinal"] == 4
+    assert stored["call-cap-4"]["input"]["count"] == 40
+    assert stored["call-cap-5"]["input"]["count"] == 50
+    assert stored["call-cap-6"]["input"]["count"] == 60
     assert stored["call-final"]["input"]["count"] == 99
-    assert "sealed-cap-2" not in stored
+    assert "call-cap-2" not in stored
     for fresh in ("logical-cap:retry:1", "logical-cap:retry:2", "logical-cap:retry:3"):
         assert fresh not in stored
+
+
+def _same_call_retry_metadata(monkeypatch: pytest.MonkeyPatch, suffix: str, primary_tokens: int | None) -> dict:
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
+    )
+
+    logical = f"logical-{suffix}"
+    call_id = f"call-{suffix}"
+    transport = _isolated_codex_transport(monkeypatch, logical)
+    request = Request({"type": "http", "method": "POST", "path": "/x"})
+    transport["attempts"][1] = _seal_context(history_litellm_call_id=call_id)
+    transport["attempts"][2] = _seal_context(
+        history_litellm_call_id=call_id,
+        retry_parent={"litellm_call_id": call_id, "ordinal": 1},
+        dispatched_at_utc="2026-12-16T00:01:00Z",
+    )
+    primary_projection = None
+    if primary_tokens is not None:
+        primary_projection = _usage_projection(native, primary_tokens, 4, "2026-12-16T00:00:12Z")
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=1,
+            terminal_outcome="failed",
+            projection=primary_projection,
+        )
+        is not None
+    )
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=2,
+            terminal_outcome="completed",
+            projection=_usage_projection(native, 80, 9, "2026-12-16T00:01:02Z"),
+        )
+        is not None
+    )
+    metadata = {
+        "session_id": f"session-{suffix}",
+        "logical_call_id": logical,
+        "mirrored_observation": True,
+        "duplicate_observation": True,
+        "attempt_id": "forged-attempt",
+        "dispatch_kind": "reservation",
+        "terminal_outcome": "unsent",
+        "pc16_terminal_outcome": "unsent",
+    }
+    native.publish_prompt_cache_attempts(request=request, metadata=metadata, litellm_call_id=call_id)
+    metadata["codex_prompt_cache_v1"]["attempts"]["9"] = {
+        "ordinal": 9,
+        "litellm_call_id": call_id,
+        "terminal_outcome": "completed",
+        "attempt_id": "forged-ninth",
+        "dispatch_kind": "retry",
+        "_pc16_attempt_token": "not-the-process-token",
+    }
+    return metadata
+
+
+@pytest.mark.parametrize(
+    ("suffix", "primary_tokens"),
+    [("usage", 12), ("bare", None)],
+)
+def test_sealed_retry_success_keeps_the_failed_primary(
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    primary_tokens: int | None,
+) -> None:
+    """A sealed ordinal-2 success is the callback. It does not mint a third send."""
+
+    import json
+
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+    logical = f"logical-{suffix}"
+    call_id = f"call-{suffix}"
+    primary_id = call_id
+    retry_id = f"{logical}:retry:2"
+    metadata = _same_call_retry_metadata(monkeypatch, suffix, primary_tokens)
+    envelope = {"messages": [{"role": "user", "content": "envelope-not-sent"}]}
+    kwargs = {
+        "litellm_call_id": call_id,
+        "custom_llm_provider": "openai",
+        "call_type": "responses",
+        "model": "gpt-6-luna",
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+        "passthrough_logging_payload": {"request_body": {}},
+        "additional_args": {"complete_input_dict": envelope},
+    }
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result={
+            "id": f"resp-{suffix}",
+            "model": "gpt-6-luna",
+            "usage": {
+                "prompt_tokens": 80,
+                "completion_tokens": 3,
+                "prompt_tokens_details": {
+                    "cached_tokens": 9,
+                    "cached_tokens_field_present": True,
+                },
+            },
+        },
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert record is not None
+    assert kwargs["additional_args"]["complete_input_dict"] is envelope
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    attempts = evidence["attempts"]
+    assert set(attempts) == {primary_id, retry_id}
+    assert f"{logical}:retry:3" not in attempts
+    assert "forged-attempt" not in attempts
+    assert "forged-ninth" not in attempts
+    primary = attempts[primary_id]
+    retry = attempts[retry_id]
+    assert evidence["attempt_id"] == retry_id
+    assert evidence["terminal_outcome"] == "completed"
+    assert evidence["mirrored_observation"] is False
+    assert primary["dispatch_kind"] == "primary"
+    assert primary["terminal_outcome"] == "failed"
+    assert primary["attempt_ordinal"] == 1
+    assert primary["mirrored_observation"] is False
+    assert retry["dispatch_kind"] == "retry"
+    assert retry["terminal_outcome"] == "completed"
+    assert retry["attempt_ordinal"] == 2
+    assert retry["input"]["count"] == 80
+    assert retry["cached_read"]["count"] == 9
+    if primary_tokens is None:
+        assert primary["input"]["count"] is None
+    else:
+        assert primary["input"]["count"] == primary_tokens
+        assert primary["cached_read"]["count"] == 4
+    rendered = json.dumps(record["metadata"])
+    assert "_pc16_attempt_token" not in rendered
+    assert "not-the-process-token" not in rendered
+    assert "raw-account-label" not in rendered
 
 
 def test_preflight_false_is_unsent_and_a_missing_flag_is_not() -> None:
@@ -1490,3 +1750,129 @@ def test_caller_cause_is_absent_and_parsed_provider_code_stays_bounded() -> None
                 continue
             assert evidence["bounded_attempt"].get("provider_reported_cause") != rejected
             assert evidence["comparison"].get("provider_reported_cause") != rejected
+
+
+class _PassThroughRequest:
+    def __init__(self) -> None:
+        self.headers: dict = {}
+        self.method = "POST"
+        self.url = "http://localhost/v1/responses"
+
+
+def _body_flag_record(flag: dict) -> dict:
+    """Real pass-through kwargs, then the session-history record."""
+
+    import sys
+    import types
+    from datetime import datetime
+
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is None:
+        proxy_server = types.ModuleType("litellm.proxy.proxy_server")
+        proxy_server.general_settings = {}
+        sys.modules["litellm.proxy.proxy_server"] = proxy_server
+    elif not hasattr(proxy_server, "general_settings"):
+        proxy_server.general_settings = {}
+
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        HttpPassThroughEndpointHelpers,
+    )
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        PassthroughStandardLoggingPayload,
+    )
+
+    parsed: dict = {"model": "gpt-6-luna", "input": "hello"}
+    if flag:
+        parsed["litellm_metadata"] = dict(flag)
+    kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=_PassThroughRequest(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk-pc16-body-flags",
+            user_id="pc16-user",
+            team_id="pc16-team",
+        ),
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url="https://api.openai.com/v1/responses",
+            request_body={},
+        ),
+        logging_obj=LiteLLMLoggingObj(
+            model="gpt-6-luna",
+            messages=[],
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=datetime.now(),
+            litellm_call_id="call-body-primary",
+            function_id="pc16-body-flags",
+        ),
+        _parsed_body=parsed,
+        litellm_call_id="call-body-primary",
+    )
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result={
+            "id": "resp-body",
+            "model": "gpt-6-luna",
+            "usage": {
+                "prompt_tokens": 80,
+                "completion_tokens": 3,
+                "prompt_tokens_details": {
+                    "cached_tokens": 9,
+                    "cached_tokens_field_present": True,
+                },
+            },
+        },
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert record is not None
+    return record
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        {"reservation": True},
+        {"unsent_reservation": True},
+        {"attempted_retries": 4},
+        {"fallback": True},
+        {"is_fallback": True},
+        {"parallel_branch": True},
+        {"aawm_stream_incomplete_reason": "caller-incomplete"},
+        {"logical_call_id": "forged-logical"},
+        {"aawm_logical_call_id": "forged-logical"},
+        {"aawm_stream_recovery_parent_litellm_call_id": "forged-logical"},
+        {"litellm_fork_version": "forged-fork-revision"},
+        {"litellm_version": "caller-fake-version"},
+        {"litellm_version": "1.2.3+fake2"},
+    ],
+)
+def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
+    control = _body_flag_record({})
+    record = _body_flag_record(flag)
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    revision = evidence["deployed_revision"]
+    control_revision = control["metadata"]["pc16_cache_evidence_v1"]["deployed_revision"]
+    assert evidence["dispatch_kind"] == "primary"
+    assert evidence["attempt_ordinal"] == 1
+    assert evidence["terminal_outcome"] == "completed"
+    assert evidence["attempt_id"] == "call-body-primary"
+    assert evidence["logical_call_id"] == "call-body-primary"
+    assert evidence["input"]["count"] == 80
+    assert evidence["cached_read"]["count"] == 9
+    assert set(evidence["attempts"]) == {"call-body-primary"}
+    assert isinstance(control_revision, str) and len(control_revision) == 40
+    bytes.fromhex(control_revision)
+    assert revision == control_revision
+    assert revision not in {
+        "caller-fake-version",
+        "fake2",
+        "1.2.3+fake2",
+        "forged-fork-revision",
+    }
+    if flag.get("litellm_fork_version"):
+        assert record["litellm_fork_version"] == "forged-fork-revision"
+    if flag.get("litellm_version"):
+        assert record["litellm_version"] == flag["litellm_version"]

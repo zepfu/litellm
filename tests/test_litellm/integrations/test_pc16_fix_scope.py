@@ -371,5 +371,5 @@ def test_removed_field_status_survives_accounting_and_attempt_merge():
     assert "removed" not in kept
     combined = merge_pc16_cache_evidence(kept, evidence)
     assert "comparison" not in combined["attempts"]["attempt-legacy"]
-    assert combined["attempts"]["attempt-removed"]["comparison"]["fields"]["tools"] == "removed"
-    assert combined["attempts"]["attempt-removed"]["comparison"]["fields"]["cache_key"] == "removed"
+    assert combined["attempts"]["call-removed"]["comparison"]["fields"]["tools"] == "removed"
+    assert combined["attempts"]["call-removed"]["comparison"]["fields"]["cache_key"] == "removed"

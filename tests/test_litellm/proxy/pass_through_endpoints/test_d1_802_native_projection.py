@@ -348,8 +348,9 @@ def test_pending_header_and_body_evidence_merge_at_seal_and_publish_closed_envel
     assert entry["retry_parent"] == {"litellm_call_id": "call-row-0", "ordinal": 1}
     assert entry["is_follow_up"] is True
 
-    # Exactly the validator's closed attempt key set; no raw payload leaks.
-    assert set(entry) == {
+    # Closed attempt fields only, plus the process-local seal mark.
+    # Durable validation strips that mark before JSON or the database.
+    assert set(entry) - {"_pc16_attempt_token"} == {
         "ordinal",
         "litellm_call_id",
         "retry_parent",

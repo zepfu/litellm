@@ -134,7 +134,7 @@ def _kwargs(
     if messages is not None:
         kwargs["messages"] = messages
     if retries is not None:
-        metadata["attempted_retries"] = retries
+        kwargs["standard_logging_object"]["attempted_retries"] = retries
     if proxy_body is not None:
         kwargs["litellm_params"]["proxy_server_request"] = {"body": proxy_body, "headers": {}}
     envelope = {"model": model, "messages": [{"role": "user", "content": "envelope-not-sent"}]}

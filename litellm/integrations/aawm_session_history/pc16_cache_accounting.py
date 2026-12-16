@@ -14,6 +14,8 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 PC16_CACHE_EVIDENCE_KEY = "pc16_cache_evidence_v1"
@@ -778,34 +780,22 @@ def _int_or_none(value: Any) -> int | None:
     return value
 
 
-def _first_int(*values: Any) -> int | None:
-    for value in values:
-        parsed = _int_or_none(value)
-        if parsed is not None:
-            return parsed
-    return None
-
-
 def _dispatch_and_ordinal(
     metadata: Mapping[str, Any],
     standard: Mapping[str, Any],
 ) -> tuple[str, int]:
-    explicit = metadata.get("dispatch_kind") or metadata.get("pc16_dispatch_kind")
-    retries = _first_int(
-        metadata.get("attempted_retries"),
-        standard.get("attempted_retries"),
-    )
+    """Kind and ordinal from the logging payload. Merged request metadata is not a dispatch."""
+
+    del metadata
+    retries = _int_or_none(standard.get("attempted_retries"))
     fallback = (
-        metadata.get("is_fallback") is True
-        or metadata.get("fallback") is True
-        or metadata.get("failover") is True
-        or bool(metadata.get("fallback_model_group"))
+        standard.get("is_fallback") is True
+        or standard.get("fallback") is True
+        or standard.get("failover") is True
     )
-    parallel = metadata.get("parallel_branch") is True or metadata.get("is_parallel_request") is True
-    reservation = metadata.get("reservation") is True or metadata.get("unsent_reservation") is True
-    if isinstance(explicit, str) and explicit in _DISPATCH_KINDS:
-        kind = explicit
-    elif reservation:
+    parallel = standard.get("parallel_branch") is True or standard.get("is_parallel_request") is True
+    reservation = standard.get("reservation") is True or standard.get("unsent_reservation") is True
+    if reservation:
         kind = "reservation"
     elif fallback:
         kind = "fallback"
@@ -815,9 +805,6 @@ def _dispatch_and_ordinal(
         kind = "retry"
     else:
         kind = "primary"
-    supplied = _int_or_none(metadata.get("attempt_ordinal"))
-    if supplied is not None and supplied >= 1:
-        return kind, supplied
     if kind == "retry":
         return kind, (retries or 1) + 1
     return kind, 1
@@ -896,6 +883,226 @@ def _scope_from_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     return _account_scope({"status": "trustworthy", "scope_digest": digest})
 
 
+_CALLER_IDENTITY_KEYS = frozenset(
+    {
+        "mirrored_observation",
+        "duplicate_observation",
+        "attempt_id",
+        "mirrored_attempt_id",
+        "dispatch_kind",
+        "pc16_dispatch_kind",
+        "terminal_outcome",
+        "pc16_terminal_outcome",
+        "attempt_ordinal",
+        "attempted_retries",
+        "is_fallback",
+        "fallback",
+        "failover",
+        "fallback_model_group",
+        "parallel_branch",
+        "is_parallel_request",
+        "reservation",
+        "unsent_reservation",
+        "aawm_stream_incomplete_reason",
+        "aawm_stream_incomplete",
+        "logical_call_id",
+        "aawm_logical_call_id",
+        "aawm_stream_recovery_parent_litellm_call_id",
+        "cancelled",
+        "litellm_fork_version",
+    }
+)
+
+
+def _recorded_exception_was_cancelled(value: Any) -> bool:
+    if value is None or isinstance(value, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+        return False
+    return _cancelled_dispatch(value)
+
+
+def _exception_was_not_dispatched(value: Any) -> bool:
+    """Server exception fact. A caller string or metadata flag is not one."""
+
+    if value is None or isinstance(value, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+        return False
+    if getattr(value, "attempted_provider_call", None) is False:
+        return True
+    text = f"{type(value).__name__} {getattr(value, 'message', '')} {value}".lower()
+    return "pre_send_aborted" in text or "pre-send aborted" in text
+
+
+def _standard_status_is_incomplete(standard: Mapping[str, Any]) -> bool:
+    values = [standard.get("status")]
+    fields = standard.get("status_fields")
+    if isinstance(fields, Mapping):
+        values.append(fields.get("llm_api_status"))
+    for value in values:
+        if isinstance(value, str) and value.strip().lower() in {"incomplete", "response.incomplete"}:
+            return True
+    return False
+
+
+_CHECKOUT_PARENTS = 3
+_GIT_TEXT_LIMIT = 128
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _read_limited(path: Path) -> str | None:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.read(_GIT_TEXT_LIMIT)
+    except OSError:
+        return None
+
+
+def _sha_text(value: str | None) -> str | None:
+    if not value or not value.strip():
+        return None
+    line = value.strip().splitlines()[0].strip().lower()
+    if _GIT_SHA_RE.fullmatch(line):
+        return line
+    return None
+
+
+def _ref_file(git_dir: Path, ref: str) -> Path | None:
+    parts = ref.split("/")
+    if len(parts) < 2 or parts[0] != "refs" or any(part in {"", ".", ".."} for part in parts):
+        return None
+    candidate = git_dir.joinpath(*parts)
+    try:
+        candidate.resolve().relative_to(git_dir.resolve())
+    except (OSError, ValueError):
+        return None
+    return candidate
+
+
+def _git_dir(root: Path) -> Path | None:
+    entry = root / ".git"
+    if entry.is_dir():
+        return entry
+    if not entry.is_file():
+        return None
+    text = _read_limited(entry)
+    if text is None or not text.strip():
+        return None
+    line = text.strip().splitlines()[0].strip()
+    prefix = "gitdir:"
+    if not line.startswith(prefix):
+        return None
+    raw = line[len(prefix) :].strip()
+    if not raw or "\x00" in raw:
+        return None
+    git_dir = Path(raw)
+    if not git_dir.is_absolute():
+        git_dir = entry.parent / git_dir
+    if not git_dir.is_dir():
+        return None
+    return git_dir
+
+
+def _sha_at_ref(git_dir: Path, ref: str) -> str | None:
+    direct = _ref_file(git_dir, ref)
+    if direct is not None:
+        found = _sha_text(_read_limited(direct))
+        if found is not None:
+            return found
+    common_text = _read_limited(git_dir / "commondir")
+    if common_text is None or not common_text.strip():
+        return None
+    common = Path(common_text.strip().splitlines()[0].strip())
+    if not common.is_absolute():
+        common = git_dir / common
+    if not common.is_dir():
+        return None
+    loose = _ref_file(common, ref)
+    if loose is None:
+        return None
+    return _sha_text(_read_limited(loose))
+
+
+@lru_cache(maxsize=1)
+def _deployment_checkout_revision() -> str | None:
+    """Checkout HEAD for this process. One read. Package versions are not a revision."""
+
+    try:
+        root = Path(__file__).resolve().parents[_CHECKOUT_PARENTS]
+    except (IndexError, OSError):
+        return None
+    package = root / "litellm"
+    try:
+        owned = Path(__file__).resolve().is_relative_to(package.resolve())
+    except (OSError, ValueError):
+        return None
+    if not owned or not (package / "__init__.py").is_file():
+        return None
+    git_dir = _git_dir(root)
+    if git_dir is None:
+        return None
+    head = _read_limited(git_dir / "HEAD")
+    sha = _sha_text(head)
+    if sha is not None:
+        return sha
+    if head is None or not head.strip():
+        return None
+    line = head.strip().splitlines()[0].strip()
+    prefix = "ref:"
+    if not line.startswith(prefix):
+        return None
+    ref = line[len(prefix) :].strip()
+    if not ref.startswith("refs/"):
+        return None
+    return _sha_at_ref(git_dir, ref)
+
+
+def _revision_for_pc16(metadata: Mapping[str, Any], supplied: Any) -> str | None:
+    """PC16 revision from the process checkout. Caller version strings are not used."""
+
+    del metadata, supplied
+    return _deployment_checkout_revision()
+
+
+def _sealed_namespace_logical_id(metadata: Mapping[str, Any]) -> str | None:
+    """Logical id frozen on a namespace this process sealed."""
+
+    namespace = metadata.get("codex_prompt_cache_v1")
+    if not isinstance(namespace, Mapping):
+        return None
+    attempts = namespace.get("attempts")
+    if not isinstance(attempts, Mapping):
+        return None
+    sealed = any(
+        isinstance(entry, Mapping) and entry.get("_pc16_attempt_token") is _PC16_ATTEMPT_TOKEN
+        for entry in attempts.values()
+    )
+    if not sealed:
+        return None
+    return _clean_text(namespace.get("logical_request_id"))
+
+
+def _outcome_from_server_facts(
+    call: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    standard: Mapping[str, Any],
+    dispatch_kind: str,
+) -> str:
+    """Outcome from sealed-independent server facts. Caller outcome strings are not facts."""
+
+    del metadata
+    current = call.get("exception")
+    original = call.get("original_exception")
+    if _exception_was_not_dispatched(current) or _exception_was_not_dispatched(original):
+        return "unsent"
+    if _recorded_exception_was_cancelled(current) or _recorded_exception_was_cancelled(original):
+        return "cancelled"
+    if current is not None or original is not None:
+        return "failed"
+    if _standard_status_is_incomplete(standard):
+        return "incomplete"
+    if dispatch_kind == "reservation":
+        return "unsent"
+    return "completed"
+
+
 def build_pc16_attempt_identity(
     *,
     metadata: Mapping[str, Any] | None = None,
@@ -908,43 +1115,23 @@ def build_pc16_attempt_identity(
     deployed_revision: Any = None,
     inbound_alias: Any = None,
 ) -> dict[str, Any]:
-    """Identity for one upstream attempt. Mirrored rows reuse the original attempt."""
+    """Identity for one upstream attempt. Caller flags cannot rename or mirror it."""
     meta = metadata if isinstance(metadata, Mapping) else {}
     call = kwargs if isinstance(kwargs, Mapping) else {}
     standard = call.get("standard_logging_object")
     if not isinstance(standard, Mapping):
         standard = {}
-    mirrored = meta.get("mirrored_observation") is True or meta.get("duplicate_observation") is True
-    dispatch_kind, attempt_ordinal = _dispatch_and_ordinal(meta, standard)
-    logical_call_id = _clean_text(
-        meta.get("logical_call_id")
-        or meta.get("aawm_logical_call_id")
-        or meta.get("aawm_stream_recovery_parent_litellm_call_id")
-        or call.get("litellm_call_id")
-    )
+    # merged request metadata can carry these. Sealed attempts and recorded
+    # exceptions are applied by the caller of this helper, not by these keys.
+    server_meta = {key: value for key, value in meta.items() if key not in _CALLER_IDENTITY_KEYS}
+    dispatch_kind, attempt_ordinal = _dispatch_and_ordinal(server_meta, standard)
+    logical_call_id = _sealed_namespace_logical_id(meta) or _clean_text(call.get("litellm_call_id"))
     call_id = _clean_text(call.get("litellm_call_id")) or logical_call_id
-    supplied_attempt = _clean_text(meta.get("attempt_id") or meta.get("mirrored_attempt_id"))
-    if mirrored:
-        attempt_id = supplied_attempt or logical_call_id
-    elif supplied_attempt is not None:
-        attempt_id = supplied_attempt
-    elif dispatch_kind == "primary" and attempt_ordinal == 1 or call_id is not None and call_id != logical_call_id:
+    if dispatch_kind == "primary" and attempt_ordinal == 1 or call_id is not None and call_id != logical_call_id:
         attempt_id = call_id
     else:
         attempt_id = f"{logical_call_id or call_id}:{dispatch_kind}:{attempt_ordinal}"
-    explicit_outcome = meta.get("terminal_outcome") or meta.get("pc16_terminal_outcome")
-    if isinstance(explicit_outcome, str) and explicit_outcome in _TERMINAL_OUTCOMES:
-        terminal_outcome = explicit_outcome
-    elif meta.get("cancelled") is True:
-        terminal_outcome = "cancelled"
-    elif meta.get("aawm_stream_incomplete_reason"):
-        terminal_outcome = "incomplete"
-    elif call.get("exception") is not None or call.get("original_exception") is not None:
-        terminal_outcome = "failed"
-    elif dispatch_kind == "reservation":
-        terminal_outcome = "unsent"
-    else:
-        terminal_outcome = "completed"
+    terminal_outcome = _outcome_from_server_facts(call, server_meta, standard, dispatch_kind)
     model = _clean_text(wire_model)
     provider = resolve_pc16_provider(resolved_provider, model, route, _alias_name(meta, inbound_alias, model))
     return {
@@ -956,11 +1143,11 @@ def build_pc16_attempt_identity(
         "endpoint": _clean_text(endpoint) or _clean_text(meta.get("user_api_key_request_route")),
         "alias": _alias_name(meta, inbound_alias, model),
         "environment": _clean_text(environment),
-        "deployed_revision": _clean_text(deployed_revision),
+        "deployed_revision": _revision_for_pc16(meta, deployed_revision),
         "terminal_outcome": terminal_outcome,
         "dispatch_kind": dispatch_kind,
-        "mirrored_observation": mirrored,
-        "account_scope": _scope_from_metadata(meta),
+        "mirrored_observation": False,
+        "account_scope": _scope_from_metadata(server_meta),
     }
 
 
@@ -2244,7 +2431,7 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
     attempts = namespace.get("attempts")
     if not isinstance(attempts, Mapping):
         return []
-    logical = _clean_text(metadata.get("logical_request_id")) or _clean_text(metadata.get("logical_call_id"))
+    logical = _clean_text(namespace.get("logical_request_id"))
     primary_call_id = None
     for entry in attempts.values():
         if isinstance(entry, Mapping) and _ordinal_int(entry.get("ordinal"), 0) == 1:
@@ -2260,16 +2447,14 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
         ordinal = _ordinal_int(entry.get("ordinal", key), 0)
         if ordinal < 1:
             continue
-        kind = entry.get("dispatch_kind")
-        if kind not in _DISPATCH_KINDS:
-            if entry.get("retry_parent") or entry.get("parent"):
-                kind = "retry"
-            elif entry.get("is_fallback") is True or entry.get("fallback") is True:
-                kind = "fallback"
-            elif ordinal == 1:
-                kind = "primary"
-            else:
-                kind = "retry"
+        # Kind and id come from the seal shape. Caller attempt_id and
+        # dispatch_kind on the same dict must not rename the attempt.
+        if entry.get("retry_parent") or entry.get("parent"):
+            kind = "retry"
+        elif ordinal == 1:
+            kind = "primary"
+        else:
+            kind = "retry"
         outcome = _map_sealed_outcome(entry.get("terminal_outcome"))
         if outcome is None:
             continue
@@ -2285,7 +2470,7 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "started_at": started_at,
                 "completed_at": completed_at,
                 "attempt_id": _sealed_attempt_id(
-                    explicit=_clean_text(entry.get("attempt_id")),
+                    explicit=None,
                     call_id=call_id,
                     logical=logical,
                     primary_call_id=primary_call_id,
@@ -2514,16 +2699,52 @@ def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) ->
     return sealed
 
 
+def _sealed_same_call_success(
+    specs: list[dict[str, Any]],
+    current_call: str,
+) -> dict[str, Any] | None:
+    """Sealed successful retry for this call. Ordinal 2 wins when it is present."""
+
+    found: list[dict[str, Any]] = []
+    for spec in specs:
+        if _clean_text(spec.get("litellm_call_id")) != current_call:
+            continue
+        if spec.get("dispatch_kind") != "retry":
+            continue
+        if spec.get("terminal_outcome") not in {"completed", "incomplete"}:
+            continue
+        ordinal = spec.get("attempt_ordinal")
+        if isinstance(ordinal, int) and ordinal >= 2:
+            found.append(spec)
+    for spec in found:
+        if spec.get("attempt_ordinal") == 2:
+            return spec
+    return found[0] if found else None
+
+
 def _retarget_same_call_retry(
     identity: dict[str, Any],
     specs: list[dict[str, Any]],
     call: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """The successful same-call retry is not a second copy of the failed primary."""
+    """Bind a success callback to the sealed retry. Do not mint another send."""
 
     current_call = _clean_text(call.get("litellm_call_id"))
     if current_call is None:
         return identity
+    if identity.get("terminal_outcome") in {"completed", "incomplete"}:
+        sealed_success = _sealed_same_call_success(specs, current_call)
+        if sealed_success is not None:
+            updated = dict(identity)
+            updated["logical_call_id"] = _clean_text(identity.get("logical_call_id")) or current_call
+            updated["dispatch_kind"] = sealed_success.get("dispatch_kind")
+            updated["attempt_ordinal"] = sealed_success.get("attempt_ordinal")
+            if sealed_success.get("attempt_id"):
+                updated["attempt_id"] = sealed_success.get("attempt_id")
+            outcome = sealed_success.get("terminal_outcome")
+            if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
+                updated["terminal_outcome"] = outcome
+            return updated
     same = [
         spec
         for spec in specs
