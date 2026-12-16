@@ -702,23 +702,32 @@ async def test_empty_principal_and_chat_completions_stay_unknown(
 
 
 @pytest.mark.asyncio
-async def test_server_subagent_and_auto_review_are_separate(
+async def test_cached_inventory_body_stays_ordinary_when_quota_is_exempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fastapi import Response
 
-    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
-        activate_codex_auto_review_session_identity,
+    from litellm.proxy.common_utils.http_parsing_utils import (
+        _safe_get_request_parsed_body,
+        _safe_set_request_parsed_body,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_request_policy.observability_metadata import (
+        _merge_litellm_metadata,
     )
 
     route = _install_responses_route(monkeypatch)
 
     async def _select(request, request_body=None, **kwargs):
-        del request, kwargs
+        del kwargs
+        merged = _merge_litellm_metadata(
+            request_body if isinstance(request_body, dict) else {},
+            extra_fields={"codex_oauth_direct_inventory": True},
+        )
+        _safe_set_request_parsed_body(request, merged)
         return (
             SimpleNamespace(headers={"authorization": "Bearer server"}),
             {"ordinary_quota_applicable": False},
-            request_body,
+            merged,
         )
 
     monkeypatch.setattr(route["routes"], "_should_use_direct_codex_oauth_inventory", lambda *_a, **_k: True)
@@ -727,19 +736,32 @@ async def test_server_subagent_and_auto_review_are_separate(
         "select_and_bind_direct_codex_oauth_inventory",
         _select,
     )
-    subagent_headers = {**route["headers"], "x-openai-subagent": "child-agent"}
-    subagent_parsed = await _post_responses(
-        route,
+    # No Codex-native marker. The inventory bind is the positive ordinary stamp.
+    # Quota exemption plus a caller subagent header must not become subagent.
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
         _untrusted_ordinary_body(),
-        route["principal"],
-        subagent_headers,
+        {"content-type": "application/json", "x-openai-subagent": "child-agent"},
     )
-    subagent_evidence = _callback_evidence(subagent_parsed["litellm_metadata"])
-    assert subagent_evidence["classification"]["workload"] == "subagent"
-    assert subagent_evidence["classification"]["workload_source"] == "ingress"
-    assert "_pc16_subagent_token" not in json.dumps(subagent_parsed["litellm_metadata"])
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        request,
+        Response(),
+        route["principal"],
+    )
+    cached = _safe_get_request_parsed_body(request)
+    assert isinstance(cached, dict)
+    cached_evidence = _callback_evidence(cached["litellm_metadata"])
+    assert cached_evidence["classification"]["workload"] == "ordinary"
+    assert cached_evidence["classification"]["workload_source"] == "ingress"
+    assert cached_evidence["classification"]["workload"] != "subagent"
+    assert "_pc16_" not in json.dumps(cached["litellm_metadata"])
 
     monkeypatch.setattr(route["routes"], "_should_use_direct_codex_oauth_inventory", lambda *_a, **_k: False)
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
+        activate_codex_auto_review_session_identity,
+    )
+
     review_request = _http_request(
         "/openai_passthrough/v1/responses",
         _untrusted_ordinary_body(),
@@ -760,6 +782,110 @@ async def test_server_subagent_and_auto_review_are_separate(
     assert review_evidence["classification"]["workload"] == "auto_review"
     assert review_evidence["classification"]["workload_source"] == "ingress"
     assert "_pc16_auto_review_token" not in json.dumps(review_metadata)
+
+
+@pytest.mark.asyncio
+async def test_alias_deepcopy_keeps_the_ordinary_workload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+        attempt_records,
+    )
+
+    route = _install_responses_route(monkeypatch)
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        route["headers"],
+    )
+    from fastapi import Response
+
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        request,
+        Response(),
+        route["principal"],
+    )
+    stamped = route["parsed"][-1]
+    copied = attempt_records._add_codex_auto_agent_alias_metadata(
+        stamped,
+        request=request,
+        selection={
+            "candidate": {
+                "provider": "openai",
+                "model": "gpt-5",
+                "route_family": "codex_responses",
+                "last_resort": False,
+            },
+            "lane_key": "openai:gpt-5",
+            "alias_model": "codex-auto-agent",
+            "selection_reason": "round_robin",
+            "skipped": [],
+        },
+        attempts=[],
+    )
+    copied_evidence = _callback_evidence(copied["litellm_metadata"])
+    assert copied_evidence["classification"]["workload"] == "ordinary"
+    assert copied_evidence["classification"]["workload_source"] == "ingress"
+    assert "_pc16_" not in json.dumps(copied["litellm_metadata"])
+
+
+@pytest.mark.asyncio
+async def test_muse_return_keeps_the_established_workload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints import muse_code_gateway as muse
+
+    route = _install_responses_route(monkeypatch)
+    monkeypatch.setenv(muse.AAWM_MUSE_CODE_FACADE_ENABLED_ENV, "1")
+    monkeypatch.setattr(muse, "load_muse_code_server_bearer", lambda: "server-bearer")
+    captured: dict = {}
+
+    async def _send(**kwargs):
+        captured["body"] = kwargs.get("provider_bound_body")
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, json={"id": "muse-ok"}))
+        client = httpx.AsyncClient(transport=transport)
+        upstream = client.build_request("POST", "https://example.test/v1/responses")
+        return client, await client.send(upstream)
+
+    monkeypatch.setattr(muse, "_send_upstream_with_transient_retry", _send)
+    monkeypatch.setattr(route["routes"], "maybe_proxy_muse_code_responses", muse.maybe_proxy_muse_code_responses)
+    body = _untrusted_ordinary_body()
+    body["model"] = "muse-test"
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        _http_request(
+            "/openai_passthrough/v1/responses",
+            body,
+            {**route["headers"], "authorization": "Bearer inbound"},
+        ),
+        Response(),
+        route["principal"],
+    )
+    provider_body = captured["body"]
+    assert isinstance(provider_body, dict)
+    # Muse builds a fresh callback dict. The body that return used still has the token.
+    callback_metadata: dict = {}
+    held = attach_pc16_generation_evidence(
+        metadata=callback_metadata,
+        kwargs={
+            "litellm_params": {
+                "metadata": callback_metadata,
+                "proxy_server_request": {"body": provider_body, "headers": {}},
+            }
+        },
+        resolved_provider="openai",
+        wire_model="muse-test",
+        call_type="aresponses",
+        environment="alpha",
+        deployed_revision="rev",
+    )
+    assert held["classification"]["workload"] == "ordinary"
+    assert held["classification"]["workload_source"] == "ingress"
+    assert "_pc16_" not in json.dumps(callback_metadata)
+    assert "_pc16_" not in json.dumps(provider_body["litellm_metadata"])
 
 
 @pytest.mark.asyncio

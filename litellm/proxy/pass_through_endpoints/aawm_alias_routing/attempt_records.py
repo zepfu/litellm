@@ -2377,6 +2377,11 @@ def _add_codex_auto_agent_alias_metadata(
     alias_model = _require_selection_alias_model(selection)
     target_model = candidate["model"]
     updated_body = copy.deepcopy(request_body)
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        carry_pc16_server_workload,
+    )
+
+    carry_pc16_server_workload(request_body, updated_body)
     _strip_stock_fork_inherited_state(updated_body, selection=selection)
     inbound_metadata = updated_body.get("litellm_metadata")
     if isinstance(inbound_metadata, dict):

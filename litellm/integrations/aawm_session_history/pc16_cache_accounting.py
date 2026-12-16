@@ -1669,6 +1669,85 @@ def _assign_workload_token(metadata: dict[str, Any], kind: str) -> None:
     metadata[key] = token
 
 
+def _remember_server_workload(request: Any, kind: str) -> None:
+    """Remember the kind on the request. Caller JSON cannot set this attribute."""
+
+    if kind not in {"ordinary", "subagent", "auto_review", "memory"}:
+        return
+    state = getattr(request, "state", None)
+    if state is None:
+        return
+    if getattr(state, "_pc16_server_workload_kind", None) == "memory" and kind != "memory":
+        return
+    try:
+        setattr(state, "_pc16_server_workload_kind", kind)
+    except Exception:  # noqa: BLE001 - a missing state object is not a label
+        return
+
+
+def _server_workload_kind(metadata: Mapping[str, Any]) -> str | None:
+    """Canonical process tokens only. Strings and booleans are not labels."""
+
+    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
+        return "memory"
+    for name, (key, token) in _PC16_WORKLOAD_TOKENS.items():
+        if metadata.get(key) is token:
+            return name
+    return None
+
+
+def _pop_matched_workload_tokens(metadata: dict[str, Any]) -> None:
+    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
+        metadata.pop("_pc16_memory_token", None)
+    for _name, (key, token) in _PC16_WORKLOAD_TOKENS.items():
+        if metadata.get(key) is token:
+            metadata.pop(key, None)
+
+
+def _apply_server_workload_kind(metadata: dict[str, Any], kind: str) -> None:
+    if kind == "memory":
+        metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
+        return
+    _assign_workload_token(metadata, kind)
+
+
+def carry_pc16_server_workload(source: Any, destination: Any) -> None:
+    """Put the process token back after a server copy. A copied object is not it."""
+
+    if not isinstance(source, dict) or not isinstance(destination, dict):
+        return
+    source_metadata = _responses_metadata(source, create=False)
+    if not isinstance(source_metadata, dict):
+        return
+    kind = _server_workload_kind(source_metadata)
+    if kind is None:
+        return
+    destination_metadata = _responses_metadata(destination, create=True)
+    if not isinstance(destination_metadata, dict):
+        return
+    _apply_server_workload_kind(destination_metadata, kind)
+    if source_metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
+        destination_metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
+
+
+def restamp_pc16_server_workload_body(request: Any, body: Any) -> bool:
+    """Re-stamp the request's server workload onto this body. Do not invent one."""
+
+    if not isinstance(body, dict):
+        return False
+    state = getattr(request, "state", None)
+    kind = getattr(state, "_pc16_server_workload_kind", None) if state is not None else None
+    if kind not in {"ordinary", "subagent", "auto_review", "memory"}:
+        return False
+    metadata = _responses_metadata(body, create=True)
+    if not isinstance(metadata, dict):
+        return False
+    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN and kind != "memory":
+        return True
+    _apply_server_workload_kind(metadata, kind)
+    return True
+
+
 def _subagent_header_established(subagent_header: Any) -> bool:
     if not isinstance(subagent_header, str):
         return False
@@ -1699,9 +1778,10 @@ def note_pc16_codex_responses_ingress(
     """Stamp one Codex Responses workload the server has already established.
 
     ``responses_api`` and the OpenAI ``/v1/responses`` passthrough call this.
-    An empty ``UserAPIKeyAuth`` does not. Caller ``thread_source`` and alias
-    strings are not read. The token is an in-process object; a serialized
-    copy is not this object.
+    An empty ``UserAPIKeyAuth`` does not. Caller ``thread_source``, alias
+    strings, and quota exemption are not read. The token is an in-process
+    object; a serialized copy is not this object. ``subagent_header`` is a
+    child the server already established, not a review-policy exemption.
     """
 
     if not isinstance(body, dict):
@@ -1722,11 +1802,15 @@ def note_pc16_codex_responses_ingress(
     if not needs_workload:
         return False
     if _subagent_header_established(subagent_header):
-        _assign_workload_token(metadata, "subagent")
+        kind = "subagent"
     elif _server_auto_review_established(request, resolved_alias):
-        _assign_workload_token(metadata, "auto_review")
+        kind = "auto_review"
     else:
-        _assign_workload_token(metadata, "ordinary")
+        kind = "ordinary"
+    _apply_server_workload_kind(metadata, kind)
+    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
+        kind = "memory"
+    _remember_server_workload(request, kind)
     return True
 
 
@@ -1743,11 +1827,23 @@ def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]
     Memory wins alone when its token is present, including when another
     server token was also set. Body ``thread_source``, alias strings, and
     caller booleans are not ingress. No synthetic server token exists, so
-    a client synthetic flag stays false. Matched tokens are removed so
+    a client synthetic flag stays false. A server copy may leave the
+    canonical token on a nested body; that token is copied onto this
+    metadata dict before it is removed. Matched tokens are removed so
     persisted JSON does not keep the raw sentinel.
     """
 
-    del kwargs
+    if isinstance(metadata, dict) and _server_workload_kind(metadata) is None:
+        for nested in _workload_metadata_dicts(kwargs):
+            if nested is metadata:
+                continue
+            kind = _server_workload_kind(nested)
+            if kind is None:
+                continue
+            _apply_server_workload_kind(metadata, kind)
+            if nested.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
+                metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
+            break
     flags = {
         "is_ordinary": False,
         "is_subagent": False,
@@ -1772,7 +1868,38 @@ def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]
     for name, (value, token) in seen.items():
         if value is token:
             metadata.pop(_PC16_WORKLOAD_TOKENS[name][0], None)
+    for nested in _workload_metadata_dicts(kwargs):
+        _pop_matched_workload_tokens(nested)
     return flags
+
+
+def _workload_metadata_dicts(kwargs: Any) -> list[dict[str, Any]]:
+    """Metadata dicts a callback can still hold after a body copy."""
+
+    if not isinstance(kwargs, Mapping):
+        return []
+    found: list[dict[str, Any]] = []
+    params = kwargs.get("litellm_params")
+    if isinstance(params, Mapping):
+        direct = params.get("metadata")
+        if isinstance(direct, dict):
+            found.append(direct)
+        proxy = params.get("proxy_server_request")
+        body = proxy.get("body") if isinstance(proxy, Mapping) else None
+        if isinstance(body, Mapping):
+            for key in ("litellm_metadata", "metadata"):
+                nested = body.get(key)
+                if isinstance(nested, dict):
+                    found.append(nested)
+    payload = kwargs.get("passthrough_logging_payload")
+    if isinstance(payload, Mapping):
+        body = payload.get("request_body")
+        if isinstance(body, Mapping):
+            for key in ("litellm_metadata", "metadata"):
+                nested = body.get(key)
+                if isinstance(nested, dict):
+                    found.append(nested)
+    return found
 
 
 def _attempt_epoch(value: Any) -> float | None:

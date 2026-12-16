@@ -57,14 +57,16 @@ Source is `ingress`, not `trusted_launch`. An empty
 `UserAPIKeyAuth`, `/v1/chat/completions`, a caller boolean, a
 body alias, or `thread_source` cannot set that token. Auto-review
 uses its own token after the server resolves that alias or sets
-the server-only auto-review session identity. Subagent uses its
-own token only when that passthrough already forwards a
-non-memory `x-openai-subagent` header for a quota-exempt Codex
-Responses request. The memory token wins alone, so a memory
-request does not become ordinary or ambiguous when another
-workload token is also present. A copied metadata dict that does
-not carry the same token object stays unknown, and matched tokens
-are removed before persisted JSON. The builder still treats an
+the server-only auto-review session identity. Quota exemption is
+model review policy and does not select `subagent`. A caller
+`x-openai-subagent` header does not either. The memory token wins
+alone, so a memory request does not become ordinary or ambiguous
+when another workload token is also present. Server copies
+re-stamp the process token onto the metadata dict the callback
+reads, including the body a Muse early return actually uses. That
+return does not change the Muse route. A caller string, boolean,
+or copy that the server did not re-stamp stays unknown. Matched
+tokens are removed before persisted JSON. The builder still treats an
 explicit `launch_workload` argument as `trusted_launch` and one
 explicit ingress flag as `ingress`.
 

@@ -13333,6 +13333,11 @@ async def _handle_codex_nous_chat_completions_adapter_route(  # noqa: PLR0915
     ):
         canonical_request_body["model"] = qualified_candidate_model
     adapted_request_body = _copy.deepcopy(canonical_request_body)
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        carry_pc16_server_workload,
+    )
+
+    carry_pc16_server_workload(request_body, adapted_request_body)
     adapt_custom_tools = _policy_helper(
         "_adapt_codex_custom_tools_to_functions_from_request_body"
     )
