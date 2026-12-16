@@ -7679,6 +7679,11 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         logging_obj.model_call_details[
             "passthrough_logging_payload"
         ] = passthrough_logging_payload
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            place_pc16_reduced_server_context,
+        )
+
+        place_pc16_reduced_server_context(kwargs["litellm_params"], request)
 
         return kwargs
 

@@ -417,11 +417,38 @@ def test_missing_final_wire_does_not_match_inbound_text():
 
 
 def test_validation_header_one_versus_absence_and_alias_does_not_override_provider():
-    _marked_metadata, marked = _attach(
-        "validation",
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        PC16_REDUCED_SERVER_CONTEXT_KEY,
+    )
+
+    echoed_metadata, echoed_kwargs = _kwargs(
+        "validation-echoed",
         headers={"X-AAWM-Cache-Validation": "1"},
         body=_body([_message("m0")]),
         workload="ordinary",
+    )
+    echoed = attach_pc16_generation_evidence(
+        metadata=echoed_metadata,
+        kwargs=echoed_kwargs,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="alpha",
+    )
+    assert echoed["classification"]["validation_marker"] == "absent"
+    assert echoed["classification"]["workload"] != "validation"
+
+    marked_metadata, marked_kwargs = _kwargs(
+        "validation",
+        body=_body([_message("m0")]),
+        workload="ordinary",
+    )
+    marked_kwargs["litellm_params"][PC16_REDUCED_SERVER_CONTEXT_KEY] = {"validation": True}
+    marked = attach_pc16_generation_evidence(
+        metadata=marked_metadata,
+        kwargs=marked_kwargs,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="alpha",
     )
     assert marked["classification"]["validation_marker"] == "present"
     assert marked["classification"]["workload"] == "validation"
@@ -604,6 +631,95 @@ def _callback_evidence(
         request=request,
     )
     return evidence
+
+
+def _history_result() -> dict:
+    return {
+        "id": "resp-pc16-handoff",
+        "model": "gpt-6-luna",
+        "usage": {
+            "prompt_tokens": 9,
+            "completion_tokens": 1,
+            "total_tokens": 10,
+        },
+    }
+
+
+def _session_history_record(kwargs: dict):
+    """Production history builder. It does not take a request argument."""
+
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+    params = kwargs.get("litellm_params")
+    if not isinstance(params, dict):
+        params = {}
+        kwargs["litellm_params"] = params
+    metadata = params.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        params["metadata"] = metadata
+    metadata.setdefault("session_id", "pc16-handoff")
+    metadata.setdefault("logical_call_id", "logical-pc16-handoff")
+    kwargs.setdefault("litellm_call_id", "call-pc16-handoff")
+    kwargs.setdefault("custom_llm_provider", "openai")
+    kwargs.setdefault("call_type", "completion")
+    kwargs.setdefault("model", "gpt-6-luna")
+    kwargs.setdefault("standard_logging_object", {"metadata": {}, "request_tags": []})
+    kwargs.setdefault("passthrough_logging_payload", {"request_body": {}})
+    return _build_session_history_record(
+        kwargs=kwargs,
+        result=_history_result(),
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+
+
+def _history_classification(kwargs: dict) -> dict:
+    record = _session_history_record(kwargs)
+    assert record is not None
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    return evidence["classification"]
+
+
+def _passthrough_logging_kwargs(request, body: dict, principal):
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints as endpoints
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        HttpPassThroughEndpointHelpers,
+    )
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        PassthroughStandardLoggingPayload,
+    )
+
+    # End-user lookup imports the proxy app. The handoff under test does not.
+    previous_end_user = endpoints.get_end_user_id_from_request_body
+    endpoints.get_end_user_id_from_request_body = lambda **_kwargs: None
+    try:
+        logging_obj = LiteLLMLoggingObj(
+            model="gpt-6-luna",
+            messages=[],
+            stream=True,
+            call_type="pass_through_endpoint",
+            start_time=datetime.now(),
+            litellm_call_id="call-pc16-passthrough",
+            function_id="pc16-passthrough",
+        )
+        kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+            request=request,
+            user_api_key_dict=principal,
+            passthrough_logging_payload=PassthroughStandardLoggingPayload(
+                url="https://pc16.invalid/v1/responses",
+                request_body=body,
+            ),
+            logging_obj=logging_obj,
+            _parsed_body=body,
+            litellm_call_id="call-pc16-passthrough",
+        )
+    finally:
+        endpoints.get_end_user_id_from_request_body = previous_end_user
+    return kwargs, logging_obj
 
 
 def _install_responses_route(monkeypatch: pytest.MonkeyPatch) -> dict:
@@ -1327,33 +1443,51 @@ async def test_process_marker_removal_keeps_non_string_keys_at_the_callback(
     assert body[3] == "three"
 
 
-def test_recycled_metadata_id_does_not_inherit_validation() -> None:
+def test_unrelated_callback_kwargs_do_not_inherit_validation() -> None:
     from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        PC16_REDUCED_SERVER_CONTEXT_KEY,
         stamp_pc16_server_validation_marker,
     )
+    from litellm.proxy._types import UserAPIKeyAuth
 
+    body = {"model": "gpt-6-luna"}
     request = _http_request(
         "/openai_passthrough/v1/responses",
-        {"model": "gpt-6-luna"},
-        {"content-type": "application/json"},
+        body,
+        {"content-type": "application/json", "x-aawm-cache-validation": "1"},
     )
     stamped: dict = {}
-    stamped_id = id(stamped)
     assert stamp_pc16_server_validation_marker(
         stamped,
-        {"x-aawm-cache-validation": "1"},
+        request.headers,
         request=request,
     )
-    del stamped
-    recycled: dict = {}
-    assert id(recycled) == stamped_id
-    recycled_evidence = _callback_evidence(recycled)
-    assert recycled_evidence["classification"]["validation_marker"] == "absent"
-    assert recycled_evidence["classification"]["workload"] != "validation"
-    omitted = _callback_evidence({})
-    assert omitted["classification"]["validation_marker"] == "absent"
-    assert omitted["classification"]["workload"] != "validation"
-    detached: dict = {}
+    principal = UserAPIKeyAuth(api_key="sk-pc16-server-principal")
+    logging_kwargs, _logging_obj = _passthrough_logging_kwargs(request, body, principal)
+    held = _history_classification(logging_kwargs)
+    assert held["validation_marker"] == "present"
+    assert held["workload"] == "validation"
+
+    unrelated = _history_classification(
+        {
+            "litellm_params": {
+                "metadata": {
+                    "session_id": "pc16-unrelated",
+                    "logical_call_id": "logical-unrelated",
+                    PC16_REDUCED_SERVER_CONTEXT_KEY: {"validation": True, "copied": True},
+                    "validation_marker": "present",
+                    "x-aawm-cache-validation": "1",
+                },
+                "proxy_server_request": {
+                    "headers": {"x-aawm-cache-validation": "1"},
+                    "body": {"model": "gpt-6-luna", "x-aawm-cache-validation": "1"},
+                },
+            }
+        }
+    )
+    assert unrelated["validation_marker"] == "absent"
+    assert unrelated["workload"] != "validation"
+    detached: dict = {"validation_marker": "present"}
     assert (
         stamp_pc16_server_validation_marker(
             detached,
@@ -1361,13 +1495,11 @@ def test_recycled_metadata_id_does_not_inherit_validation() -> None:
         )
         is False
     )
-    detached_evidence = _callback_evidence(detached)
-    assert detached_evidence["classification"]["validation_marker"] == "absent"
-    assert detached_evidence["classification"]["workload"] != "validation"
-    held = _callback_evidence({}, request=request)
-    assert held["classification"]["validation_marker"] == "present"
-    assert held["classification"]["workload"] == "validation"
-    assert "pc16_server_validation_marker" not in recycled
+    detached_history = _history_classification(
+        {"litellm_params": {"metadata": detached, "proxy_server_request": {"headers": {}, "body": {}}}}
+    )
+    assert detached_history["validation_marker"] == "absent"
+    assert "pc16_server_validation_marker" not in stamped
     assert "pc16_server_validation_marker" not in detached
 
 
@@ -1709,10 +1841,56 @@ def test_session_relation_follows_durable_evidence_not_comparison_reason():
     assert missing_principal["classification"]["session_relation"] != "same_session"
 
 
+def _alias_logging_kwargs(proxy_server_request: dict, metadata: dict) -> dict:
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        PC16_REDUCED_SERVER_CONTEXT_KEY,
+    )
+
+    forged = dict(metadata)
+    forged["validation_marker"] = "present"
+    forged["x-aawm-cache-validation"] = "1"
+    forged[PC16_REDUCED_SERVER_CONTEXT_KEY] = {"validation": "true"}
+    return {
+        "litellm_params": {
+            "metadata": forged,
+            "proxy_server_request": proxy_server_request,
+        }
+    }
+
+
+def _assert_alias_history_validation(logging_kwargs: dict, body_text: str) -> None:
+    assert "pc16_server_validation_marker" not in body_text
+    assert "object at" not in body_text
+    assert "pc16_reduced_server_context" not in body_text
+    classification = _history_classification(logging_kwargs)
+    assert classification["validation_marker"] == "present"
+    assert classification["workload"] == "validation"
+
+
+def _assert_forged_metadata_stays_absent(metadata: dict) -> None:
+    forged = dict(metadata)
+    forged["validation_marker"] = "present"
+    forged["x-aawm-cache-validation"] = "1"
+    classification = _history_classification(
+        {
+            "litellm_params": {
+                "metadata": forged,
+                "proxy_server_request": {
+                    "headers": {"x-aawm-cache-validation": "1"},
+                    "body": {"validation_marker": "present"},
+                },
+            }
+        }
+    )
+    assert classification["validation_marker"] == "absent"
+    assert classification["workload"] != "validation"
+
+
 def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.MonkeyPatch):
     from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
         PC16_SERVER_VALIDATION_MARKER,
     )
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
         codex_candidate_calls,
     )
@@ -1723,23 +1901,32 @@ def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.Monke
         lambda: None,
         raising=False,
     )
-    request = SimpleNamespace(
-        headers={"X-AAWM-Cache-Validation": "1", "Authorization": "Bearer secret"},
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        {"model": "command-a"},
+        {"X-AAWM-Cache-Validation": "1", "Authorization": "Bearer secret"},
     )
+    cohere_body = {"model": "command-a", "x-aawm-cache-validation": "1"}
     cohere_metadata: dict = {
         "validation_marker": "present",
         "x-aawm-cache-validation": "1",
     }
     cohere_proxy = codex_candidate_calls._cohere_proxy_server_request(
         request=request,
-        prepared_request_body={"model": "command-a", "x-aawm-cache-validation": "1"},
+        prepared_request_body=cohere_body,
         litellm_metadata=cohere_metadata,
     )
     assert cohere_proxy["headers"] == {}
     assert PC16_SERVER_VALIDATION_MARKER not in cohere_metadata
     assert "validation_marker" not in cohere_metadata
     assert "x-aawm-cache-validation" not in cohere_metadata
+    _assert_alias_history_validation(
+        _alias_logging_kwargs(cohere_proxy, cohere_metadata),
+        json.dumps(cohere_body),
+    )
+    _assert_forged_metadata_stays_absent(cohere_metadata)
 
+    opencode_body = {"model": "opencode/zen", "validation_marker": "present"}
     opencode_metadata: dict = {"validation_marker": "caller"}
     opencode_kwargs = codex_candidate_calls._build_opencode_zen_completion_call_kwargs(
         completion_kwargs={"model": "opencode/zen"},
@@ -1748,74 +1935,43 @@ def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.Monke
         litellm_metadata=opencode_metadata,
         request=request,
         use_alias_candidate_probe=False,
-        request_body={"model": "opencode/zen", "validation_marker": "present"},
+        request_body=opencode_body,
     )
     opencode_kwargs["proxy_server_request"]["headers"] = {}
+    assert opencode_kwargs["proxy_server_request"]["headers"] == {}
     assert PC16_SERVER_VALIDATION_MARKER not in opencode_metadata
     assert "validation_marker" not in opencode_metadata
+    _assert_alias_history_validation(
+        _alias_logging_kwargs(opencode_kwargs["proxy_server_request"], opencode_metadata),
+        json.dumps(opencode_body),
+    )
+    _assert_forged_metadata_stays_absent(opencode_metadata)
 
     grok_body = {
         "model": "grok-3",
         "litellm_metadata": {"validation_marker": "present"},
         "x-aawm-cache-validation": "1",
     }
-    codex_candidate_calls.stamp_grok_native_pc16_validation(
-        SimpleNamespace(headers={"x-aawm-cache-validation": 1}),
+    grok_request = _http_request(
+        "/openai_passthrough/v1/responses",
         grok_body,
+        {"x-aawm-cache-validation": "1"},
     )
-    extra_headers: dict = {}
-    assert extra_headers == {}
+    codex_candidate_calls.stamp_grok_native_pc16_validation(grok_request, grok_body)
+    grok_kwargs, _grok_logging = _passthrough_logging_kwargs(
+        grok_request,
+        grok_body,
+        UserAPIKeyAuth(api_key="sk-pc16-server-principal"),
+    )
+    grok_kwargs["litellm_params"]["proxy_server_request"]["headers"] = {}
+    grok_kwargs["litellm_params"]["metadata"]["validation_marker"] = "present"
+    grok_kwargs["litellm_params"]["metadata"]["x-aawm-cache-validation"] = "1"
+    assert grok_kwargs["litellm_params"]["proxy_server_request"]["headers"] == {}
     assert PC16_SERVER_VALIDATION_MARKER not in grok_body["litellm_metadata"]
-    assert "x-aawm-cache-validation" not in grok_body["litellm_metadata"]
     assert "validation_marker" not in grok_body["litellm_metadata"]
-    assert "object at" not in json.dumps(grok_body)
-
-    for marker_metadata in (cohere_metadata, opencode_metadata, grok_body["litellm_metadata"]):
-        copied, copied_kwargs = _kwargs(
-            "validation-copied",
-            body=_body([_message("m0")]),
-            headers={},
-        )
-        copied.update(marker_metadata)
-        copied_evidence = attach_pc16_generation_evidence(
-            metadata=copied,
-            kwargs=copied_kwargs,
-            resolved_provider="openai",
-            wire_model="gpt-6-luna",
-            environment="alpha",
-        )
-        assert copied_evidence["classification"]["validation_marker"] == "absent"
-
-        evidence = attach_pc16_generation_evidence(
-            metadata=marker_metadata,
-            kwargs=copied_kwargs,
-            resolved_provider="openai",
-            wire_model="gpt-6-luna",
-            environment="alpha",
-        )
-        assert evidence["classification"]["validation_marker"] == "absent"
-        assert evidence["classification"]["workload"] != "validation"
-
-    forged_metadata, forged_kwargs = _kwargs(
-        "validation-forged",
-        body={
-            **_body([_message("m0")]),
-            "x-aawm-cache-validation": "1",
-            "validation_marker": "present",
-        },
-        headers={},
-    )
-    forged_metadata["validation_marker"] = "present"
-    forged_metadata["x-aawm-cache-validation"] = "1"
-    forged = attach_pc16_generation_evidence(
-        metadata=forged_metadata,
-        kwargs=forged_kwargs,
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-        environment="alpha",
-    )
-    assert forged["classification"]["validation_marker"] == "absent"
-    assert forged["classification"]["workload"] != "validation"
+    assert "x-aawm-cache-validation" not in grok_body["litellm_metadata"]
+    _assert_alias_history_validation(grok_kwargs, json.dumps(grok_body))
+    _assert_forged_metadata_stays_absent(grok_body["litellm_metadata"])
 
     _caller_memory_metadata, caller_memory = _attach(
         "caller-agent-memory",
@@ -1832,6 +1988,114 @@ def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.Monke
     )
     assert memory["classification"]["workload"] == "memory"
     assert memory["classification"]["workload_source"] == "ingress"
+
+
+def test_responses_ingress_reduced_evidence_reaches_history() -> None:
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        PC16_REDUCED_SERVER_CONTEXT_KEY,
+        note_pc16_codex_responses_ingress,
+    )
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    principal = UserAPIKeyAuth(api_key="sk-pc16-server-principal")
+
+    def _recorded(headers: dict[str, str]) -> tuple[dict, dict]:
+        body = {"model": "gpt-6-luna"}
+        request = _http_request("/openai_passthrough/v1/responses", body, headers)
+        assert note_pc16_codex_responses_ingress(
+            body,
+            request=request,
+            user_api_key_dict=principal,
+        )
+        kwargs, _logging_obj = _passthrough_logging_kwargs(request, body, principal)
+        kwargs["litellm_params"]["proxy_server_request"]["headers"] = {}
+        rendered = json.dumps(body)
+        assert "pc16_server_validation_marker" not in rendered
+        assert "object at" not in rendered
+        assert "pc16_reduced_server_context" not in rendered
+        return kwargs["litellm_params"][PC16_REDUCED_SERVER_CONTEXT_KEY], _history_classification(kwargs)
+
+    ordinary_reduced, ordinary = _recorded(
+        {"content-type": "application/json", "originator": "codex_cli"},
+    )
+    assert ordinary_reduced == {"workload": "ordinary"}
+    assert ordinary["workload"] == "ordinary"
+    assert ordinary["validation_marker"] == "absent"
+    assert ordinary["workload_source"] == "ingress"
+
+    validation_reduced, validation = _recorded(
+        {"content-type": "application/json", "x-aawm-cache-validation": "1"},
+    )
+    assert validation_reduced["workload"] == "ordinary"
+    assert validation_reduced["validation"] is True
+    assert validation["validation_marker"] == "present"
+    assert validation["workload"] == "validation"
+
+
+@pytest.mark.asyncio
+async def test_streaming_success_and_failure_carry_reduced_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        note_pc16_codex_responses_ingress,
+    )
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.streaming_handler import (
+        PassThroughStreamingHandler,
+    )
+
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    principal = UserAPIKeyAuth(api_key="sk-pc16-server-principal")
+    body = {"model": "gpt-6-luna"}
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        body,
+        {"content-type": "application/json", "x-aawm-cache-validation": "1"},
+    )
+    assert note_pc16_codex_responses_ingress(
+        body,
+        request=request,
+        user_api_key_dict=principal,
+    )
+    assert request.state._pc16_server_validation is True
+    kwargs, logging_obj = _passthrough_logging_kwargs(request, body, principal)
+    kwargs["litellm_params"]["metadata"]["session_id"] = "pc16-stream"
+    kwargs["model"] = "gpt-6-luna"
+    kwargs["custom_llm_provider"] = "openai"
+    kwargs["standard_logging_object"] = {"metadata": {}, "request_tags": []}
+    logging_obj.model_call_details["litellm_params"] = {}
+    PassThroughStreamingHandler._sync_logging_obj_model_call_details_from_kwargs(
+        logging_obj,
+        kwargs,
+    )
+    details = logging_obj.model_call_details
+    identity = AawmAgentIdentity()
+    await identity.async_log_success_event(
+        details,
+        _history_result(),
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    failure_details = dict(details)
+    failure_params = dict(details["litellm_params"])
+    failure_params["metadata"] = dict(details["litellm_params"]["metadata"])
+    failure_details["litellm_params"] = failure_params
+    await identity.async_log_failure_event(
+        failure_details,
+        None,
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert len(queued) == 2
+    for record in queued:
+        classification = record["metadata"]["pc16_cache_evidence_v1"]["classification"]
+        assert classification["validation_marker"] == "present"
+        assert classification["workload"] == "validation"
 
 
 def test_caller_supplied_evidence_is_discarded_even_when_attach_raises(

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 import litellm
 from litellm._logging import verbose_aawm_route_logger
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    place_pc16_reduced_server_context,
     stamp_pc16_server_validation_marker,
 )
 from litellm.llms.anthropic.experimental_pass_through.providers.opencode_zen.constants import (
@@ -2555,6 +2556,10 @@ def install(
     host_globals.setdefault(
         "stamp_pc16_server_validation_marker",
         stamp_pc16_server_validation_marker,
+    )
+    host_globals.setdefault(
+        "place_pc16_reduced_server_context",
+        place_pc16_reduced_server_context,
     )
     host_globals.setdefault(
         "stamp_grok_native_pc16_validation",
@@ -11446,7 +11451,11 @@ def stamp_grok_native_pc16_validation(request: Any, request_body: dict[str, Any]
     if not isinstance(metadata, dict):
         metadata = {}
         request_body["litellm_metadata"] = metadata
-    stamp_pc16_server_validation_marker(metadata, getattr(request, "headers", None))
+    stamp_pc16_server_validation_marker(
+        metadata,
+        getattr(request, "headers", None),
+        request=request,
+    )
     return metadata
 
 
@@ -11456,10 +11465,16 @@ def _cohere_proxy_server_request(
     prepared_request_body: Any,
     litellm_metadata: Any,
 ) -> dict[str, Any]:
-    """Drop ingress headers after the validation marker is copied server-side."""
+    """Drop ingress headers after validation is recorded for this call."""
 
-    stamp_pc16_server_validation_marker(litellm_metadata, getattr(request, "headers", None))
-    return {"headers": {}, "body": prepared_request_body}
+    stamp_pc16_server_validation_marker(
+        litellm_metadata,
+        getattr(request, "headers", None),
+        request=request,
+    )
+    proxy_server_request = {"headers": {}, "body": prepared_request_body}
+    place_pc16_reduced_server_context(proxy_server_request, request)
+    return proxy_server_request
 
 
 def _build_opencode_zen_completion_call_kwargs(
@@ -11472,20 +11487,26 @@ def _build_opencode_zen_completion_call_kwargs(
     use_alias_candidate_probe: bool,
     request_body: dict[str, Any],
 ) -> dict[str, Any]:
-    stamp_pc16_server_validation_marker(litellm_metadata, getattr(request, "headers", None))
+    stamp_pc16_server_validation_marker(
+        litellm_metadata,
+        getattr(request, "headers", None),
+        request=request,
+    )
+    proxy_server_request = {
+        "headers": (
+            dict(request.headers)
+            if use_alias_candidate_probe
+            else _opencode_zen_callback_headers(request)
+        ),
+        "body": request_body,
+    }
+    place_pc16_reduced_server_context(proxy_server_request, request)
     return {
         **completion_kwargs,
         "api_key": api_key,
         "api_base": f"{target_base_url.rstrip('/')}/v1",
         "litellm_metadata": litellm_metadata,
-        "proxy_server_request": {
-            "headers": (
-                dict(request.headers)
-                if use_alias_candidate_probe
-                else _opencode_zen_callback_headers(request)
-            ),
-            "body": request_body,
-        },
+        "proxy_server_request": proxy_server_request,
         "shared_session": _get_proxy_shared_aiohttp_session(),
     }
 

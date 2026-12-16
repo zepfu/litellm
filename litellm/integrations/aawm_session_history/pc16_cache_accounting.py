@@ -1053,6 +1053,8 @@ def _count_metadata_for_side_channel(
 _PC16_LAUNCH_WORKLOADS = frozenset({"ordinary", "subagent", "auto_review", "memory", "validation", "synthetic"})
 _PC16_VALIDATION_HEADER = "x-aawm-cache-validation"
 PC16_SERVER_VALIDATION_MARKER = "pc16_server_validation_marker"
+PC16_REDUCED_SERVER_CONTEXT_KEY = "pc16_reduced_server_context"
+_PC16_REDUCED_WORKLOADS = frozenset({"ordinary", "subagent", "auto_review", "memory"})
 _PC16_VALIDATION_TOKEN = object()
 _PC16_MEMORY_TOKEN = object()
 _PC16_ORDINARY_TOKEN = object()
@@ -1126,6 +1128,103 @@ def _state_workload_kind(request: Any) -> str | None:
 
 def _state_validation(request: Any) -> bool:
     return getattr(_request_state(request), "_pc16_server_validation", False) is True
+
+
+def pc16_reduced_server_context(request: Any) -> dict[str, Any] | None:
+    """Kind and validation presence for this request. Nothing else."""
+
+    reduced: dict[str, Any] = {}
+    kind = _state_workload_kind(request)
+    if kind is not None:
+        reduced["workload"] = kind
+    if _state_validation(request):
+        reduced["validation"] = True
+    return reduced or None
+
+
+def place_pc16_reduced_server_context(carrier: Any, request: Any) -> None:
+    """Copy reduced evidence onto one server logging dict.
+
+    The carrier is the kwargs object session history already receives.
+    The FastAPI request, the auth object, the body, and a dict id stay
+    off that object. A missing decision removes a stale key.
+    """
+
+    if not isinstance(carrier, dict):
+        return
+    reduced = pc16_reduced_server_context(request)
+    if reduced is None:
+        carrier.pop(PC16_REDUCED_SERVER_CONTEXT_KEY, None)
+        return
+    carrier[PC16_REDUCED_SERVER_CONTEXT_KEY] = dict(reduced)
+
+
+def _accepted_reduced_context(value: Any) -> dict[str, Any] | None:
+    """Accept only a server-shaped kind and validation flag."""
+
+    if not isinstance(value, dict) or not value:
+        return None
+    if set(value.keys()) - {"workload", "validation"}:
+        return None
+    accepted: dict[str, Any] = {}
+    if "workload" in value:
+        workload = value.get("workload")
+        if workload not in _PC16_REDUCED_WORKLOADS:
+            return None
+        accepted["workload"] = workload
+    if "validation" in value:
+        if value.get("validation") is not True:
+            return None
+        accepted["validation"] = True
+    return accepted or None
+
+
+def _reduced_on_carrier(carrier: Any) -> dict[str, Any] | None:
+    if not isinstance(carrier, Mapping):
+        return None
+    return _accepted_reduced_context(carrier.get(PC16_REDUCED_SERVER_CONTEXT_KEY))
+
+
+def _reduced_context_from_kwargs(kwargs: Any) -> dict[str, Any] | None:
+    """Read reduced evidence from logging kwargs. Metadata is not a source."""
+
+    if not isinstance(kwargs, Mapping):
+        return None
+    found = _reduced_on_carrier(kwargs)
+    if found is not None:
+        return found
+    params = kwargs.get("litellm_params")
+    found = _reduced_on_carrier(params)
+    if found is not None:
+        return found
+    if isinstance(params, Mapping):
+        found = _reduced_on_carrier(params.get("proxy_server_request"))
+        if found is not None:
+            return found
+    found = _reduced_on_carrier(kwargs.get("proxy_server_request"))
+    if found is not None:
+        return found
+    for logging_key in ("litellm_logging_obj", "logging_obj"):
+        details = getattr(kwargs.get(logging_key), "model_call_details", None)
+        found = _reduced_context_from_logging_details(details)
+        if found is not None:
+            return found
+    return _reduced_context_from_logging_details(kwargs.get("model_call_details"))
+
+
+def _reduced_context_from_logging_details(details: Any) -> dict[str, Any] | None:
+    if not isinstance(details, Mapping):
+        return None
+    found = _reduced_on_carrier(details)
+    if found is not None:
+        return found
+    params = details.get("litellm_params")
+    found = _reduced_on_carrier(params)
+    if found is not None:
+        return found
+    if isinstance(params, Mapping):
+        return _reduced_on_carrier(params.get("proxy_server_request"))
+    return None
 
 
 def _strip_live_process_markers(value: dict[str, Any]) -> None:
@@ -1305,24 +1404,25 @@ def _accept_server_validation_marker(metadata: dict[str, Any]) -> None:
     metadata.pop("_pc16_validation_token", None)
 
 
-def _private_validation(metadata: Any, request: Any) -> bool:
-    """Server validation is this request's state, not another dict's id."""
+def _private_validation(metadata: Any, request: Any, kwargs: Any = None) -> bool:
+    """Server validation is this call's state or its reduced logging evidence."""
 
     if isinstance(metadata, dict) and metadata.get("_pc16_validation_token") is _PC16_VALIDATION_TOKEN:
         return True
-    return _state_validation(request)
+    if _state_validation(request):
+        return True
+    reduced = _reduced_context_from_kwargs(kwargs)
+    return reduced is not None and reduced.get("validation") is True
 
 
 def _classification_headers(kwargs: Any, metadata: Any, request: Any = None) -> dict[str, Any] | None:
-    headers = _validation_headers(kwargs)
-    server_present = _private_validation(metadata, request)
+    server_present = _private_validation(metadata, request, kwargs)
     if isinstance(metadata, dict):
         _accept_server_validation_marker(metadata)
     if not server_present:
-        return headers
-    merged = dict(headers or {})
-    merged.setdefault(_PC16_VALIDATION_HEADER, "1")
-    return merged
+        # An echoed header is not this server's validation decision.
+        return None
+    return {_PC16_VALIDATION_HEADER: "1"}
 
 
 def _validation_headers(kwargs: Any) -> dict[str, Any] | None:
@@ -1937,16 +2037,21 @@ def _server_workload_flags(metadata: Any, kwargs: Any = None, request: Any = Non
     """Server workload evidence only. Caller flags stay unknown.
 
     Memory wins alone when this metadata dict still holds the live process
-    token. Otherwise the kind is the request passed into this callback.
-    Kwargs bodies are not a provenance channel. A new dict does not inherit
-    another request's kind. The live token is then removed from this
-    metadata dict only. Client strings on the request body stay put.
+    token. Otherwise the kind is the request passed into this callback, or
+    the reduced kind already on its logging kwargs. Bodies, echoed headers,
+    and a dict copied into metadata are not a provenance channel. A kwargs
+    dict without this call's reduced evidence does not inherit another
+    call's kind. The live token is then removed from this metadata dict
+    only. Client strings on the request body stay put.
     """
 
-    del kwargs
     kind = _server_workload_kind(metadata) if isinstance(metadata, Mapping) else None
     if kind is None:
         kind = _state_workload_kind(request)
+    if kind is None:
+        reduced = _reduced_context_from_kwargs(kwargs)
+        if reduced is not None:
+            kind = reduced.get("workload")
     flags = {
         "is_ordinary": False,
         "is_subagent": False,
@@ -2863,7 +2968,8 @@ def attach_pc16_generation_evidence(
     """Attach evidence for one generation attempt. Diagnostic failures stay local.
 
     ``request`` is the server context for this invocation. It is not written
-    into metadata. Omitting it does not reuse an earlier dict's label.
+    into metadata. Omitting it reads reduced evidence already on ``kwargs``.
+    A kwargs dict without that evidence does not reuse an earlier call's label.
     """
     if not isinstance(metadata, dict):
         return None
