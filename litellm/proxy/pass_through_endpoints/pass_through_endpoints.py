@@ -7181,6 +7181,34 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         return user_api_key_dict.api_key
 
     @staticmethod
+    def _verified_passthrough_principal(
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> Optional[dict]:
+        """Digest ``check_api_key`` stored for an ``sk-`` key or a JWT.
+
+        Callback kwargs keep this projection instead of the auth object.
+        ``_authenticated_principal`` reads ``token`` here and ignores metadata.
+        Raw non-sk, non-JWT strings are not a principal.
+        """
+
+        token = getattr(user_api_key_dict, "token", None)
+        api_key = getattr(user_api_key_dict, "api_key", None)
+        if not isinstance(token, str) or token == "" or token != api_key:
+            return None
+        if token.startswith("hashed-jwt-"):
+            digest = token[len("hashed-jwt-") :]
+        else:
+            digest = token
+        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return None
+        return {
+            "token": token,
+            "api_key": token,
+            "api_key_hash": token,
+            "user_api_key_hash": token,
+        }
+
+    @staticmethod
     def get_response_headers(
         headers: httpx.Headers,
         litellm_call_id: Optional[str] = None,
@@ -7652,35 +7680,43 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         if not isinstance(_metadata.get("user"), str):
             _metadata.pop("user", None)
         litellm_params_in_body.pop("user_api_key_dict", None)
+        principal = HttpPassThroughEndpointHelpers._verified_passthrough_principal(
+            user_api_key_dict
+        )
 
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
             metadata=_metadata,
         )
 
-        kwargs = {
-            "litellm_params": {
-                **litellm_params_in_body,  # type: ignore
-                "metadata": _metadata,
-                "proxy_server_request": {
-                    "url": str(request.url),
-                    "method": request.method,
-                    "body": (
-                        compiled_provider_body
-                        if compiled_provider_body is not None
-                        else (
-                            _shallow_copy_request_dict(working_body)
-                            if has_transport_body
-                            else None
-                        )
-                    ),
-                    "headers": request_headers,
-                },
+        litellm_params = {
+            **litellm_params_in_body,  # type: ignore
+            "metadata": _metadata,
+            "proxy_server_request": {
+                "url": str(request.url),
+                "method": request.method,
+                "body": (
+                    compiled_provider_body
+                    if compiled_provider_body is not None
+                    else (
+                        _shallow_copy_request_dict(working_body)
+                        if has_transport_body
+                        else None
+                    )
+                ),
+                "headers": request_headers,
             },
+        }
+        litellm_params.pop("user_api_key_dict", None)
+        kwargs = {
+            "litellm_params": litellm_params,
             "call_type": "pass_through_endpoint",
             "litellm_call_id": litellm_call_id,
             "passthrough_logging_payload": passthrough_logging_payload,
         }
+        if principal is not None:
+            kwargs["user_api_key_dict"] = principal
+            litellm_params["user_api_key_dict"] = principal
 
         logging_obj.model_call_details[
             "passthrough_logging_payload"

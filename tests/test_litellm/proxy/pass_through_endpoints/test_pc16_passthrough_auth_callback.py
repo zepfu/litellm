@@ -10,6 +10,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import litellm
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    _authenticated_principal,
+)
 from litellm.integrations.aawm_session_history.record import (
     _build_session_history_record,
 )
@@ -127,12 +130,23 @@ def _install_proxy_logging_stub() -> None:
     module.proxy_logging_obj = _Logging()
 
 
-def _metadata(kwargs: dict) -> dict:
+def _metadata(kwargs: dict, verified_hash: str) -> dict:
     litellm_params = kwargs["litellm_params"]
-    assert "user_api_key_dict" not in kwargs
-    assert "user_api_key_dict" not in litellm_params
+    projection = {
+        "token": verified_hash,
+        "api_key": verified_hash,
+        "api_key_hash": verified_hash,
+        "user_api_key_hash": verified_hash,
+    }
+    assert kwargs["user_api_key_dict"] == projection
+    assert litellm_params["user_api_key_dict"] == projection
+    assert not isinstance(kwargs["user_api_key_dict"], UserAPIKeyAuth)
+    assert "user_id" not in kwargs["user_api_key_dict"]
+    assert "team_id" not in kwargs["user_api_key_dict"]
     metadata = litellm_params["metadata"]
     assert isinstance(metadata, dict)
+    assert _authenticated_principal(kwargs, metadata) == verified_hash
+    assert _authenticated_principal(kwargs, metadata) != _FORGED_HASH
     return metadata
 
 
@@ -198,7 +212,7 @@ async def test_passthrough_callback_keeps_principal_hash_without_auth_object():
 
     assert response.status_code == 200
     assert callback.kwargs is not None
-    metadata = _metadata(callback.kwargs)
+    metadata = _metadata(callback.kwargs, verified_hash)
     assert metadata["user_api_key_hash"] == verified_hash
     assert metadata["user_api_key_hash"] != _FORGED_HASH
     assert not _contains_secret(callback.kwargs)
