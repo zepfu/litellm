@@ -9342,6 +9342,7 @@ async def pass_through_request(  # noqa: PLR0915
     _parsed_body: Optional[dict] = None
     # kwargs for pass through endpoint, contains metadata, litellm_params, call_type, litellm_call_id, passthrough_logging_payload
     kwargs: Optional[dict] = None
+    passthrough_metadata: Dict[str, Any] = _ensure_passthrough_metadata(kwargs)
     logging_obj: Optional[Any] = None
     error_log_context: Optional[Dict[str, Any]] = None
     raw_body: Optional[bytes] = None
@@ -10132,7 +10133,7 @@ async def pass_through_request(  # noqa: PLR0915
             span_metadata={"stage": "pre_send_prepare"},
         )
 
-        passthrough_metadata: Dict[str, Any] = _ensure_passthrough_metadata(kwargs)
+        passthrough_metadata = _ensure_passthrough_metadata(kwargs)
         passthrough_metadata["aawm_passthrough_endpoint_type"] = endpoint_type.value
         if (
             responses_function_name_rewrite is not None
@@ -13900,6 +13901,11 @@ async def pass_through_request(  # noqa: PLR0915
                 request_payload["model"] = _parsed_body.get("model", "")
             if "custom_llm_provider" not in request_payload and custom_llm_provider:
                 request_payload["custom_llm_provider"] = custom_llm_provider
+            request_litellm_params = request_payload.setdefault("litellm_params", {})
+            if isinstance(request_litellm_params, dict):
+                request_metadata = request_litellm_params.setdefault("metadata", {})
+                if isinstance(request_metadata, dict):
+                    request_metadata.update(passthrough_metadata)
             _enrich_passthrough_failure_request_payload(
                 request_payload=request_payload,
                 request=request,

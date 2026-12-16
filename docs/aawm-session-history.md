@@ -92,8 +92,12 @@ has its own outcome. A terminal snapshot includes
 fails, the terminal checkpoint includes the exception class and the deepest
 LiteLLM source location in `candidate_selection_failure`. A local Codex alias
 HTTP 500 outside selection records the same fields in `terminal_alias_failure`
-when the selection recorder has no diagnostic. A running row with an open wait
-after process loss records the last persisted state. For each open
+when the selection recorder has no diagnostic. An unclassified Codex alias
+candidate HTTP 500 or 408 records the originating exception there, together
+with bounded `selected_provider` and `selected_model` labels and the known
+`attempted_provider_call` boolean. This diagnostic excludes exception messages,
+request and response bodies, and secrets. A running row with an open wait after
+process loss records the last persisted state. For each open
 wait, calculate elapsed time from its start to the
 observation time and add it to that type's closed duration. Multiple waits can
 be active concurrently, and nested spans overlap: do not sum type durations as
@@ -1922,6 +1926,16 @@ OpenRouter provider-capacity errors, metadata also records bounded
 `provider_error_fingerprint` fields. These fields are the maintainer-facing
 record for expected provider errors that should not reopen traceback-style
 runtime error intake.
+
+Session-owner HTTP 409 responses with error code
+`aawm_session_owner_redispatch_required` use
+`error_class=session_owner_redispatch`. This structured classification takes
+precedence over timeout or other incidental message text because these failures
+require a fresh dispatch and do not establish a provider failure.
+
+Status-less HTTPX `ConnectError` observations use `error_class=network_error`.
+This classification does not change timeout or unrelated adapter-error
+classification.
 
 For Grok native alias probes, the specific upstream 403
 `permission-denied` response that says access to the chat endpoint is denied is

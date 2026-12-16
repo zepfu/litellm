@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -9643,6 +9644,73 @@ def test_build_provider_error_observation_classifies_anthropic_upstream_reset_50
     assert failure_record["_skip_session_history"] is True
     assert "rate_limit_observations" not in failure_record
     assert failure_record["provider_error_observations"][0]["error_class"] == "provider_5xx"
+
+
+def test_build_provider_error_observation_classifies_openai_connect_error() -> None:
+    kwargs = _base_kwargs()
+    kwargs["model"] = "gpt-6.3-astra"
+    kwargs["custom_llm_provider"] = "openai"
+    kwargs["litellm_call_id"] = "call-openai-connect-error"
+    kwargs["litellm_params"]["metadata"].update(
+        {
+            "session_id": "session-openai-connect-error",
+            "trace_id": "trace-openai-connect-error",
+            "litellm_environment": "dev",
+        }
+    )
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    error = httpx.ConnectError("connection failed", request=request)
+    error.__cause__ = BrokenPipeError(32, "Broken pipe")
+
+    observation = aawm_agent_identity._build_provider_error_observation(
+        kwargs=kwargs,
+        result=error,
+        start_time="2026-12-15T12:00:00Z",
+        end_time="2026-12-15T12:00:01Z",
+    )
+
+    assert observation is not None
+    assert observation["status_code"] is None
+    assert observation["error_type"] == "ConnectError"
+    assert observation["error_class"] == "network_error"
+
+
+@pytest.mark.parametrize("message", ["Session ownership requires a fresh dispatch.", "SocketTimeoutError"])
+def test_build_provider_error_observation_classifies_session_owner_redispatch(
+    message: str,
+) -> None:
+    kwargs = _base_kwargs()
+    kwargs["model"] = "gpt-6.3-astra"
+    kwargs["custom_llm_provider"] = "openai"
+    kwargs["litellm_call_id"] = "call-session-owner-redispatch"
+    kwargs["litellm_params"]["metadata"].update(
+        {
+            "session_id": "session-owner-redispatch",
+            "trace_id": "trace-session-owner-redispatch",
+            "litellm_environment": "dev",
+        }
+    )
+    error = HTTPException(
+        status_code=409,
+        detail={
+            "error": {
+                "code": "aawm_session_owner_redispatch_required",
+                "message": message,
+            }
+        },
+    )
+
+    observation = aawm_agent_identity._build_provider_error_observation(
+        kwargs=kwargs,
+        result=error,
+        start_time="2026-12-15T12:00:00Z",
+        end_time="2026-12-15T12:00:01Z",
+    )
+
+    assert observation is not None
+    assert observation["status_code"] == 409
+    assert observation["error_code"] == "aawm_session_owner_redispatch_required"
+    assert observation["error_class"] == "session_owner_redispatch"
 
 
 def test_build_provider_error_observation_classifies_openrouter_5xx() -> None:

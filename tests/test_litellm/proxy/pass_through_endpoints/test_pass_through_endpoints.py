@@ -4503,6 +4503,70 @@ async def test_pass_through_request_does_not_mutate_custom_body_on_failure():
 
 
 @pytest.mark.asyncio
+async def test_pass_through_request_protected_header_rejection_preserves_failure_contract(
+    monkeypatch,
+):
+    mock_request = MagicMock(spec=Request)
+    mock_request.state = SimpleNamespace()
+    mock_request.method = "POST"
+    mock_request.url = "http://localhost:4000/openai_passthrough/responses"
+    mock_request.scope = {
+        "headers": [
+            (b"authorization", b"Bearer first"),
+            (b"authorization", b"Bearer second"),
+        ]
+    }
+    mock_request.headers = Headers(scope=mock_request.scope)
+    mock_request.query_params = QueryParams("")
+    handler = AsyncMock()
+    post_failure_mock = AsyncMock()
+
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+    from types import ModuleType
+
+    proxy_server_module = ModuleType("litellm.proxy.proxy_server")
+    proxy_server_module.proxy_logging_obj = SimpleNamespace(
+        post_call_failure_hook=post_failure_mock
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm.proxy.proxy_server",
+        proxy_server_module,
+    )
+
+    with patch.object(
+        HttpPassThroughEndpointHelpers,
+        "non_streaming_http_request_handler",
+        new=handler,
+    ), patch(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints._direct_capture_xai_passthrough_failure",
+        new=AsyncMock(),
+    ), patch(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints.ProxyBaseLLMRequestProcessing.get_custom_headers",
+        return_value={},
+    ):
+        with pytest.raises(ProxyException) as exc_info:
+            await pass_through_request(
+                request=mock_request,
+                target="https://api.openai.com/v1/responses",
+                custom_headers={},
+                user_api_key_dict=MagicMock(),
+                custom_llm_provider="openai",
+            )
+
+    assert exc_info.value.code == "500"
+    assert exc_info.value.detail == (
+        "Blocked OpenAI egress: ambiguous or forwarded protected headers."
+    )
+    handler.assert_not_awaited()
+    post_failure_mock.assert_awaited_once()
+    failure = post_failure_mock.await_args.kwargs["original_exception"]
+    assert isinstance(failure, HTTPException)
+    assert failure.status_code == 500
+    assert failure.detail == exc_info.value.detail
+
+
+@pytest.mark.asyncio
 async def test_pass_through_request_adds_xai_context_on_failure_logging():
     mock_request = MagicMock(spec=Request)
     mock_request.method = "POST"
