@@ -390,7 +390,10 @@ Leave that variable unset on `litellm-dev` and production. When unset,
 - Rollup effort is the request `reasoning.effort` token as sent (or
   top-level `reasoning_effort`). Catalog rows stay `:none`. Muse TUI
   default `high` renders `:high`. Muse TUI `max` is `ultra` on the
-  wire and renders `:ultra`, not `:none`.
+  wire and renders `:ultra`. A GPT Astra model (for example
+  `gpt-6-astra` or `gpt-6.3-astra`) sent with an explicit `disabled`
+  effort renders `:persistent`. Grouping and history metadata keep
+  `disabled`.
 - OpenAI account attribution renders the full login email for each
   account hash the server validated on an actual attempt. The mapping
   is a local JSON object at
