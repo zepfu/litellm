@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import types
+from datetime import datetime
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,10 +18,19 @@ from litellm.integrations.aawm_agent_identity import (
     _build_session_history_record,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import UserAPIKeyAuth, hash_token
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    HttpPassThroughEndpointHelpers,
     pass_through_request,
 )
+from litellm.proxy.pass_through_endpoints.streaming_handler import (
+    PassThroughStreamingHandler,
+)
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    PassthroughStandardLoggingPayload,
+)
+from litellm.types.utils import StandardPassThroughResponseObject
 
 _FAKE_KEY = "sk-fake"
 _FORGED_HASH = "ab" * 32
@@ -44,12 +54,13 @@ class _State:
 
 
 class _Request:
-    def __init__(self, body: dict):
+    def __init__(self, body: dict, *, unverified: bool = False):
         self.headers = _Headers()
         self.query_params = _Query()
         self.method = "POST"
         self.url = "http://localhost:4000/custom/endpoint"
         self.state = _State()
+        self.state.aawm_prompt_cache_auth_unverified = unverified
         self._body = body
 
     async def body(self) -> bytes:
@@ -226,3 +237,125 @@ async def test_passthrough_callback_keeps_principal_hash_without_auth_object():
     assert "user_api_key_dict" not in durable
     assert not _contains_secret(durable)
     assert not _contains_secret(record)
+
+
+_XAI_STREAM_RESULT = StandardPassThroughResponseObject(
+    response=(
+        'data: {"id":"chatcmpl-xai","object":"chat.completion.chunk",'
+        '"model":"grok-2","choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+        "data: [DONE]\n"
+    )
+)
+
+
+def _streaming_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="grok-2",
+        messages=[],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="pc16-stream-callback",
+        function_id="pc16-stream-callback",
+    )
+
+
+def _streaming_kwargs(
+    user: UserAPIKeyAuth,
+    *,
+    unverified: bool = False,
+) -> tuple[LiteLLMLoggingObj, dict]:
+    _install_proxy_logging_stub()
+    logging_obj = _streaming_logging_obj()
+    kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=_Request({}, unverified=unverified),
+        user_api_key_dict=user,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url="https://api.x.ai/v1/chat/completions",
+            request_body={},
+        ),
+        logging_obj=logging_obj,
+        _parsed_body={
+            "litellm_metadata": {
+                "user_api_key_hash": _FORGED_HASH,
+                "user_api_key": _FORGED_HASH,
+                "user_api_key_dict": {"token": _FORGED_HASH},
+                "token": _FORGED_HASH,
+                "api_key": _FORGED_HASH,
+            }
+        },
+        litellm_call_id="pc16-stream-callback",
+    )
+    kwargs["custom_llm_provider"] = "xai"
+    return logging_obj, kwargs
+
+
+async def _dispatch_stream_callback(
+    logging_obj: LiteLLMLoggingObj,
+    kwargs: dict,
+) -> _Callback:
+    callback = _Callback()
+    previous_callbacks = list(litellm._async_success_callback)
+    litellm._async_success_callback.append(callback)
+    started = datetime.now()
+    try:
+        await PassThroughStreamingHandler._dispatch_streaming_success_callbacks(
+            litellm_logging_obj=logging_obj,
+            standard_logging_response_object=_XAI_STREAM_RESULT,
+            start_time=started,
+            end_time=datetime.now(),
+            kwargs=kwargs,
+            handler_branch_state=["initial"],
+        )
+    finally:
+        litellm._async_success_callback = previous_callbacks
+    return callback
+
+
+@pytest.mark.asyncio
+async def test_streaming_callback_keeps_verified_principal_hash():
+    """Streaming sync carries the reduced token onto the success callback."""
+
+    user = _authorized_user()
+    verified_hash = hash_token(_FAKE_KEY)
+    logging_obj, kwargs = _streaming_kwargs(user)
+    metadata = kwargs["litellm_params"]["metadata"]
+    assert _authenticated_principal(kwargs, metadata) == verified_hash
+    assert _authenticated_principal(kwargs, metadata) != _FORGED_HASH
+    PassThroughStreamingHandler._sync_logging_obj_model_call_details_from_kwargs(
+        logging_obj,
+        kwargs,
+    )
+    assert (
+        _authenticated_principal(logging_obj.model_call_details, metadata)
+        == verified_hash
+    )
+    callback = await _dispatch_stream_callback(logging_obj, kwargs)
+    assert callback.kwargs is not None
+    assert _authenticated_principal(callback.kwargs, metadata) == verified_hash
+    assert callback.kwargs["user_api_key_dict"] == {"token": verified_hash}
+    assert "user_api_key_dict" not in callback.kwargs["litellm_params"]
+    assert not _contains_secret(callback.kwargs)
+
+    unverified_logging, unverified_kwargs = _streaming_kwargs(user, unverified=True)
+    unverified_metadata = unverified_kwargs["litellm_params"]["metadata"]
+    assert _authenticated_principal(unverified_kwargs, unverified_metadata) is None
+    PassThroughStreamingHandler._sync_logging_obj_model_call_details_from_kwargs(
+        unverified_logging,
+        unverified_kwargs,
+    )
+    assert (
+        _authenticated_principal(unverified_logging.model_call_details, unverified_metadata)
+        is None
+    )
+    unverified_callback = await _dispatch_stream_callback(
+        unverified_logging,
+        unverified_kwargs,
+    )
+    assert unverified_callback.kwargs is not None
+    assert (
+        _authenticated_principal(unverified_callback.kwargs, unverified_metadata)
+        is None
+    )
+    assert "user_api_key_dict" not in unverified_callback.kwargs
+    assert not _contains_secret(unverified_callback.kwargs)
