@@ -116,7 +116,7 @@ Config-driven alias routing uses:
   stays always selectable.
 - `expert`: `expert-other` (priority 110) → OpenAI/Codex `gpt-6.3-astra`
   (`codex_responses`, priority 0) with authoritative `reasoning_effort: high`
-- `expert-other`: during `22:00-08:00 UTC+8`, Alibaba `alibaba_token_plan/qwen3.8-max` (100) is admitted before native xAI `xai/grok-4.7` (0)
+- `expert-other`: during `22:00-08:00 UTC+8`, discounted Alibaba `alibaba_token_plan/qwen3.8-max` (110) is admitted before stable `alibaba_token_plan/qwen4-max` (100, max effort) and native xAI `xai/grok-4.7` (0)
 - `auto-review` uses `auto-review-other` (100), then low-effort
   `gpt-6-luna` (90).
 - `auto-review-other` uses Z.AI `glm-5.3-flash` (110, excluded Monday–Friday
