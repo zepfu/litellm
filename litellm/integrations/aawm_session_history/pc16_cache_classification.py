@@ -2,8 +2,9 @@
 
 Pure helpers for ``metadata.pc16_cache_evidence_v1``. No database writes.
 The validation header is read and not stored. Prompt text, id lists, and
-UUID shape are not classification inputs. Alias and model never select
-workload or provider.
+UUID shape are not classification inputs. Alias, model, and attempt
+identity never select workload or provider. Ordinary requires
+``launch_workload`` or ``is_ordinary``.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ _TRUSTED_SPECIAL_WORKLOADS = frozenset({"subagent", "auto_review", "memory", "sy
 _SOURCES = frozenset({"trusted_launch", "ingress", "inferred", "absent"})
 _CONFIDENCE = frozenset({"high", "low"})
 _INGRESS_FLAGS = (
+    ("is_ordinary", "ordinary"),
     ("is_subagent", "subagent"),
     ("is_auto_review", "auto_review"),
     ("is_memory", "memory"),
@@ -42,6 +44,7 @@ def build_pc16_classification(
     *,
     headers: dict | None = None,
     launch_workload: str | None = None,
+    is_ordinary: bool = False,
     is_subagent: bool = False,
     is_auto_review: bool = False,
     is_memory: bool = False,
@@ -71,14 +74,13 @@ def build_pc16_classification(
         marker_present=marker_present,
         launch_workload=launch_workload,
         ingress_flags=_ingress_workloads(
+            is_ordinary=is_ordinary,
             is_subagent=is_subagent,
             is_auto_review=is_auto_review,
             is_memory=is_memory,
             is_synthetic=is_synthetic,
         ),
         inferred=inferred,
-        attempt_id=attempt_id,
-        terminal_outcome=terminal_outcome,
         is_side_channel=is_side_channel,
     )
     phase = _classify_phase(
@@ -173,12 +175,14 @@ def _header_value_is_one(value: object) -> bool:
 
 def _ingress_workloads(
     *,
+    is_ordinary: bool,
     is_subagent: bool,
     is_auto_review: bool,
     is_memory: bool,
     is_synthetic: bool,
 ) -> tuple[str, ...]:
     flags = {
+        "is_ordinary": is_ordinary,
         "is_subagent": is_subagent,
         "is_auto_review": is_auto_review,
         "is_memory": is_memory,
@@ -193,8 +197,6 @@ def _classify_workload(
     launch_workload: str | None,
     ingress_flags: tuple[str, ...],
     inferred: object,
-    attempt_id: object,
-    terminal_outcome: object,
     is_side_channel: bool,
 ) -> tuple[str, str, str | None, str | None]:
     trusted = launch_workload if launch_workload in _WORKLOADS and launch_workload != "unknown" else None
@@ -215,9 +217,8 @@ def _classify_workload(
         inferred_decision = _inferred_decision(inferred)
         if inferred_decision is not None:
             decision = inferred_decision
-        elif _is_real_generation(attempt_id, terminal_outcome):
-            decision = ("ordinary", "ingress", None, None)
         else:
+            # Attempt identity is not ordinary. Unlabeled stays unknown.
             decision = ("unknown", "absent", None, None)
     workload, source, reason, confidence = decision
     if source != "inferred":
@@ -242,18 +243,6 @@ def _inferred_decision(
     if not isinstance(reason, str) or not reason.strip():
         return None
     return (str(workload), "inferred", reason, str(confidence))
-
-
-def _is_real_generation(attempt_id: object, terminal_outcome: object) -> bool:
-    return _present(attempt_id) and _present(terminal_outcome)
-
-
-def _present(value: object) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    return True
 
 
 def _gap_exceeds_convention(gap_seconds: object) -> bool:

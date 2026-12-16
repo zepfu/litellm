@@ -59,8 +59,8 @@ def test_should_let_validation_marker_win_over_ordinary_launch() -> None:
 def test_should_treat_absent_or_other_header_as_unmodified_client(headers: object) -> None:
     result = _generation(headers=headers)
     assert result["validation_marker"] == "absent"
-    assert result["workload"] == "ordinary"
-    assert result["workload_source"] == "ingress"
+    assert result["workload"] == "unknown"
+    assert result["workload_source"] == "absent"
     assert result["workload"] != "validation"
 
 
@@ -75,6 +75,52 @@ def test_should_not_store_the_raw_validation_header() -> None:
     assert "secret-token" not in rendered
     assert "authorization" not in rendered
     assert "x-aawm-cache-validation" not in rendered
+
+
+def test_should_require_explicit_ordinary_and_not_infer_it_from_attempt_id() -> None:
+    from_launch = build_pc16_classification(
+        launch_workload="ordinary",
+        attempt_id="attempt-1",
+        terminal_outcome="completed",
+    )
+    from_flag = build_pc16_classification(
+        is_ordinary=True,
+        attempt_id="attempt-1",
+        terminal_outcome="completed",
+    )
+    attempt_only = build_pc16_classification(
+        attempt_id="attempt-1",
+        terminal_outcome="completed",
+        logical_request_id="logical-1",
+    )
+    assert from_launch["workload"] == "ordinary"
+    assert from_launch["workload_source"] == "trusted_launch"
+    assert from_launch["workload_reason"] is None
+    assert from_launch["workload_confidence"] is None
+    assert from_flag["workload"] == "ordinary"
+    assert from_flag["workload_source"] == "ingress"
+    assert from_flag["workload_reason"] is None
+    assert from_flag["workload_confidence"] is None
+    assert attempt_only["workload"] == "unknown"
+    assert attempt_only["workload_source"] == "absent"
+    assert attempt_only["attempt_id"] == "attempt-1"
+    assert attempt_only["logical_request_id"] == "logical-1"
+
+
+def test_should_classify_memory_including_consolidation_from_is_memory() -> None:
+    result = build_pc16_classification(is_memory=True)
+    assert result["workload"] == "memory"
+    assert result["workload_source"] == "ingress"
+    assert result["workload_reason"] is None
+    assert result["workload_confidence"] is None
+
+
+def test_should_mark_conflicting_ordinary_and_memory_unknown() -> None:
+    result = build_pc16_classification(is_ordinary=True, is_memory=True)
+    assert result["workload"] == "unknown"
+    assert result["workload_source"] == "absent"
+    assert result["workload_reason"] == "ambiguous"
+    assert result["workload_confidence"] is None
 
 
 def test_should_mark_conflicting_subagent_and_review_unknown() -> None:
@@ -164,7 +210,8 @@ def test_should_distinguish_first_warm_followup_from_later() -> None:
     )
     assert first["phase"] == "warm"
     assert first["first_followup"] is True
-    assert first["workload"] == "ordinary"
+    assert first["workload"] == "unknown"
+    assert first["workload_source"] == "absent"
     assert first["session_relation"] == "same_session"
     assert later["phase"] == "warm"
     assert later["first_followup"] is False
@@ -262,7 +309,8 @@ def test_should_keep_grok_build_upstream_as_xai(upstream: str, alias: str) -> No
         terminal_outcome="completed",
     )
     assert result["resolved_provider"] == "xai"
-    assert result["workload"] == "ordinary"
+    assert result["workload"] == "unknown"
+    assert result["workload_source"] == "absent"
 
 
 def test_should_not_let_nous_alias_override_a_different_upstream() -> None:
@@ -281,7 +329,8 @@ def test_should_not_let_nous_alias_override_a_different_upstream() -> None:
 
 def test_should_not_classify_workload_from_alias_or_model_text() -> None:
     result = _generation(model="validation-probe", alias="subagent")
-    assert result["workload"] == "ordinary"
+    assert result["workload"] == "unknown"
+    assert result["workload_source"] == "absent"
     assert result["validation_marker"] == "absent"
     assert result["resolved_provider"] is None
 
@@ -313,19 +362,22 @@ def test_should_leave_missing_evidence_unknown() -> None:
     assert empty["first_followup"] is None
 
 
-def test_should_keep_logical_request_id_distinct_from_attempt_id() -> None:
+@pytest.mark.parametrize("outcome", ["overlap", "failed", "cancelled", "unsent"])
+def test_should_keep_logical_request_id_distinct_from_attempt_id(outcome: str) -> None:
     result = build_pc16_classification(
         logical_request_id="logical-1",
         attempt_id="attempt-9",
         dispatch_kind="unsent",
-        terminal_outcome="cancelled",
+        terminal_outcome=outcome,
     )
     assert result["logical_request_id"] == "logical-1"
     assert result["attempt_id"] == "attempt-9"
     assert result["logical_request_id"] != result["attempt_id"]
     assert result["dispatch_kind"] == "unsent"
-    assert result["terminal_outcome"] == "cancelled"
-    assert result["workload"] == "ordinary"
+    assert result["terminal_outcome"] == outcome
+    assert result["phase"] != outcome
+    assert result["workload"] == "unknown"
+    assert result["workload_source"] == "absent"
 
 
 def test_should_keep_explicit_historical_label_and_reason() -> None:
