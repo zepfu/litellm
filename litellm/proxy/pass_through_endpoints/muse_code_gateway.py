@@ -177,6 +177,19 @@ class _MuseProviderSendLogging:
         self.model_call_details: dict[str, Any] = {"additional_args": {}}
 
 
+class _MuseHashedPrincipal:
+    """Hashed proxy key already stored by ``UserAPIKeyAuth.check_api_key``."""
+
+    __slots__ = ("token", "api_key")
+
+    def __init__(self, hashed: str) -> None:
+        self.token = hashed
+        self.api_key = hashed
+
+
+_STORED_PROXY_HASH_RE = re.compile(r"(?:hashed-jwt-)?[0-9a-f]{64}\Z")
+
+
 class _NativeMuseUsageObserver:
     """Retain only a bounded terminal usage event from an unchanged SSE body."""
 
@@ -414,16 +427,26 @@ def _response_output_items_from_sse(chunks: bytes) -> list[dict[str, Any]]:
     return []
 
 
-def _request_user_api_key_dict(request: Request) -> Any:
-    """Principal already on the request. This does not authenticate."""
+def _stored_proxy_hash(value: Any) -> str | None:
+    """Hash ``check_api_key`` stored. A raw ``sk-``, bearer, or JWT does not match."""
 
-    state = getattr(request, "state", None)
-    found = getattr(state, "user_api_key_dict", None)
-    if found is not None:
-        return found
-    scope = getattr(request, "scope", None)
-    if isinstance(scope, dict):
-        return scope.get("user_api_key_dict")
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if _STORED_PROXY_HASH_RE.fullmatch(text) is None:
+        return None
+    return text
+
+
+def _muse_callback_principal(user_api_key_dict: Any) -> _MuseHashedPrincipal | None:
+    """Project the verified auth object. A caller dict is not a principal."""
+
+    if not isinstance(user_api_key_dict, UserAPIKeyAuth):
+        return None
+    for name in ("token", "api_key", "api_key_hash", "user_api_key_hash"):
+        hashed = _stored_proxy_hash(getattr(user_api_key_dict, name, None))
+        if hashed is not None:
+            return _MuseHashedPrincipal(hashed)
     return None
 
 
@@ -433,12 +456,15 @@ def _attach_muse_callback_context(
     logging_obj: Any | None,
     user_api_key_dict: Any | None,
 ) -> None:
-    """Hand the send receipt to the durable handler. Do not copy the body."""
+    """Attach the send receipt and the hashed proxy key. Do not copy the auth object."""
 
     if logging_obj is not None:
         kwargs["litellm_logging_obj"] = logging_obj
-    if user_api_key_dict is not None:
-        kwargs["user_api_key_dict"] = user_api_key_dict
+    principal = user_api_key_dict
+    if not isinstance(principal, _MuseHashedPrincipal):
+        principal = _muse_callback_principal(user_api_key_dict)
+    if isinstance(principal, _MuseHashedPrincipal):
+        kwargs["user_api_key_dict"] = principal
 
 
 def _codex_body_session_id(provider_bound_body: dict[str, Any] | None) -> str:
@@ -2003,6 +2029,7 @@ async def _proxy_muse_code_request(
     request_body: Optional[bytes] = None,
     alias_subscription_snapshots: Optional[list[dict[str, Any]]] = None,
     inbound_model_alias: str | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> Response:
     register_aawm_route_rollup_access_log_replacement(request)
     if request_body is None:
@@ -2077,7 +2104,7 @@ async def _proxy_muse_code_request(
                 separators=(",", ":"),
             ).encode("utf-8")
     provider_send_logging = _MuseProviderSendLogging()
-    callback_principal = _request_user_api_key_dict(request)
+    callback_principal = _muse_callback_principal(user_api_key_dict)
     try:
         client, upstream_response = await _send_upstream_with_transient_retry(
             request=request,
@@ -2354,6 +2381,7 @@ async def proxy_muse_code_responses_candidate(
     request_body: dict[str, Any],
     *,
     inbound_model_alias: str | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> Response:
     """Use the native gateway for a managed alias without changing ingress state."""
 
@@ -2420,6 +2448,7 @@ async def proxy_muse_code_responses_candidate(
             ).encode("utf-8"),
             alias_subscription_snapshots=subscription_snapshots,
             inbound_model_alias=inbound_model_alias,
+            user_api_key_dict=user_api_key_dict,
         )
     except HTTPException as exc:
         if exc.status_code == 401:

@@ -3745,6 +3745,7 @@ async def _perform_codex_auto_agent_alias_candidate_request(  # noqa: PLR0915
             request=request,
             candidate=candidate,
             request_body=candidate_body,
+            user_api_key_dict=user_api_key_dict,
         )
 
     from functools import partial
@@ -8971,6 +8972,7 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
     request: Request,
     candidate: dict[str, Any],
     request_body: dict[str, Any],
+    user_api_key_dict: Any | None = None,
 ) -> Response:
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.encrypted_reasoning_provenance import (
         build_producer_provenance_from_egress_context,
@@ -9011,6 +9013,7 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
             identity_request_body["litellm_metadata"].get("requested_model_alias")
             or canonical_request_body.get("model")
         ),
+        user_api_key_dict=user_api_key_dict,
     )
     response = await _validate_codex_auto_agent_responses_payload(
         response,
