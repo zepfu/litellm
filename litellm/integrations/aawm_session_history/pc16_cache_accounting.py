@@ -1054,8 +1054,19 @@ _PC16_VALIDATION_HEADER = "x-aawm-cache-validation"
 PC16_SERVER_VALIDATION_MARKER = "pc16_server_validation_marker"
 _PC16_VALIDATION_TOKEN = object()
 _PC16_MEMORY_TOKEN = object()
+_PC16_ORDINARY_TOKEN = object()
+_PC16_SUBAGENT_TOKEN = object()
+_PC16_AUTO_REVIEW_TOKEN = object()
 _PC16_SEND_TOKEN = object()
 _PC16_ATTEMPT_TOKEN = object()
+_PC16_WORKLOAD_TOKENS = {
+    "ordinary": ("_pc16_ordinary_token", _PC16_ORDINARY_TOKEN),
+    "subagent": ("_pc16_subagent_token", _PC16_SUBAGENT_TOKEN),
+    "auto_review": ("_pc16_auto_review_token", _PC16_AUTO_REVIEW_TOKEN),
+}
+_PC16_AUTO_REVIEW_ALIASES = frozenset(
+    {"codex-auto-review", "auto-review", "chatgpt/codex-auto-review"}
+)
 _PC16_PROVIDER_SEND = "pc16_provider_send"
 # Router.log_retry keeps at most this many previous_models. List position is
 # not an attempt ordinal once the oldest entries have been dropped.
@@ -1559,6 +1570,136 @@ def _compaction_requested(metadata: Any, identity: Mapping[str, Any]) -> bool:
     return identity.get("dispatch_kind") == "compaction"
 
 
+def _verified_proxy_principal(user_api_key_dict: Any) -> bool:
+    """True when proxy auth carried a principal. ``UserAPIKeyAuth()`` does not."""
+
+    if user_api_key_dict is None:
+        return False
+    for name in ("token", "api_key", "user_id", "end_user_id"):
+        value = getattr(user_api_key_dict, name, None)
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
+def _codex_native_responses_request(request: Any) -> bool:
+    """Use the server Codex-native auth contract. Caller metadata is not it."""
+
+    try:
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_oauth import (
+            _request_uses_codex_native_auth,
+        )
+    except Exception:  # noqa: BLE001 - a missing contract is unknown, not ordinary
+        return False
+    try:
+        return bool(_request_uses_codex_native_auth(request))
+    except Exception:  # noqa: BLE001 - a failed contract read is unknown
+        return False
+
+
+def _server_auto_review_established(request: Any, resolved_alias: Any) -> bool:
+    """Auto-review only after the server resolved it or set its session identity."""
+
+    if isinstance(resolved_alias, str) and resolved_alias.strip().casefold() in _PC16_AUTO_REVIEW_ALIASES:
+        return True
+    try:
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
+            get_request_codex_auto_review_session_identity,
+        )
+    except Exception:  # noqa: BLE001 - missing server state is not auto-review
+        return False
+    try:
+        return get_request_codex_auto_review_session_identity(request) is not None
+    except Exception:  # noqa: BLE001 - unreadable server state is not auto-review
+        return False
+
+
+def _responses_metadata(body: dict[str, Any], *, create: bool) -> dict[str, Any] | None:
+    """Return the logging metadata dict. Do not hide the token on a deepcopy source."""
+
+    value = body.get("litellm_metadata")
+    if isinstance(value, dict):
+        return value
+    if not create:
+        alt = body.get("metadata")
+        if isinstance(alt, dict):
+            return alt
+        return None
+    metadata: dict[str, Any] = {}
+    body["litellm_metadata"] = metadata
+    return metadata
+
+
+def _assign_workload_token(metadata: dict[str, Any], kind: str) -> None:
+    """Keep one workload token. A second token must not make memory ambiguous."""
+
+    for key, _token in _PC16_WORKLOAD_TOKENS.values():
+        metadata.pop(key, None)
+    key, token = _PC16_WORKLOAD_TOKENS[kind]
+    metadata[key] = token
+
+
+def _subagent_header_established(subagent_header: Any) -> bool:
+    if not isinstance(subagent_header, str):
+        return False
+    cleaned = subagent_header.strip()
+    if not cleaned or cleaned.casefold() == "memory_consolidation":
+        return False
+    return True
+
+
+def _validation_header_present(headers: Any) -> bool:
+    if not isinstance(headers, Mapping):
+        return False
+    for key in headers:
+        if isinstance(key, str) and key.lower() == _PC16_VALIDATION_HEADER:
+            return True
+    return False
+
+
+def note_pc16_codex_responses_ingress(
+    body: Any,
+    *,
+    request: Any,
+    user_api_key_dict: Any,
+    resolved_alias: Any = None,
+    server_established: bool = False,
+    subagent_header: Any = None,
+) -> bool:
+    """Stamp one Codex Responses workload the server has already established.
+
+    ``responses_api`` and the OpenAI ``/v1/responses`` passthrough call this.
+    An empty ``UserAPIKeyAuth`` does not. Caller ``thread_source`` and alias
+    strings are not read. The token is an in-process object; a serialized
+    copy is not this object.
+    """
+
+    if not isinstance(body, dict):
+        return False
+    headers = getattr(request, "headers", None)
+    established = server_established or _codex_native_responses_request(request)
+    if _server_auto_review_established(request, resolved_alias):
+        established = True
+    needs_workload = _verified_proxy_principal(user_api_key_dict) and established
+    metadata = _responses_metadata(
+        body,
+        create=needs_workload or _validation_header_present(headers),
+    )
+    if metadata is None:
+        return False
+    if isinstance(headers, Mapping):
+        stamp_pc16_server_validation_marker(metadata, headers)
+    if not needs_workload:
+        return False
+    if _subagent_header_established(subagent_header):
+        _assign_workload_token(metadata, "subagent")
+    elif _server_auto_review_established(request, resolved_alias):
+        _assign_workload_token(metadata, "auto_review")
+    else:
+        _assign_workload_token(metadata, "ordinary")
+    return True
+
+
 def _launch_workload(metadata: Any) -> str | None:
     """Client ``workload_type`` is not a launch label."""
 
@@ -1567,8 +1708,16 @@ def _launch_workload(metadata: Any) -> str | None:
 
 
 def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]:
-    """Server workload evidence only. Caller flags stay unknown."""
+    """Server workload evidence only. Caller flags stay unknown.
 
+    Memory wins alone when its token is present, including when another
+    server token was also set. Body ``thread_source``, alias strings, and
+    caller booleans are not ingress. No synthetic server token exists, so
+    a client synthetic flag stays false. Matched tokens are removed so
+    persisted JSON does not keep the raw sentinel.
+    """
+
+    del kwargs
     flags = {
         "is_ordinary": False,
         "is_subagent": False,
@@ -1576,30 +1725,23 @@ def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]
         "is_memory": False,
         "is_synthetic": False,
     }
-    if isinstance(metadata, dict) and metadata.pop("_pc16_memory_token", None) is _PC16_MEMORY_TOKEN:
+    if not isinstance(metadata, dict):
+        return flags
+    seen = {
+        name: (metadata.get(key), token) for name, (key, token) in _PC16_WORKLOAD_TOKENS.items()
+    }
+    memory = metadata.get("_pc16_memory_token")
+    if memory is _PC16_MEMORY_TOKEN:
         flags["is_memory"] = True
-    call = dict(kwargs) if isinstance(kwargs, Mapping) else {}
-    meta = metadata if isinstance(metadata, dict) else {}
-    is_subagent = False
-    try:
-        from litellm.integrations.aawm_agent_identity.agent_context import (
-            _is_codex_subagent_context,
-        )
-
-        is_subagent = bool(_is_codex_subagent_context(call, meta))
-    except Exception:  # noqa: BLE001 - a missing classifier is unknown, not a failure
-        is_subagent = False
-    if is_subagent:
-        flags["is_subagent"] = True
-    if isinstance(metadata, Mapping):
-        for key in ("requested_model_alias", "inbound_model_alias"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value.strip().casefold() in {
-                "codex-auto-review",
-                "chatgpt/codex-auto-review",
-                "auto-review",
-            }:
-                flags["is_auto_review"] = True
+    else:
+        for name, (value, token) in seen.items():
+            if value is token:
+                flags[f"is_{name}"] = True
+    if memory is _PC16_MEMORY_TOKEN:
+        metadata.pop("_pc16_memory_token", None)
+    for name, (value, token) in seen.items():
+        if value is token:
+            metadata.pop(_PC16_WORKLOAD_TOKENS[name][0], None)
     return flags
 
 
