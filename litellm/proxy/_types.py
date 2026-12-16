@@ -9,6 +9,7 @@ from pydantic import (
     ConfigDict,
     Field,
     Json,
+    PrivateAttr,
     field_validator,
     model_validator,
 )
@@ -2589,21 +2590,28 @@ class UserAPIKeyAuth(
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    @model_validator(mode="before")
+    # Set only when this validator hashes an ``sk-`` key or a JWT.
+    # A caller-supplied 64-hex string does not set it.
+    _aawm_server_hashed_credential: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="wrap")
     @classmethod
-    def check_api_key(cls, values):
+    def check_api_key(cls, values, handler):
         # If values is already an instance (not a dict), return it as-is
         if not isinstance(values, dict):
             return values
-        if values.get("api_key") is not None:
-            values.update(
-                {"token": cls._safe_hash_litellm_api_key(values.get("api_key"))}
-            )
-            if isinstance(values.get("api_key"), str):
-                values.update(
-                    {"api_key": cls._safe_hash_litellm_api_key(values.get("api_key"))}
-                )
-        return values
+        original = values.get("api_key")
+        server_hashed = False
+        if original is not None:
+            hashed = cls._safe_hash_litellm_api_key(original)
+            values["token"] = hashed
+            if isinstance(original, str):
+                values["api_key"] = hashed
+                server_hashed = hashed != original
+        model = handler(values)
+        if server_hashed:
+            model._aawm_server_hashed_credential = True
+        return model
 
     @classmethod
     def _safe_hash_litellm_api_key(cls, api_key: str) -> str:

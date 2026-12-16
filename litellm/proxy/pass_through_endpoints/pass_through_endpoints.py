@@ -7181,19 +7181,35 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         return user_api_key_dict.api_key
 
     @staticmethod
+    def _prompt_cache_auth_unverified(request: Request) -> bool:
+        state = getattr(request, "state", None)
+        return getattr(state, "aawm_prompt_cache_auth_unverified", False) is True
+
+    @staticmethod
     def _verified_passthrough_principal(
+        request: Request,
         user_api_key_dict: UserAPIKeyAuth,
     ) -> Optional[dict]:
-        """Digest ``check_api_key`` stored for an ``sk-`` key or a JWT.
+        """Hash ``check_api_key`` produced for an ``sk-`` key or a JWT.
 
-        Callback kwargs keep this projection instead of the auth object.
+        A 64-hex shape is not that provenance. The unverified pass-through
+        flag omits the projection even when the bearer hashes. Callback
+        kwargs keep this projection instead of the auth object.
         ``_authenticated_principal`` reads ``token`` here and ignores metadata.
-        Raw non-sk, non-JWT strings are not a principal.
         """
 
+        if HttpPassThroughEndpointHelpers._prompt_cache_auth_unverified(request):
+            return None
+        server_hashed = getattr(
+            user_api_key_dict, "_aawm_server_hashed_credential", False
+        )
+        if server_hashed is not True:
+            return None
         token = getattr(user_api_key_dict, "token", None)
         api_key = getattr(user_api_key_dict, "api_key", None)
         if not isinstance(token, str) or token == "" or token != api_key:
+            return None
+        if token.startswith("sk-") or token.lower().startswith("bearer "):
             return None
         if token.startswith("hashed-jwt-"):
             digest = token[len("hashed-jwt-") :]
@@ -7681,7 +7697,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             _metadata.pop("user", None)
         litellm_params_in_body.pop("user_api_key_dict", None)
         principal = HttpPassThroughEndpointHelpers._verified_passthrough_principal(
-            user_api_key_dict
+            request,
+            user_api_key_dict,
         )
 
         _metadata = _update_metadata_with_tags_in_header(
