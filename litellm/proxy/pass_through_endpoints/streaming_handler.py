@@ -3355,6 +3355,30 @@ class PassThroughStreamingHandler:
         langfuse_spans.append(descriptor)
 
     @staticmethod
+    def _reduced_streaming_callback_principal(value: Any) -> Optional[Dict[str, str]]:
+        """Copy only the reduced ``{"token": hash}`` projection.
+
+        A caller dict, ``UserAPIKeyAuth``, raw ``sk-`` key, or bearer stays
+        off the streaming callback. The hash shape is the one
+        ``_verified_passthrough_principal`` already emitted.
+        """
+
+        if type(value) is not dict or set(value) != {"token"}:
+            return None
+        token = value.get("token")
+        if not isinstance(token, str) or token == "":
+            return None
+        if token.startswith("sk-") or token.lower().startswith("bearer "):
+            return None
+        if token.startswith("hashed-jwt-"):
+            digest = token[len("hashed-jwt-") :]
+        else:
+            digest = token
+        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return None
+        return {"token": token}
+
+    @staticmethod
     def _sync_logging_obj_model_call_details_from_kwargs(
         litellm_logging_obj: LiteLLMLoggingObj,
         kwargs: Dict[str, Any],
@@ -3380,6 +3404,11 @@ class PassThroughStreamingHandler:
         ):
             if key in kwargs:
                 model_call_details[key] = kwargs[key]
+        principal = PassThroughStreamingHandler._reduced_streaming_callback_principal(
+            kwargs.get("user_api_key_dict")
+        )
+        if principal is not None:
+            model_call_details["user_api_key_dict"] = principal
 
     @staticmethod
     def _clean_streaming_logging_context_value(value: Any) -> Optional[str]:
