@@ -94,7 +94,10 @@ class RequestWaits:
         if self.status == "failed":
             if self.candidate_selection_failure is not None:
                 snapshot["candidate_selection_failure"] = self.candidate_selection_failure
-            elif response_status_code == 500 and self.terminal_alias_failure is not None:
+            elif (
+                response_status_code in {408, 500}
+                and self.terminal_alias_failure is not None
+            ):
                 snapshot["terminal_alias_failure"] = self.terminal_alias_failure
         try:
             from litellm.integrations.aawm_session_history.writer import (
@@ -214,7 +217,13 @@ def record_candidate_selection_failure(error: Exception) -> None:
         tracker.candidate_selection_failure = _failure_origin(error)
 
 
-def record_terminal_alias_failure(error: Exception) -> None:
+def record_terminal_alias_failure(
+    error: Exception,
+    *,
+    selected_provider: Optional[str] = None,
+    selected_model: Optional[str] = None,
+    attempted_provider_call: Optional[bool] = None,
+) -> None:
     """Remember the origin of a local alias error outside selection."""
     tracker = _current.get()
     if (
@@ -228,7 +237,16 @@ def record_terminal_alias_failure(error: Exception) -> None:
             if origin.__cause__ is None:
                 break
             origin = origin.__cause__
-        tracker.terminal_alias_failure = _failure_origin(origin)
+        failure = _failure_origin(origin)
+        for key, value in (
+            ("selected_provider", selected_provider),
+            ("selected_model", selected_model),
+        ):
+            if isinstance(value, str) and value.strip():
+                failure[key] = value.strip()[:256]
+        if isinstance(attempted_provider_call, bool):
+            failure["attempted_provider_call"] = attempted_provider_call
+        tracker.terminal_alias_failure = failure
 
 
 def get_request_wait_call_id() -> Optional[str]:

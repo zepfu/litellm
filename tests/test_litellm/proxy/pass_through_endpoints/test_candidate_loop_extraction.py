@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock
 from fastapi import HTTPException
 import pytest
 from starlette.requests import Request
+from starlette.responses import Response
 
 from litellm.proxy.pass_through_endpoints import aawm_alias_routing as package
 from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as lpe
@@ -732,6 +733,188 @@ async def test_candidate_loop_provider_429_exhaustion_redispatches_without_killi
         assert terminal_events[0]["attempts"] == []
     elif selection_boundary == "dehydrated":
         assert provider_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [500, 408])
+async def test_candidate_loop_unclassified_failure_retains_bounded_wait_origin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    status_code: int,
+) -> None:
+    from litellm.integrations.aawm_session_history import writer
+    from litellm.integrations import aawm_agent_identity
+    from litellm.integrations.aawm_session_history.waits import (
+        SessionHistoryWaitMiddleware,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+        config_startup,
+    )
+
+    checkpoints: list[dict[str, Any]] = []
+    monkeypatch.setattr(writer, "_build_session_history_dsn", lambda: "test-dsn")
+    monkeypatch.setattr(writer, "_enqueue_session_history_record", checkpoints.append)
+    monkeypatch.setattr(
+        aawm_agent_identity, "_enqueue_session_history_record", checkpoints.append
+    )
+    monkeypatch.setattr(candidate_loop, "alias_routing_state", AliasRoutingStateManager())
+
+    candidate = {
+        "provider": "openai",
+        "model": "gpt-5.4-codex",
+        "route_family": "codex_responses",
+    }
+
+    def _fail_preflight() -> None:
+        try:
+            config_startup.compile_directory(tmp_path / "missing")
+        except config_startup.ConfigDirectoryError as error:
+            failure = RuntimeError("omitted from checkpoint")
+            failure.attempted_provider_call = False
+            if status_code != 500:
+                failure.status_code = status_code
+            raise failure from error
+
+    async def _app(_scope, _receive, send) -> None:
+        async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def _owner_guard(**_kwargs: Any) -> object:
+            return SimpleNamespace(
+                decision=SimpleNamespace(value="no_session"),
+                reservation_token=None,
+                held_reservation=False,
+                provenance=None,
+            )
+
+        class _Admission:
+            async def admit_selected_candidate(self, **_kwargs: Any) -> object:
+                return SimpleNamespace(allowed=True, lease=None)
+
+            async def release_provider_lane_admission(self, _lease: object) -> None:
+                return None
+
+        monkeypatch.setattr(
+            candidate_loop,
+            "_session_affinity_mod",
+            lambda: SimpleNamespace(
+                DEFAULT_COMPETING_RESERVATION_RETRY_ATTEMPTS=0,
+                is_replay_safe_session_owner_redispatch_body=lambda _body: True,
+                set_competing_reservation_log_deferred=lambda *_a, **_k: None,
+                competing_reservation_retry_attempts=lambda *_a, **_k: 0,
+                resolve_canonical_session_identity=lambda *_a, **_k: None,
+                get_request_codex_auto_review_parent_session_identity=lambda _request: None,
+                get_request_session_owner_lease=lambda _request: None,
+                ensure_session_owner_guard_for_request=_owner_guard,
+                finalize_session_owner_lease_on_success=_noop_async,
+                finalize_session_owner_lease_on_failure=_noop_async,
+                build_session_owner_attributes=lambda **_kwargs: {},
+            ),
+        )
+        monkeypatch.setattr(candidate_loop, "_admission_mod", lambda: _Admission())
+        monkeypatch.setattr(
+            lpe,
+            "_classify_codex_auto_agent_retryable_exhaustion",
+            lambda _exc, **_kwargs: None,
+        )
+        monkeypatch.setattr(lpe, "_record_codex_failure_evidence", lambda **_kwargs: None)
+        monkeypatch.setattr(
+            lpe,
+            "_record_auto_agent_alias_attempt_started",
+            lambda **kwargs: kwargs["prepared_request_body"],
+        )
+        monkeypatch.setattr(
+            lpe, "_record_auto_agent_alias_attempt_failure", lambda **_kwargs: None
+        )
+        monkeypatch.setattr(
+            lpe, "_emit_auto_agent_alias_no_candidate_event", lambda **_kwargs: None
+        )
+        monkeypatch.setattr(
+            lpe, "_plan_codex_oauth_account_failover", lambda *_args, **_kwargs: False
+        )
+
+        async def _perform(**_kwargs: Any) -> object:
+            _fail_preflight()
+            raise AssertionError("unreachable")
+
+        services = SimpleNamespace(
+            select_candidate_fn=AsyncMock(
+                return_value={
+                    "candidate": candidate,
+                    "cooldown_key": "openai:gpt-5.4-codex",
+                    "lane_key": "codex-oauth:test",
+                    "selection_reason": "first_available",
+                    "skipped": [],
+                }
+            ),
+            perform_candidate_request_fn=_perform,
+            resolve_cooldown_publication_fn=lambda **_kwargs: (
+                candidate_loop.CooldownPublicationPlan()
+            ),
+            publish_cooldown_memory_fn=lambda **_kwargs: None,
+            persist_cooldown_fn=_noop_async,
+            set_session_affinity_fn=_noop_async,
+            add_alias_metadata_fn=lambda body, **_kwargs: body,
+            raise_redispatch_fn=None,
+        )
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/openai_passthrough/v1/responses",
+                "headers": [],
+            },
+            receive=_receive,
+        )
+        with pytest.raises(ProxyException) as caught:
+            await candidate_loop.handle_alias_route(
+                services,
+                alias_family="codex_auto_agent",
+                alias_model="work",
+                request=request,
+                prepared_request_body={"model": "work", "input": "bounded probe"},
+                max_candidate_attempts=1,
+                get_active_cooldown_state_fn=AsyncMock(return_value=(0.0, "memory")),
+                attempts_metadata_key="attempts",
+                skipped_candidates_metadata_key="skipped",
+                no_candidate_detail="no candidates",
+                log_label="Codex",
+            )
+        assert int(caught.value.code) == status_code
+        await Response(status_code=status_code)(_scope, _receive, send)
+
+    async def _receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"{}"}
+
+    await SessionHistoryWaitMiddleware(_app)(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai_passthrough/v1/responses",
+            "headers": [(b"x-litellm-call-id", b"unclassified-origin")],
+        },
+        _receive,
+        AsyncMock(),
+    )
+
+    failure = checkpoints[-1]["metadata"]["wait_accounting"]["terminal_alias_failure"]
+    assert failure["exception_type"] == "ConfigDirectoryError"
+    assert failure["module"] == config_startup.__name__
+    assert failure["function"] == "_scan_inventory"
+    assert failure["line"] > 0
+    assert failure["selected_provider"] == "openai"
+    assert failure["selected_model"] == "gpt-5.4-codex"
+    assert failure["attempted_provider_call"] is False
+    assert "omitted from checkpoint" not in str(failure)
+    assert set(failure) == {
+        "exception_type",
+        "module",
+        "function",
+        "line",
+        "selected_provider",
+        "selected_model",
+        "attempted_provider_call",
+    }
 
 
 def test_codex_alias_terminal_throttle_preserves_only_proven_upstream_retry_after(

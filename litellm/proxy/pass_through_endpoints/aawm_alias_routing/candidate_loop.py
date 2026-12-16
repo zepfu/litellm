@@ -44,6 +44,7 @@ from fastapi import HTTPException
 
 from litellm.integrations.aawm_session_history.waits import (
     record_candidate_selection_failure,
+    record_terminal_alias_failure,
 )
 from litellm.llms.kimi_code.failure_policy import kimi_code_terminal_http_detail
 from litellm.llms.kimi_code.parallel_admission import KimiParallelGate
@@ -1740,12 +1741,14 @@ def _proxy_exception_for_unclassified_probe_failure(exc: Exception) -> Exception
         )
         setattr(proxy_exc, "_aawm_alias_failure_origin", exc)
         return proxy_exc
-    return ProxyException(
+    proxy_exc = ProxyException(
         message=str(getattr(exc, "message", str(exc))),
         type=str(getattr(exc, "type", "invalid_request_error") or "invalid_request_error"),
         param="model",
         code=status_code,
     )
+    setattr(proxy_exc, "_aawm_alias_failure_origin", exc)
+    return proxy_exc
 
 
 def _kimi_parallel_gate_for_candidate(candidate: object) -> Optional[KimiParallelGate]:
@@ -6515,6 +6518,13 @@ async def handle_alias_route(  # noqa: PLR0915
                             status_code=capacity_error_status_code,
                         )
                 if error_class is None:
+                    if alias_family == "codex_auto_agent":
+                        record_terminal_alias_failure(
+                            failure_exc,
+                            selected_provider=candidate.get("provider"),
+                            selected_model=candidate.get("model"),
+                            attempted_provider_call=attempted_provider_call,
+                        )
                     raise _proxy_exception_for_unclassified_probe_failure(failure_exc)
                 if attempted_provider_call:
                     failed_provider_candidate_keys.add(cooldown_key)
