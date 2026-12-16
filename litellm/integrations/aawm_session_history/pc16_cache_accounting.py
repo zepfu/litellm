@@ -8,6 +8,7 @@ does not route, bill, or rewrite historical rows.
 from __future__ import annotations
 
 import importlib
+import inspect
 import re
 from typing import Any, Mapping, Optional
 
@@ -799,6 +800,423 @@ def _count_metadata_for_side_channel(
     return {**dict(metadata), "grok_side_channel": True}
 
 
+_PC16_LAUNCH_WORKLOADS = frozenset(
+    {"ordinary", "subagent", "auto_review", "memory", "validation", "synthetic"}
+)
+_PC16_VALIDATION_HEADER = "x-aawm-cache-validation"
+_PC16_PRINCIPAL_FIELDS = ("api_key_hash", "user_api_key_hash")
+_PC16_SETTINGS_KEYS = (
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "stream",
+    "reasoning_effort",
+    "service_tier",
+)
+_PC16_SCOPE_TOKENS = (
+    "principal_digest",
+    "environment",
+    "session_digest",
+    "provider",
+    "model",
+    "account_scope_digest",
+)
+
+
+def _load_pc16_function(module_name: str, function_name: str) -> Any:
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError:
+        return None
+    return getattr(module, function_name, None)
+
+
+def _keyword_only(function: Any, name: str) -> bool:
+    try:
+        parameter = inspect.signature(function).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def _attr(obj: Any, key: str) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _authenticated_principal(kwargs: Any, metadata: Any) -> Optional[str]:
+    """HMAC input from auth-populated hashes. Headers and x-principal are ignored."""
+
+    objects = []
+    if isinstance(kwargs, Mapping):
+        objects.append(kwargs.get("user_api_key_dict"))
+        if not isinstance(kwargs.get("user_api_key"), str):
+            objects.append(kwargs.get("user_api_key"))
+        litellm_params = kwargs.get("litellm_params")
+        if isinstance(litellm_params, Mapping):
+            objects.append(litellm_params.get("user_api_key_dict"))
+            if not isinstance(litellm_params.get("user_api_key"), str):
+                objects.append(litellm_params.get("user_api_key"))
+    if isinstance(metadata, Mapping):
+        objects.append(metadata.get("user_api_key_dict"))
+    candidates = []
+    for obj in objects:
+        if obj is None:
+            continue
+        for field in _PC16_PRINCIPAL_FIELDS:
+            candidates.append(_attr(obj, field))
+    if isinstance(metadata, Mapping):
+        for field in _PC16_PRINCIPAL_FIELDS:
+            candidates.append(metadata.get(field))
+    if isinstance(kwargs, Mapping):
+        for field in _PC16_PRINCIPAL_FIELDS:
+            candidates.append(kwargs.get(field))
+        litellm_params = kwargs.get("litellm_params")
+        if isinstance(litellm_params, Mapping):
+            nested = litellm_params.get("metadata")
+            if isinstance(nested, Mapping) and nested is not metadata:
+                for field in _PC16_PRINCIPAL_FIELDS:
+                    candidates.append(nested.get(field))
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        text = candidate.strip()
+        if not text or text.lower().startswith("bearer ") or text.startswith("sk-"):
+            continue
+        return text
+    return None
+
+
+def _session_text(kwargs: Any, metadata: Any) -> Optional[str]:
+    sources = []
+    if isinstance(metadata, Mapping):
+        sources.append(metadata)
+    if isinstance(kwargs, Mapping):
+        litellm_params = kwargs.get("litellm_params")
+        if isinstance(litellm_params, Mapping):
+            nested = litellm_params.get("metadata")
+            if isinstance(nested, Mapping):
+                sources.append(nested)
+            sources.append(litellm_params)
+        sources.append(kwargs)
+    for source in sources:
+        for key in ("canonical_thread_id", "session_id", "litellm_session_id"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _header_maps(kwargs: Any) -> list[Any]:
+    if not isinstance(kwargs, Mapping):
+        return []
+    found = []
+    additional = kwargs.get("additional_args")
+    if isinstance(additional, Mapping):
+        found.append(additional.get("headers"))
+    litellm_params = kwargs.get("litellm_params")
+    if isinstance(litellm_params, Mapping):
+        proxy = litellm_params.get("proxy_server_request")
+        if isinstance(proxy, Mapping):
+            found.append(proxy.get("headers"))
+    payload = kwargs.get("passthrough_logging_payload")
+    if isinstance(payload, Mapping):
+        found.append(payload.get("request_headers"))
+    found.append(kwargs.get("headers"))
+    return found
+
+
+def _validation_headers(kwargs: Any) -> Optional[dict[str, Any]]:
+    for headers in _header_maps(kwargs):
+        if not isinstance(headers, Mapping):
+            continue
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == _PC16_VALIDATION_HEADER:
+                return {_PC16_VALIDATION_HEADER: value}
+    return None
+
+
+def _final_outbound_body(kwargs: Any) -> Optional[Mapping[str, Any]]:
+    """Body the completion logger holds after transform.
+
+    ``additional_args.complete_input_dict`` is the post-transform logical
+    request retained on the logging object. Pass-through callbacks often
+    keep the provider-bound body on ``proxy_server_request.body`` instead.
+    Inbound ``messages`` and the passthrough request body are not this body.
+    Exact HTTPX bytes are not retained; their absence is not backfilled.
+    """
+
+    if not isinstance(kwargs, Mapping):
+        return None
+    candidates = []
+    additional = kwargs.get("additional_args")
+    if isinstance(additional, Mapping):
+        candidates.append(additional.get("complete_input_dict"))
+    for logging_key in ("litellm_logging_obj", "logging_obj"):
+        details = getattr(kwargs.get(logging_key), "model_call_details", None)
+        if isinstance(details, Mapping):
+            nested = details.get("additional_args")
+            if isinstance(nested, Mapping):
+                candidates.append(nested.get("complete_input_dict"))
+    details = kwargs.get("model_call_details")
+    if isinstance(details, Mapping):
+        nested = details.get("additional_args")
+        if isinstance(nested, Mapping):
+            candidates.append(nested.get("complete_input_dict"))
+    litellm_params = kwargs.get("litellm_params")
+    if isinstance(litellm_params, Mapping):
+        proxy = litellm_params.get("proxy_server_request")
+        if isinstance(proxy, Mapping):
+            candidates.append(proxy.get("body"))
+    for candidate in candidates:
+        if isinstance(candidate, Mapping) and len(candidate) > 0:
+            return candidate
+    return None
+
+
+def _message_parts(body: Any) -> list[Any]:
+    if not isinstance(body, Mapping):
+        return []
+    for key in ("messages", "input", "contents"):
+        value = body.get(key)
+        if isinstance(value, list):
+            present = [
+                item
+                for item in value
+                if item is not None and not (isinstance(item, str) and not item.strip())
+            ]
+            if present:
+                return present
+        if key == "input" and isinstance(value, str) and value.strip():
+            return [value]
+    return []
+
+
+def _ingress_messages(kwargs: Any) -> Optional[list[Any]]:
+    if not isinstance(kwargs, Mapping):
+        return None
+    messages = kwargs.get("messages")
+    if isinstance(messages, list) and messages:
+        return list(messages)
+    payload = kwargs.get("passthrough_logging_payload")
+    if isinstance(payload, Mapping):
+        parts = _message_parts(payload.get("request_body"))
+        if parts:
+            return parts
+    return None
+
+
+def _selected_settings(body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    settings = {}
+    for key in _PC16_SETTINGS_KEYS:
+        if key in body and body.get(key) is not None:
+            settings[key] = body.get(key)
+    return settings or None
+
+
+def _cache_key(body: Mapping[str, Any]) -> Any:
+    if body.get("prompt_cache_key") is not None:
+        return body.get("prompt_cache_key")
+    extra = body.get("extra_body")
+    if isinstance(extra, Mapping) and extra.get("prompt_cache_key") is not None:
+        return extra.get("prompt_cache_key")
+    return None
+
+
+def _retention(body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    kept = {}
+    for key in ("store", "retention", "expires_at"):
+        if key in body:
+            kept[key] = body.get(key)
+    return kept or None
+
+
+def _session_headers(kwargs: Any) -> Optional[Mapping[str, Any]]:
+    for headers in _header_maps(kwargs):
+        if isinstance(headers, Mapping) and headers:
+            return headers
+    return None
+
+
+def _compaction_requested(metadata: Any, identity: Mapping[str, Any]) -> bool:
+    if isinstance(metadata, Mapping):
+        for key in ("compaction", "is_compaction", "pc16_compaction", "is_compact_summary"):
+            if metadata.get(key) is True:
+                return True
+    return identity.get("dispatch_kind") == "compaction"
+
+
+def _launch_workload(metadata: Any) -> Optional[str]:
+    if not isinstance(metadata, Mapping):
+        return None
+    workload = metadata.get("workload_type")
+    if isinstance(workload, str) and workload in _PC16_LAUNCH_WORKLOADS:
+        return workload
+    return None
+
+
+def _side_channel(metadata: Any, count_metadata: Any) -> bool:
+    for source in (count_metadata, metadata):
+        if not isinstance(source, Mapping):
+            continue
+        if source.get("grok_side_channel") is True:
+            return True
+        namespace = source.get("grok_prompt_cache_v1")
+        if isinstance(namespace, Mapping) and namespace.get("side_channel") is True:
+            return True
+    return False
+
+
+def _scope_ready(attempt: Mapping[str, Any]) -> bool:
+    for key in _PC16_SCOPE_TOKENS:
+        value = attempt.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return False
+    return True
+
+
+def _named_unavailable(build: Any, attempt_id: Any, reason: str) -> dict[str, Any]:
+    current = {"attempt_id": attempt_id} if isinstance(attempt_id, str) else {}
+    try:
+        result = build(
+            current=current,
+            predecessor=None,
+            nearer_rejected_reason=reason,
+        )
+    except Exception:
+        return {"availability": "unavailable", "reason": "diagnostic_failure"}
+    if isinstance(result, dict):
+        return result
+    return {"availability": "unavailable", "reason": "diagnostic_failure"}
+
+
+def _shipped_comparison(
+    *,
+    build: Any,
+    bound: Any,
+    digest: Any,
+    lookup: Any,
+    identity: Mapping[str, Any],
+    metadata: Any,
+    kwargs: Any,
+) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    attempt_id = identity.get("attempt_id")
+    principal = _authenticated_principal(kwargs, metadata)
+    if principal is None or digest is None or bound is None or lookup is None:
+        return _named_unavailable(build, attempt_id, "identity_unavailable"), None
+    body = _final_outbound_body(kwargs)
+    outbound = _message_parts(body)
+    if body is None or not outbound:
+        return _named_unavailable(build, attempt_id, "final_wire_unavailable"), None
+    account = identity.get("account_scope")
+    account_digest = None
+    if isinstance(account, Mapping) and account.get("status") == "trustworthy":
+        account_digest = account.get("scope_digest")
+    ingress = _ingress_messages(kwargs)
+    session_headers = _session_headers(kwargs)
+    parts = {
+        "attempt_id": attempt_id if isinstance(attempt_id, str) else None,
+        "accepted": identity.get("terminal_outcome") == "completed"
+        and identity.get("dispatch_kind") == "primary",
+        "dispatch_kind": identity.get("dispatch_kind"),
+        "terminal_outcome": identity.get("terminal_outcome"),
+        "provider": identity.get("resolved_provider"),
+        "model": identity.get("wire_model"),
+        "environment": identity.get("environment"),
+        "session": _session_text(kwargs, metadata),
+        "principal_digest": digest(principal, scope="principal"),
+        "account_scope_digest": account_digest,
+        "messages": outbound,
+        "outbound": outbound,
+        "instructions": body.get("system") or body.get("instructions"),
+        "tools": body.get("tools"),
+        "cache_key": _cache_key(body),
+        "settings": _selected_settings(body),
+        "retention": _retention(body),
+        "session_headers": session_headers,
+        "compaction": _compaction_requested(metadata, identity),
+    }
+    if ingress is not None:
+        parts["ingress"] = ingress
+    try:
+        bounded = bound(parts)
+    except Exception:
+        return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
+    if not isinstance(bounded, dict):
+        return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
+    bounded["final_wire"] = True
+    cause = metadata.get("provider_reported_cause") if isinstance(metadata, Mapping) else None
+    if isinstance(cause, str) and cause.strip():
+        bounded["provider_reported_cause"] = cause.strip()
+    if not _scope_ready(bounded):
+        return _named_unavailable(build, attempt_id, "scope_mismatch"), None
+    try:
+        predecessor, nearer_reason = lookup(bounded)
+        comparison = build(
+            current=bounded,
+            predecessor=predecessor,
+            nearer_rejected_reason=nearer_reason,
+        )
+    except Exception:
+        return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
+    if not isinstance(comparison, dict):
+        return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
+    stored = _strip_secrets(bounded)
+    if not isinstance(stored, dict):
+        stored = None
+    return comparison, stored
+
+
+def _shipped_classification(
+    function: Any,
+    *,
+    identity: Mapping[str, Any],
+    metadata: Any,
+    kwargs: Any,
+    count_metadata: Any,
+    comparison: Mapping[str, Any],
+) -> dict[str, Any]:
+    compaction = _compaction_requested(metadata, identity)
+    reason = comparison.get("reason")
+    try:
+        result = function(
+            headers=_validation_headers(kwargs),
+            launch_workload=_launch_workload(metadata),
+            is_side_channel=_side_channel(metadata, count_metadata),
+            is_compaction=compaction,
+            prior_was_compaction=reason == "compaction_boundary" and not compaction,
+            has_predecessor=isinstance(comparison.get("predecessor_attempt_id"), str),
+            append_only=(
+                comparison.get("append_only")
+                if comparison.get("availability") == "available"
+                else None
+            ),
+            gap_seconds=(
+                comparison.get("gap_seconds")
+                if isinstance(comparison.get("gap_seconds"), (int, float))
+                and not isinstance(comparison.get("gap_seconds"), bool)
+                else None
+            ),
+            scope_changed=reason == "scope_mismatch",
+            same_session=reason != "scope_mismatch",
+            logical_request_id=_clean_text(identity.get("logical_call_id")),
+            attempt_id=_clean_text(identity.get("attempt_id")),
+            terminal_outcome=_clean_text(identity.get("terminal_outcome")),
+            dispatch_kind=_clean_text(identity.get("dispatch_kind")),
+            upstream_provider=_clean_text(identity.get("resolved_provider")),
+            model=_clean_text(identity.get("wire_model")),
+            alias=_clean_text(identity.get("alias")),
+        )
+    except Exception:
+        return {"workload": "unknown"}
+    if isinstance(result, dict):
+        return result
+    return {"workload": "unknown"}
+
+
 def attach_pc16_generation_evidence(
     *,
     metadata: Any,
@@ -849,6 +1267,7 @@ def attach_pc16_generation_evidence(
             proxy_response_cache=_proxy_response_cache(call, metadata),
             comparison_context=extension_context,
             classification_context=extension_context,
+            request_kwargs=call,
         )
     except Exception:
         return None
@@ -863,23 +1282,70 @@ def attach_pc16_cache_evidence(
     proxy_response_cache: bool = False,
     comparison_context: Any = None,
     classification_context: Any = None,
+    request_kwargs: Any = None,
 ) -> Optional[dict[str, Any]]:
-    """Attach evidence onto session-history metadata. Never raises."""
+    """Attach evidence onto session-history metadata. Never raises.
+
+    The current attempt is not registered here. Predecessor advance happens
+    only in ``record_pc16_durable_acceptance`` after a durable write.
+    """
     if not isinstance(metadata, dict):
         return None
     try:
-        comparison = _call_optional_extension(
-            "litellm.integrations.aawm_session_history.pc16_cache_comparison",
-            "build_pc16_comparison",
-            comparison_context,
-            {"availability": "unavailable", "reason": "diagnostic_failure"},
+        safe_identity = identity if isinstance(identity, Mapping) else {}
+        comparison_module = (
+            "litellm.integrations.aawm_session_history.pc16_cache_comparison"
         )
-        classification = _call_optional_extension(
-            "litellm.integrations.aawm_session_history.pc16_cache_classification",
-            "build_pc16_classification",
-            classification_context,
-            {"workload": "unknown"},
+        classification_module = (
+            "litellm.integrations.aawm_session_history.pc16_cache_classification"
         )
+        build_comparison = _load_pc16_function(
+            comparison_module, "build_pc16_comparison"
+        )
+        build_classification = _load_pc16_function(
+            classification_module, "build_pc16_classification"
+        )
+        bounded = None
+        failure = {"availability": "unavailable", "reason": "diagnostic_failure"}
+        if _keyword_only(build_comparison, "current"):
+            comparison, bounded = _shipped_comparison(
+                build=build_comparison,
+                bound=_load_pc16_function(comparison_module, "bound_pc16_request"),
+                digest=_load_pc16_function(comparison_module, "digest_pc16_text"),
+                lookup=_load_pc16_function(
+                    comparison_module, "lookup_pc16_registered_predecessor"
+                ),
+                identity=safe_identity,
+                metadata=metadata,
+                kwargs=request_kwargs if isinstance(request_kwargs, Mapping) else {},
+            )
+        else:
+            comparison = _call_optional_extension(
+                comparison_module,
+                "build_pc16_comparison",
+                comparison_context,
+                failure,
+            )
+        if not isinstance(comparison, Mapping):
+            comparison = dict(failure)
+        if _keyword_only(build_classification, "headers"):
+            classification = _shipped_classification(
+                build_classification,
+                identity=safe_identity,
+                metadata=metadata,
+                kwargs=request_kwargs if isinstance(request_kwargs, Mapping) else {},
+                count_metadata=count_metadata,
+                comparison=comparison,
+            )
+        else:
+            classification = _call_optional_extension(
+                classification_module,
+                "build_pc16_classification",
+                classification_context,
+                {"workload": "unknown"},
+            )
+        if not isinstance(classification, Mapping) or "workload" not in classification:
+            classification = {"workload": "unknown"}
         evidence = build_pc16_attempt_evidence(
             identity=identity,
             usage=usage,
@@ -888,6 +1354,8 @@ def attach_pc16_cache_evidence(
             comparison=comparison,
             classification=classification,
         )
+        if isinstance(bounded, dict):
+            evidence["bounded_attempt"] = bounded
         metadata[PC16_CACHE_EVIDENCE_KEY] = evidence
         return evidence
     except Exception:

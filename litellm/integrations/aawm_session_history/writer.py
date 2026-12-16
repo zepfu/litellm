@@ -414,6 +414,23 @@ async def _drop_aawm_session_history_pools_for_current_loop() -> int:
     return len(pools_to_drop)
 
 
+def _record_pc16_durable_acceptance(records: List[Dict[str, Any]]) -> None:
+    """Advance PC16 predecessors only after this flush has persisted."""
+
+    try:
+        from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
+            record_pc16_durable_acceptance,
+        )
+
+        record_pc16_durable_acceptance(records)
+    except Exception as exc:
+        verbose_logger.warning(
+            "AawmAgentIdentity: skipped pc16 predecessor acceptance after "
+            "session_history persist: %s",
+            _call("_format_exception_for_warning", exc),
+        )
+
+
 def _flush_session_history_batch(
     records: List[Dict[str, Any]],
     loop: Optional[asyncio.AbstractEventLoop] = None,
@@ -537,6 +554,7 @@ def _flush_session_history_batch(
         return False
 
     _session_history_finish_worker_batch(records, persisted=True)
+    _record_pc16_durable_acceptance(records)
     suppressed_failures = _call("_reset_session_history_flush_failure_window", )
     if suppressed_failures is not None:
         verbose_logger.warning(

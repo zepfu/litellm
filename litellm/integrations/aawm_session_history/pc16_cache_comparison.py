@@ -6,12 +6,15 @@ providers and does not decide whether a first follow-up is a cache miss.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import threading
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 _DIGEST_DOMAIN = "aawm-pc16-cache-comparison-v1"
@@ -41,6 +44,7 @@ _REJECTED_DISPATCH_KINDS = frozenset(
 )
 
 _SCOPE_FIELDS = (
+    "principal_digest",
     "environment",
     "session_digest",
     "provider",
@@ -68,6 +72,10 @@ _SECRET_KEY = re.compile(
 
 _hmac_key_cache: Optional[bytes] = None
 _hmac_key_pid: Optional[int] = None
+_registry_lock = threading.Lock()
+# In-process only. A restart leaves this empty, which is missing_baseline,
+# not a match. Record builds do not write it.
+_PREDECESSOR_REGISTRY: dict[tuple[str, ...], dict[str, Any]] = {}
 
 
 def _deployment_secret() -> Optional[bytes]:
@@ -258,6 +266,12 @@ def bound_pc16_request(parts: dict) -> dict:
     bounded = {
         "attempt_id": attempt_id,
         "accepted": _as_bool(parts.get("accepted")),
+        "principal_digest": _first_digest(
+            parts,
+            scope="principal",
+            digest_keys=("principal_digest",),
+            raw_keys=("principal", "authenticated_principal"),
+        ),
         "dispatch_kind": _plain_text(parts.get("dispatch_kind")),
         "terminal_outcome": _plain_text(parts.get("terminal_outcome")),
         "provider": _plain_text(parts.get("provider")),
@@ -453,6 +467,9 @@ def _sequence_mismatch(left: list, right: list) -> Optional[int]:
 
 
 def _prefix_comparison(prior: list, current: list) -> tuple[bool, Optional[int], int]:
+    # Two empty fingerprints are not an append-only prefix match.
+    if len(prior) == 0 and len(current) == 0:
+        return False, None, 0
     mismatch = _sequence_mismatch(prior, current)
     if mismatch is None or (mismatch == len(prior) and len(current) >= len(prior)):
         return True, None, len(prior)
@@ -615,3 +632,143 @@ def build_pc16_comparison(
         "backend_placement": "unknown",
         "ten_minute_convention_seconds": _TEN_MINUTE_CONVENTION_SECONDS,
     }
+
+
+def _registry_key(attempt: dict) -> Optional[tuple[str, ...]]:
+    tokens = []
+    for key in _SCOPE_FIELDS:
+        token = _scope_token(attempt, key)
+        if token is None:
+            return None
+        tokens.append(token)
+    return tuple(tokens)
+
+
+def _epoch_from_record(value: Any) -> Optional[float]:
+    epoch = _as_epoch(value)
+    if epoch is not None:
+        return epoch
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return float(parsed.timestamp())
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def clear_pc16_predecessor_registry() -> None:
+    """Drop in-process predecessors. Tests use this to isolate registry state."""
+
+    with _registry_lock:
+        _PREDECESSOR_REGISTRY.clear()
+
+
+def lookup_pc16_registered_predecessor(
+    attempt: dict,
+) -> tuple[Optional[dict], Optional[str]]:
+    """Read a durable predecessor. Does not register the current attempt."""
+
+    if not isinstance(attempt, dict):
+        return None, None
+    key = _registry_key(attempt)
+    if key is None:
+        return None, None
+    with _registry_lock:
+        state = _PREDECESSOR_REGISTRY.get(key)
+        if not isinstance(state, dict):
+            return None, None
+        if state.get("compaction_boundary") is True:
+            return None, "compaction_boundary"
+        predecessor = state.get("predecessor")
+        if not isinstance(predecessor, dict):
+            return None, None
+        return copy.deepcopy(predecessor), None
+
+
+def _evidence_mapping(record: dict) -> Optional[dict]:
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = record
+    evidence = metadata.get("pc16_cache_evidence_v1")
+    if isinstance(evidence, dict):
+        return evidence
+    return None
+
+
+def _acceptance_candidate(record: dict) -> Optional[dict]:
+    evidence = _evidence_mapping(record)
+    if evidence is None:
+        return None
+    if evidence.get("terminal_outcome") != "completed":
+        return None
+    if evidence.get("dispatch_kind") != "primary":
+        return None
+    if evidence.get("mirrored_observation") is True:
+        return None
+    bounded = evidence.get("bounded_attempt")
+    if not isinstance(bounded, dict):
+        return None
+    if bounded.get("final_wire") is not True:
+        return None
+    if bounded.get("accepted") is not True:
+        return None
+    fingerprints = bounded.get("message_fingerprint")
+    if not isinstance(fingerprints, list) or len(fingerprints) == 0:
+        return None
+    if _registry_key(bounded) is None:
+        return None
+    kind = _plain_text(bounded.get("dispatch_kind")) or "primary"
+    if kind.casefold() in _REJECTED_DISPATCH_KINDS:
+        return None
+    candidate = copy.deepcopy(bounded)
+    completed_at = _epoch_from_record(record.get("end_time"))
+    if completed_at is None:
+        completed_at = _epoch_from_record(record.get("start_time"))
+    if completed_at is None:
+        completed_at = _epoch_from_record(candidate.get("completed_at"))
+    candidate["completed_at"] = completed_at
+    return candidate
+
+
+def record_pc16_durable_acceptance(records: list) -> None:
+    """Store predecessors only after a completed durable write.
+
+    Retries, fallbacks, parallel branches, reservations, failed, cancelled,
+    unsent, and compaction do not replace a good predecessor. Compaction
+    arms a boundary so the next request cannot match across it. Callers
+    must invoke this only after persist has succeeded.
+    """
+
+    if not isinstance(records, list):
+        return
+    with _registry_lock:
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            candidate = _acceptance_candidate(record)
+            if candidate is None:
+                continue
+            key = _registry_key(candidate)
+            if key is None:
+                continue
+            state = _PREDECESSOR_REGISTRY.get(key)
+            if not isinstance(state, dict):
+                state = {"predecessor": None, "compaction_boundary": False}
+            if _is_compaction(candidate):
+                state["compaction_boundary"] = True
+                _PREDECESSOR_REGISTRY[key] = state
+                continue
+            if not _is_content_predecessor(candidate):
+                continue
+            state["predecessor"] = candidate
+            state["compaction_boundary"] = False
+            _PREDECESSOR_REGISTRY[key] = state

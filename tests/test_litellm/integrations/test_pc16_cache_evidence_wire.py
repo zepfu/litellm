@@ -1,0 +1,433 @@
+"""Live PC16 cache-evidence wire. Calls the shipped helpers only."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    attach_pc16_generation_evidence,
+)
+from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
+    clear_pc16_predecessor_registry,
+    record_pc16_durable_acceptance,
+)
+from litellm.integrations.aawm_session_history.writer import (
+    _flush_session_history_batch,
+    _session_history_finish_worker_batch,
+)
+
+_ACCOUNT = "ab" * 32
+_RAW = "RAW-PC16-WIRE-do-not-store"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_pc16_registry():
+    clear_pc16_predecessor_registry()
+    yield
+    clear_pc16_predecessor_registry()
+
+
+def _details(cached_tokens, *, present=True):
+    return SimpleNamespace(
+        cached_tokens=cached_tokens,
+        cached_tokens_field_present=present,
+    )
+
+
+def _body(messages):
+    return {
+        "model": "gpt-6-luna",
+        "messages": messages,
+        "tools": [{"name": "bash", "description": _RAW}],
+        "prompt_cache_key": "pc16-cache-key",
+        "temperature": 0,
+        "store": False,
+        "system": "instructions",
+    }
+
+
+def _kwargs(
+    attempt_id,
+    *,
+    principal="principal-a",
+    messages=None,
+    body=None,
+    headers=None,
+    session="session-a",
+    provider="openai",
+    model="gpt-6-luna",
+    account=_ACCOUNT,
+    workload=None,
+    compaction=False,
+    retries=None,
+    alias=None,
+):
+    metadata = {
+        "session_id": session,
+        "provider_account_hash": account,
+        "logical_call_id": attempt_id,
+    }
+    if workload is not None:
+        metadata["workload_type"] = workload
+    if compaction:
+        metadata["compaction"] = True
+    if alias is not None:
+        metadata["requested_model_alias"] = alias
+    kwargs = {
+        "litellm_call_id": attempt_id,
+        "custom_llm_provider": provider,
+        "model": model,
+        "call_type": "completion",
+        "user_api_key_dict": SimpleNamespace(api_key_hash=principal) if principal else None,
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+    }
+    if messages is not None:
+        kwargs["messages"] = messages
+    if retries is not None:
+        metadata["attempted_retries"] = retries
+    additional = {}
+    if body is not None:
+        additional["complete_input_dict"] = body
+    if headers is not None:
+        additional["headers"] = headers
+    if additional:
+        kwargs["additional_args"] = additional
+    return metadata, kwargs
+
+
+def _attach(attempt_id, **overrides):
+    usage = overrides.pop("usage", None)
+    resolved_provider = overrides.pop("resolved_provider", None)
+    metadata, kwargs = _kwargs(attempt_id, **overrides)
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        usage=usage,
+        resolved_provider=resolved_provider or kwargs["custom_llm_provider"],
+        wire_model=kwargs["model"],
+        inbound_alias=overrides.get("alias"),
+        call_type="completion",
+        environment="alpha",
+        deployed_revision="rev",
+    )
+    return metadata, evidence
+
+
+def _message(text):
+    return {"role": "user", "content": text}
+
+
+def _accept(metadata, end_time=1_000.0):
+    record_pc16_durable_acceptance(
+        [{"metadata": metadata, "end_time": end_time}]
+    )
+
+
+def test_attach_persists_native_cache_counts_on_the_evidence_object():
+    explicit_metadata, explicit = _attach(
+        "explicit-zero",
+        body=_body([_message("hello")]),
+        usage=SimpleNamespace(prompt_tokens=11, prompt_tokens_details=_details(0)),
+    )
+    assert explicit_metadata["pc16_cache_evidence_v1"] is explicit
+    assert explicit["cached_read"]["state"] == "explicit_zero"
+    assert explicit["cached_read"]["count"] == 0
+
+    _missing_metadata, missing = _attach("missing-usage", body=_body([_message("hello")]))
+    assert missing["cached_read"]["state"] == "missing"
+    assert missing["input"]["state"] == "missing"
+
+    _historical_metadata, historical = _attach(
+        "historical-zero",
+        body=_body([_message("hello")]),
+        usage={"prompt_tokens": 8, "cached_tokens": 0},
+    )
+    assert historical["cached_read"]["state"] == "unknown"
+    assert historical["cached_read"]["presence"] == "missing"
+    assert historical["cached_read"]["count"] is None
+
+    _write_metadata, written = _attach(
+        "cache-write",
+        body=_body([_message("hello")]),
+        usage={"input_tokens": 20, "cache_creation_input_tokens": 6},
+    )
+    assert written["cached_read"]["state"] == "missing"
+    assert written["cache_write"]["state"] == "cache_creation"
+    assert written["cache_write"]["count"] == 6
+
+    proxy_metadata, proxy = _attach(
+        "proxy-cache",
+        body=_body([_message("hello")]),
+        usage=SimpleNamespace(prompt_tokens=10, prompt_tokens_details=_details(7)),
+    )
+    proxy_metadata_kwargs = proxy_metadata
+    del proxy_metadata_kwargs
+    metadata, kwargs = _kwargs(
+        "proxy-cache-hit",
+        body=_body([_message("hello")]),
+    )
+    kwargs["cache_hit"] = True
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        usage=SimpleNamespace(prompt_tokens=10, prompt_tokens_details=_details(7)),
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="alpha",
+    )
+    assert evidence is metadata["pc16_cache_evidence_v1"]
+    assert proxy["cached_read"]["state"] == "positive"
+    assert evidence["cached_read"]["state"] == "proxy_response_cache"
+    assert evidence["cached_read"]["state"] != "positive"
+    assert evidence["cached_read"]["count"] is None
+
+
+def test_matching_final_wire_prefix_is_append_only_only_after_durable_acceptance():
+    first_metadata, first = _attach(
+        "attempt-1",
+        messages=[_message("ingress-only")],
+        body=_body([_message("m0"), _message("m1")]),
+    )
+    assert first["comparison"]["append_only"] is None
+    assert first["comparison"]["reason"] == "missing_baseline"
+    assert _RAW not in json.dumps(first["bounded_attempt"])
+
+    _later_metadata, later = _attach(
+        "attempt-2",
+        body=_body([_message("m0"), _message("m1"), _message("m2")]),
+    )
+    assert later["comparison"]["reason"] == "missing_baseline"
+    assert later["comparison"]["append_only"] is None
+
+    _accept(first_metadata)
+    _matched_metadata, matched = _attach(
+        "attempt-3",
+        messages=[_message("m0"), _message(_RAW)],
+        body=_body([_message("m0"), _message("m1"), _message("m2")]),
+    )
+    assert matched["comparison"]["availability"] == "available"
+    assert matched["comparison"]["append_only"] is True
+    assert matched["comparison"]["first_changed_position"] is None
+    assert matched["comparison"]["predecessor_attempt_id"] == first["attempt_id"]
+    assert matched["comparison"]["ingress_outbound"]["relation"] == "changed"
+    rendered = json.dumps(matched)
+    assert _RAW not in rendered
+    assert "pc16-cache-key" not in rendered
+
+    _changed_metadata, changed = _attach(
+        "attempt-4",
+        body=_body([_message("m0"), _message("mx"), _message("m2")]),
+    )
+    assert changed["comparison"]["append_only"] is False
+    assert changed["comparison"]["first_changed_position"] == 1
+
+    retry_metadata, _retry = _attach(
+        "attempt-retry",
+        retries=1,
+        body=_body([_message("m0"), _message("retry-body")]),
+    )
+    _accept(retry_metadata)
+    _after_retry_metadata, after_retry = _attach(
+        "attempt-5",
+        body=_body([_message("m0"), _message("m1"), _message("m2")]),
+    )
+    assert after_retry["comparison"]["predecessor_attempt_id"] == first["attempt_id"]
+    assert after_retry["comparison"]["append_only"] is True
+
+
+def test_unsuccessful_flush_does_not_seed_a_predecessor(monkeypatch: pytest.MonkeyPatch):
+    metadata, evidence = _attach(
+        "unflushed",
+        body=_body([_message("m0"), _message("m1")]),
+    )
+    record = {"metadata": metadata, "end_time": 50}
+    assert evidence["bounded_attempt"]["final_wire"] is True
+
+    def _fail(_records):
+        raise RuntimeError("persist failed")
+
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_session_history.writer._get_persist_session_history_records",
+        lambda: _fail,
+    )
+    assert _flush_session_history_batch([record]) is False
+    _session_history_finish_worker_batch([record], persisted=False)
+
+    _next_metadata, nxt = _attach(
+        "after-failed-flush",
+        body=_body([_message("m0"), _message("m1"), _message("m2")]),
+    )
+    assert nxt["comparison"]["reason"] == "missing_baseline"
+    assert nxt["comparison"]["append_only"] is None
+    assert nxt["comparison"]["predecessor_attempt_id"] is None
+
+
+def test_two_principals_do_not_share_a_predecessor():
+    first_metadata, first = _attach(
+        "principal-a-attempt",
+        principal="hash-a",
+        body=_body([_message("m0")]),
+    )
+    _accept(first_metadata)
+    _other_metadata, other = _attach(
+        "principal-b-attempt",
+        principal="hash-b",
+        body=_body([_message("m0"), _message("m1")]),
+    )
+    assert other["comparison"]["reason"] == "missing_baseline"
+    assert other["comparison"]["predecessor_attempt_id"] is None
+    assert other["comparison"]["append_only"] is None
+    _same_metadata, same = _attach(
+        "principal-a-followup",
+        principal="hash-a",
+        body=_body([_message("m0"), _message("m1")]),
+    )
+    assert same["comparison"]["predecessor_attempt_id"] == first["attempt_id"]
+    assert same["comparison"]["append_only"] is True
+    del _same_metadata
+
+
+def test_missing_principal_is_identity_unavailable_even_with_a_client_header():
+    _metadata, evidence = _attach(
+        "no-principal",
+        principal=None,
+        headers={
+            "x-principal": "forged",
+            "x-litellm-user-api-key-hash": "forged-hash",
+            "x-api-key-hash": "forged-hash",
+        },
+        body=_body([_message("m0")]),
+    )
+    assert evidence["comparison"]["availability"] == "unavailable"
+    assert evidence["comparison"]["reason"] == "identity_unavailable"
+    assert evidence["comparison"]["append_only"] is None
+    assert "bounded_attempt" not in evidence
+    assert "forged" not in json.dumps(evidence)
+
+
+def test_missing_final_wire_does_not_match_inbound_text():
+    first_metadata, _first = _attach(
+        "final-wire",
+        body=_body([_message("m0"), _message("m1")]),
+    )
+    _accept(first_metadata)
+    _metadata, inbound_only = _attach(
+        "inbound-only",
+        messages=[_message("m0"), _message("m1"), _message("m2")],
+        body=None,
+    )
+    assert inbound_only["comparison"]["reason"] == "final_wire_unavailable"
+    assert inbound_only["comparison"]["append_only"] is None
+    assert inbound_only["comparison"]["predecessor_attempt_id"] is None
+    assert "bounded_attempt" not in inbound_only
+
+    _empty_metadata, empty_lists = _attach(
+        "empty-final",
+        messages=[_message("m0"), _message("m1")],
+        body={"model": "gpt-6-luna", "messages": []},
+    )
+    assert empty_lists["comparison"]["reason"] == "final_wire_unavailable"
+    assert empty_lists["comparison"]["append_only"] is not True
+
+
+def test_validation_header_one_versus_absence_and_alias_does_not_override_provider():
+    _marked_metadata, marked = _attach(
+        "validation",
+        headers={"X-AAWM-Cache-Validation": "1"},
+        body=_body([_message("m0")]),
+        workload="ordinary",
+    )
+    assert marked["classification"]["validation_marker"] == "present"
+    assert marked["classification"]["workload"] == "validation"
+
+    _plain_metadata, plain = _attach(
+        "ordinary",
+        body=_body([_message("m0")]),
+    )
+    assert plain["classification"]["validation_marker"] == "absent"
+    assert plain["classification"]["workload"] == "ordinary"
+
+    _other_metadata, other = _attach(
+        "not-validation",
+        headers={"x-aawm-cache-validation": "0"},
+        body=_body([_message("m0")]),
+    )
+    assert other["classification"]["validation_marker"] == "absent"
+    assert other["classification"]["workload"] != "validation"
+
+    _nous_metadata, nous = _attach(
+        "nous-alias",
+        provider="nous",
+        model="upstage/solar-mini",
+        alias="sota-nous",
+        resolved_provider="nous",
+        body=_body([_message("m0")]),
+    )
+    assert nous["resolved_provider"] == "nous"
+    assert nous["classification"]["resolved_provider"] == "nous"
+    assert nous["classification"]["workload"] == "ordinary"
+    assert nous["alias"] == "sota-nous"
+
+    _xai_metadata, xai = _attach(
+        "xai-alias",
+        provider="openai",
+        model="grok-build",
+        alias="sota-xai",
+        body=_body([_message("m0")]),
+    )
+    assert xai["resolved_provider"] == "xai"
+    assert xai["classification"]["resolved_provider"] == "xai"
+    assert xai["alias"] == "sota-xai"
+
+
+def test_compaction_boundary_blocks_the_first_post_compaction_request():
+    original_metadata, original = _attach(
+        "before-compaction",
+        body=_body([_message("m0"), _message("m1")]),
+    )
+    _accept(original_metadata)
+    compaction_metadata, compaction = _attach(
+        "compaction",
+        compaction=True,
+        body=_body([_message("summary")]),
+    )
+    assert compaction["comparison"]["reason"] == "compaction_boundary"
+    assert compaction["classification"]["phase"] == "compaction"
+    _accept(compaction_metadata)
+
+    _post_metadata, post = _attach(
+        "post-compaction",
+        body=_body([_message("m0"), _message("m1"), _message("m2")]),
+    )
+    assert post["comparison"]["reason"] == "compaction_boundary"
+    assert post["comparison"]["append_only"] is None
+    assert post["comparison"]["predecessor_attempt_id"] is None
+    assert post["comparison"]["predecessor_attempt_id"] != original["attempt_id"]
+    assert post["classification"]["phase"] == "post_compaction"
+
+
+def test_diagnostic_failure_does_not_raise(monkeypatch: pytest.MonkeyPatch):
+    def _boom(*, current, predecessor=None, **_kwargs):
+        raise RuntimeError("comparison failed")
+
+    def _classify(*, headers=None, **_kwargs):
+        raise RuntimeError("classification failed")
+
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_session_history.pc16_cache_comparison.build_pc16_comparison",
+        _boom,
+    )
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_session_history.pc16_cache_classification.build_pc16_classification",
+        _classify,
+    )
+    _metadata, evidence = _attach(
+        "diagnostic",
+        body=_body([_message("m0")]),
+    )
+    assert evidence is not None
+    assert evidence["comparison"]["reason"] == "diagnostic_failure"
+    assert evidence["classification"]["workload"] == "unknown"
+    assert "bounded_attempt" not in evidence

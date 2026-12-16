@@ -9,8 +9,12 @@ returned by `build_pc16_comparison`.
 ## Predecessor
 
 Attempts are already in dispatch order. The predecessor is the nearest prior
-attempt that was accepted and completed, with the same environment, session
-digest, provider, model, and account-scope digest.
+attempt that was accepted and completed, with the same trusted principal,
+environment, session digest, provider, model, and account-scope digest.
+Building a history record does not advance that predecessor. It is recorded
+only after durable terminal acceptance of a completed primary. A different
+trusted principal does not share that predecessor. A restart leaves the
+in-process registry empty.
 
 These are not predecessors: retries, fallbacks, parallel branches,
 reservations, unsent attempts, and any terminal outcome other than
@@ -22,8 +26,9 @@ Compaction is a boundary, not a content predecessor. If the current attempt or
 the nearest prior content attempt is compaction, there is no predecessor and
 the comparison reason is `compaction_boundary`.
 
-A nearer accepted completed attempt whose account, provider, model,
-environment, or session differs is not skipped in favor of an older match.
+A nearer accepted completed attempt whose trusted principal, account,
+provider, model, environment, or session differs is not skipped in favor of
+an older match.
 Key rotation is an `account_scope_digest` change. The caller records
 `scope_mismatch` when that nearer attempt existed but failed scope. No
 baseline yields `missing_baseline` or `first_request`. There is no false

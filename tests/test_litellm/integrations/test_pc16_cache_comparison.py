@@ -21,6 +21,7 @@ def _attempt(attempt_id, *, messages, completed_at=100.0, **overrides):
         "terminal_outcome": "completed",
         "provider": "muse",
         "model": "muse-direct",
+        "principal_digest": "principal-a",
         "account_scope_digest": "account-a",
         "environment": "alpha",
         "session_digest": "session-a",
