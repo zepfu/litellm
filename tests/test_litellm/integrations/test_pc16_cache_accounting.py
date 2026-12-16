@@ -1413,3 +1413,80 @@ def test_preflight_false_is_unsent_and_a_missing_flag_is_not() -> None:
     assert text_unsent["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
     assert text_unsent["input_tokens"] == 0
     assert text_unsent.get("response_cost_usd") in (None, 0, 0.0)
+
+
+def _cause_kwargs(call_id: str, *, exception: BaseException | None = None) -> dict:
+    logging = _logged_send(_send_body())
+    kwargs = {
+        "litellm_call_id": call_id,
+        "user_api_key_dict": SimpleNamespace(token="hashed-proxy-token"),
+        "litellm_logging_obj": logging,
+        "additional_args": logging.model_call_details["additional_args"],
+        "standard_logging_object": {
+            "metadata": {},
+            "request_tags": [],
+            "error_information": {
+                "error_code": "caller-forged-logging-code",
+                "error_message": "logging body must-not-store-cause-body",
+            },
+        },
+    }
+    if exception is not None:
+        kwargs["exception"] = exception
+    return kwargs
+
+
+def test_caller_cause_is_absent_and_parsed_provider_code_stays_bounded() -> None:
+    import json
+
+    caller_body = 'caller body {"prompt":"secret-cause-text"} authorization: Bearer leaked-cause'
+    caller_code = "caller_forged_code"
+
+    def _local(code: object | None = None, status_code: int | None = None) -> ValueError:
+        exc = ValueError("isolated local diagnostic")
+        if code is not None:
+            exc.code = code  # type: ignore[attr-defined]
+        if status_code is not None:
+            exc.status_code = status_code  # type: ignore[attr-defined]
+        return exc
+
+    cases = (
+        (None, None),
+        ("prefix_changed", None),
+        ("retention_expired", None),
+        ("arbitrary_private_value", None),
+        ("rate_limit_exceeded", None),
+        (None, 503),
+    )
+    for index, (code, status_code) in enumerate(cases):
+        evidence = attach_pc16_generation_evidence(
+            metadata={
+                "session_id": "cause-session",
+                "logical_call_id": f"call-cause-{index}",
+                "provider_reported_cause": caller_body if code is None else caller_code,
+            },
+            kwargs=_cause_kwargs(
+                f"call-cause-{index}",
+                exception=None if code is None and status_code is None else _local(code, status_code),
+            ),
+            usage={"input_tokens": 4, "cache_read_input_tokens": 0},
+            resolved_provider="openai",
+            wire_model="gpt-6-luna",
+            environment="dev",
+        )
+        assert evidence is not None
+        assert "provider_reported_cause" not in evidence["bounded_attempt"]
+        assert evidence["comparison"].get("provider_reported_cause") is None
+        rendered = json.dumps(evidence)
+        assert caller_body not in rendered
+        assert caller_code not in rendered
+        assert "secret-cause-text" not in rendered
+        assert "leaked-cause" not in rendered
+        assert "isolated local diagnostic" not in rendered
+        assert "caller-forged-logging-code" not in rendered
+        assert "must-not-store-cause-body" not in rendered
+        for rejected in (code, "503" if status_code == 503 else None):
+            if not isinstance(rejected, str):
+                continue
+            assert evidence["bounded_attempt"].get("provider_reported_cause") != rejected
+            assert evidence["comparison"].get("provider_reported_cause") != rejected

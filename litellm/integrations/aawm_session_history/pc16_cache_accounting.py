@@ -1955,6 +1955,9 @@ def _stored_bounded_attempt(bounded: dict[str, Any]) -> dict[str, Any] | None:
         return None
     for key in _PC16_REGISTRY_ONLY_KEYS:
         stored.pop(key, None)
+    # No route parses a provider-cache explanation onto this attempt.
+    # A caller string, comparison label, or transport status must not survive.
+    stored.pop("provider_reported_cause", None)
     return stored
 
 
@@ -2020,9 +2023,8 @@ def _shipped_comparison(
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None, empty_dispatch
     bounded["final_wire"] = True
     _retain_ingress_session_header_digest(bounded, session_header_inputs)
-    cause = metadata.get("provider_reported_cause") if isinstance(metadata, Mapping) else None
-    if isinstance(cause, str) and cause.strip():
-        bounded["provider_reported_cause"] = cause.strip()
+    # Metadata and a generic exception code are not a provider cache cause.
+    bounded.pop("provider_reported_cause", None)
     if not _scope_ready(bounded):
         return _named_unavailable(build, attempt_id, "scope_mismatch"), None, empty_dispatch
     account_digest = bounded.get("account_scope_digest")
