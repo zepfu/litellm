@@ -272,16 +272,22 @@ def _assert_identity_unavailable(evidence: dict[str, Any], *secrets: str) -> Non
 
 
 def _assert_projection(principal: Any, hashed: str) -> None:
-    assert isinstance(principal, muse_code_gateway._MuseHashedPrincipal)
+    assert principal is not None
     assert not isinstance(principal, UserAPIKeyAuth)
     assert not isinstance(principal, dict)
     assert principal.token == hashed
     assert principal.api_key == hashed
+    assert principal.token == hash_token(_RAW_KEY)
     assert principal.token != _RAW_KEY
-    assert not principal.token.startswith("sk-")
+    assert not str(principal.token).startswith("sk-")
     assert not hasattr(principal, "user_id")
     assert not hasattr(principal, "user_email")
     assert not hasattr(principal, "team_id")
+    rendered = json.dumps(vars(principal), default=str)
+    assert _RAW_KEY not in rendered
+    assert _USER_ID not in rendered
+    assert _EMAIL not in rendered
+    assert _TEAM not in rendered
 
 
 def _zero_usage() -> dict[str, Any]:
@@ -293,9 +299,17 @@ def _zero_usage() -> dict[str, Any]:
     }
 
 
-async def _run_gateway(*, user_api_key_dict: Any, stream: bool) -> Any:
+async def _run_gateway(
+    *,
+    user_api_key_dict: Any,
+    stream: bool,
+    unverified: bool = False,
+) -> Any:
+    request = _starlette_request()
+    if unverified:
+        request.state.aawm_prompt_cache_auth_unverified = True
     response = await muse_code_gateway.proxy_muse_code_responses_candidate(
-        _starlette_request(),
+        request,
         _alias_body(stream=stream),
         user_api_key_dict=user_api_key_dict,
     )
@@ -403,6 +417,91 @@ def test_anonymous_and_empty_auth_leave_principal_unavailable(
         evidence = record["metadata"]["pc16_cache_evidence_v1"]
         _assert_identity_unavailable(evidence, _SECRET, _BEARER, _HOST_BEARER, _RAW_KEY, hashed)
     assert all(principal is None for principal in principals)
+
+
+def _assert_callback_omits(principals: list[Any], *secrets: str) -> None:
+    assert principals
+    assert all(principal is None for principal in principals)
+    rendered = json.dumps(principals, default=str)
+    for secret in secrets:
+        assert secret not in rendered
+
+
+def test_unverified_sk_echo_is_not_a_principal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable(monkeypatch)
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: _HOST_BEARER,
+    )
+    auth = _verified_auth()
+    hashed = auth.token
+    assert isinstance(hashed, str)
+    assert hashed == hash_token(_RAW_KEY)
+    raw = _completed_sse(_zero_usage())
+    sent = _install_transport(monkeypatch, _sse_upstream(raw))
+    queued = _capture_records(monkeypatch)
+    principals = _capture_callback_principals(monkeypatch)
+
+    response = asyncio.run(
+        _run_gateway(user_api_key_dict=auth, stream=True, unverified=True)
+    )
+
+    assert getattr(response, "status_code", None) == 200
+    assert len(sent) == 1
+    records = _evidence_records(queued)
+    assert len(records) == 1
+    evidence = records[0]["metadata"]["pc16_cache_evidence_v1"]
+    _assert_identity_unavailable(
+        evidence,
+        _SECRET,
+        _HOST_BEARER,
+        _RAW_KEY,
+        hashed,
+        _USER_ID,
+        _EMAIL,
+        _TEAM,
+    )
+    assert evidence["cached_read"]["state"] == "explicit_zero"
+    assert evidence["cached_read"]["count"] == 0
+    _assert_callback_omits(principals, _RAW_KEY, hashed, _USER_ID, _EMAIL, _TEAM)
+
+
+def test_unrewritten_credentials_are_not_principals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable(monkeypatch)
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: _HOST_BEARER,
+    )
+    synthetic = "a" * 64
+    prefixed = "hashed-jwt-" + ("ab" * 32)
+    raw = _completed_sse(_zero_usage())
+    queued = _capture_records(monkeypatch)
+    principals = _capture_callback_principals(monkeypatch)
+
+    for credential in (synthetic, prefixed):
+        auth = UserAPIKeyAuth(api_key=credential)
+        assert auth.token == credential
+        assert auth.api_key == credential
+        sent = _install_transport(monkeypatch, _sse_upstream(raw))
+        queued.clear()
+        principals.clear()
+        response = asyncio.run(_run_gateway(user_api_key_dict=auth, stream=True))
+        assert getattr(response, "status_code", None) == 200
+        assert len(sent) == 1
+        records = _evidence_records(queued)
+        assert len(records) == 1
+        evidence = records[0]["metadata"]["pc16_cache_evidence_v1"]
+        _assert_identity_unavailable(evidence, _SECRET, _HOST_BEARER, credential)
+        assert evidence["cached_read"]["state"] == "explicit_zero"
+        assert evidence["cached_read"]["count"] == 0
+        assert "bounded_attempt" not in evidence
+        _assert_callback_omits(principals, credential)
 
 
 def test_streamed_native_zero_stays_explicit_and_missing_stays_unmeasured(

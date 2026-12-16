@@ -35,6 +35,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import fastapi
@@ -177,17 +178,33 @@ class _MuseProviderSendLogging:
         self.model_call_details: dict[str, Any] = {"additional_args": {}}
 
 
-class _MuseHashedPrincipal:
-    """Hashed proxy key already stored by ``UserAPIKeyAuth.check_api_key``."""
+def _install_validator_rewrite_observer() -> None:
+    """Mark an auth object when ``check_api_key`` replaces ``api_key``.
 
-    __slots__ = ("token", "api_key")
+    The stored value is not self-describing: hashing it again does not equal
+    the real ``sk-`` hash, and an unchanged string is not a rewrite.
+    """
 
-    def __init__(self, hashed: str) -> None:
-        self.token = hashed
-        self.api_key = hashed
+    original = UserAPIKeyAuth.__init__
+    if getattr(original, "_aawm_muse_rewrite_observer", False):
+        return
+
+    def _init(self: UserAPIKeyAuth, **kwargs: Any) -> None:
+        submitted = kwargs.get("api_key")
+        original(self, **kwargs)
+        stored = self.api_key if isinstance(self.api_key, str) else self.token
+        if (
+            isinstance(submitted, str)
+            and isinstance(stored, str)
+            and stored != submitted
+        ):
+            object.__setattr__(self, "_aawm_muse_validator_rewrote_api_key", True)
+
+    setattr(_init, "_aawm_muse_rewrite_observer", True)
+    UserAPIKeyAuth.__init__ = _init  # type: ignore[method-assign]
 
 
-_STORED_PROXY_HASH_RE = re.compile(r"(?:hashed-jwt-)?[0-9a-f]{64}\Z")
+_install_validator_rewrite_observer()
 
 
 class _NativeMuseUsageObserver:
@@ -427,27 +444,40 @@ def _response_output_items_from_sse(chunks: bytes) -> list[dict[str, Any]]:
     return []
 
 
-def _stored_proxy_hash(value: Any) -> str | None:
-    """Hash ``check_api_key`` stored. A raw ``sk-``, bearer, or JWT does not match."""
+def _prompt_cache_auth_unverified(request: Any) -> bool:
+    state = getattr(request, "state", None)
+    return getattr(state, "aawm_prompt_cache_auth_unverified", False) is True
 
-    if not isinstance(value, str):
+
+def _muse_callback_principal(
+    user_api_key_dict: Any,
+    request: Any,
+) -> SimpleNamespace | None:
+    """Project a key ``check_api_key`` rewrote. Do not copy the auth object.
+
+    The permissive-echo flag and a credential the validator left unchanged are
+    not principals. A caller dict is not a principal either.
+    """
+
+    if _prompt_cache_auth_unverified(request):
         return None
-    text = value.strip()
-    if _STORED_PROXY_HASH_RE.fullmatch(text) is None:
-        return None
-    return text
-
-
-def _muse_callback_principal(user_api_key_dict: Any) -> _MuseHashedPrincipal | None:
-    """Project the verified auth object. A caller dict is not a principal."""
-
     if not isinstance(user_api_key_dict, UserAPIKeyAuth):
         return None
-    for name in ("token", "api_key", "api_key_hash", "user_api_key_hash"):
-        hashed = _stored_proxy_hash(getattr(user_api_key_dict, name, None))
-        if hashed is not None:
-            return _MuseHashedPrincipal(hashed)
-    return None
+    rewritten = getattr(
+        user_api_key_dict,
+        "_aawm_muse_validator_rewrote_api_key",
+        False,
+    )
+    if rewritten is not True:
+        return None
+    token = user_api_key_dict.token
+    api_key = user_api_key_dict.api_key
+    if not isinstance(token, str) or token != api_key:
+        return None
+    token = token.strip()
+    if not token or token.startswith("sk-") or token.lower().startswith("bearer "):
+        return None
+    return SimpleNamespace(token=token, api_key=token)
 
 
 def _attach_muse_callback_context(
@@ -456,15 +486,21 @@ def _attach_muse_callback_context(
     logging_obj: Any | None,
     user_api_key_dict: Any | None,
 ) -> None:
-    """Attach the send receipt and the hashed proxy key. Do not copy the auth object."""
+    """Attach the send receipt and the rewritten proxy key. Do not copy the auth object."""
 
     if logging_obj is not None:
         kwargs["litellm_logging_obj"] = logging_obj
-    principal = user_api_key_dict
-    if not isinstance(principal, _MuseHashedPrincipal):
-        principal = _muse_callback_principal(user_api_key_dict)
-    if isinstance(principal, _MuseHashedPrincipal):
-        kwargs["user_api_key_dict"] = principal
+    token = getattr(user_api_key_dict, "token", None)
+    api_key = getattr(user_api_key_dict, "api_key", None)
+    if (
+        isinstance(user_api_key_dict, SimpleNamespace)
+        and isinstance(token, str)
+        and token == api_key
+        and token
+        and not token.startswith("sk-")
+        and not token.lower().startswith("bearer ")
+    ):
+        kwargs["user_api_key_dict"] = SimpleNamespace(token=token, api_key=token)
 
 
 def _codex_body_session_id(provider_bound_body: dict[str, Any] | None) -> str:
@@ -2104,7 +2140,7 @@ async def _proxy_muse_code_request(
                 separators=(",", ":"),
             ).encode("utf-8")
     provider_send_logging = _MuseProviderSendLogging()
-    callback_principal = _muse_callback_principal(user_api_key_dict)
+    callback_principal = _muse_callback_principal(user_api_key_dict, request)
     try:
         client, upstream_response = await _send_upstream_with_transient_retry(
             request=request,
