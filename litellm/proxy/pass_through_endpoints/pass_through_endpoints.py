@@ -7644,6 +7644,14 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         # this process already authenticated. A copied hash is not that token.
         _metadata["user_api_key_hash"] = safe_user_api_key_hash
         _metadata["user_api_key"] = safe_user_api_key_hash
+        # Callbacks and durable history receive the hash, not the auth object.
+        # A caller-supplied copy must not put the key, token, or user record back.
+        _metadata.pop("user_api_key_dict", None)
+        _metadata.pop("token", None)
+        _metadata.pop("api_key", None)
+        if not isinstance(_metadata.get("user"), str):
+            _metadata.pop("user", None)
+        litellm_params_in_body.pop("user_api_key_dict", None)
 
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
@@ -7651,10 +7659,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         )
 
         kwargs = {
-            "user_api_key_dict": user_api_key_dict,
             "litellm_params": {
                 **litellm_params_in_body,  # type: ignore
-                "user_api_key_dict": user_api_key_dict,
                 "metadata": _metadata,
                 "proxy_server_request": {
                     "url": str(request.url),

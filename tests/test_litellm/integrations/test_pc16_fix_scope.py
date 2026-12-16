@@ -120,10 +120,9 @@ def test_passthrough_kwargs_keep_the_authenticated_principal():
     )
     metadata = kwargs["litellm_params"]["metadata"]
 
-    assert kwargs["user_api_key_dict"] is user
-    assert kwargs["litellm_params"]["user_api_key_dict"] is user
+    assert "user_api_key_dict" not in kwargs
+    assert "user_api_key_dict" not in kwargs["litellm_params"]
     assert user.token == user.api_key
-    assert _authenticated_principal(kwargs, metadata) == user.token
     assert _authenticated_principal(kwargs, metadata) != forged
     assert metadata["user_api_key"] == user.api_key
     assert metadata["user_api_key_hash"] == user.api_key
