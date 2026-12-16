@@ -296,8 +296,14 @@ def _assert_contract(report: dict[str, Any]) -> None:
             value = group[key]
             assert value is None or 0 <= value <= 1
         assert group["estimated_cost_usd"] is None
-        assert group["prefix_change_measured"] >= 0
-        assert group["unexplained_prefix_changes"] <= group["prefix_change_measured"]
+        prefix = group["prefix_change_measured"]
+        unexplained = group["unexplained_prefix_changes"]
+        if prefix is None:
+            assert unexplained is None
+        else:
+            assert prefix >= 0
+            assert unexplained is not None
+            assert unexplained <= prefix
         assert "history_reason" in group
         if group["estimate_quality"] == "historical":
             assert group["history_reason"] == "missing_producer_evidence"
@@ -306,6 +312,10 @@ def _assert_contract(report: dict[str, Any]) -> None:
             assert group["workload"] == "ordinary"
             assert group["attempt_class"] == "sent"
             assert group["workload_source"] in {"trusted_launch", "ingress"}
+    summary = report["summary"]
+    assert summary["groups_total"] >= len(report["groups"])
+    assert summary["groups_returned"] == len(report["groups"])
+    assert summary["attempts"] >= sum(group["attempts"] for group in report["groups"])
     serialized = json.dumps(report)
     assert SECRET not in serialized
     assert RAW_PROMPT not in serialized
@@ -536,20 +546,26 @@ def test_missing_counters_are_unknown_and_explicit_zero_is_a_miss(database: str)
     )
     report = _report(database, details=True)
     _assert_contract(report)
-    producer = _group(report, estimate_quality="producer", workload="ordinary")
-    assert producer["baseline"] is True
-    assert producer["attempts"] == 3
-    assert producer["measured"] == 1
-    assert producer["hits"] == 0
-    assert producer["misses"] == 1
-    assert producer["unknown"] == 1
-    assert producer["ineligible"] == 1
-    assert producer["hit_rate"] == 0
-    assert producer["input_tokens"] == 1000
-    assert producer["cached_tokens"] == 0
-    assert producer["token_reuse"] == 0
-    assert producer["prefix_change_measured"] == 1
-    assert producer["unexplained_prefix_changes"] == 1
+    producer_groups = [
+        group
+        for group in report["groups"]
+        if group["estimate_quality"] == "producer" and group["workload"] == "ordinary"
+    ]
+    assert producer_groups
+    assert all(group["baseline"] is True for group in producer_groups)
+    assert sum(group["attempts"] for group in producer_groups) == 3
+    assert sum(group["measured"] for group in producer_groups) == 1
+    assert sum(group["hits"] for group in producer_groups) == 0
+    assert sum(group["misses"] for group in producer_groups) == 1
+    assert sum(group["unknown"] for group in producer_groups) == 1
+    assert sum(group["ineligible"] for group in producer_groups) == 1
+    measured_group = _group(report, estimate_quality="producer", misses=1)
+    assert measured_group["hit_rate"] == 0
+    assert measured_group["input_tokens"] == 1000
+    assert measured_group["cached_tokens"] == 0
+    assert measured_group["token_reuse"] == 0
+    assert measured_group["prefix_change_measured"] == 1
+    assert measured_group["unexplained_prefix_changes"] == 1
     historical = _group(report, estimate_quality="historical")
     assert historical["workload"] == "unknown"
     assert historical["workload_source"] is None
@@ -560,8 +576,8 @@ def test_missing_counters_are_unknown_and_explicit_zero_is_a_miss(database: str)
     assert historical["measured"] == 1
     assert historical["input_tokens"] == 100
     assert historical["cached_tokens"] == 0
-    assert historical["prefix_change_measured"] == 0
-    assert historical["unexplained_prefix_changes"] == 0
+    assert historical["prefix_change_measured"] is None
+    assert historical["unexplained_prefix_changes"] is None
     assert {detail["outcome"] for detail in report["details"]} == {"miss"}
     reasons = {detail["miss_reason"] for detail in report["details"]}
     assert reasons == {"explicit_zero", "ttl_expired"}
@@ -686,6 +702,8 @@ def test_phase_history_separates_new_idle_and_unknown(database: str) -> None:
             _row("scope-1", "scope", "2026-12-15T06:00:00Z", provider="openai"),
             _row("scope-2", "scope", "2026-12-15T06:00:10Z", provider="anthropic"),
             _row("fresh", "fresh", "2026-12-15T07:00:00Z"),
+            _row("older-than-lookbehind", "later", "2026-12-14T12:00:00Z"),
+            _row("after-gap", "later", "2026-12-15T07:30:00Z"),
         ],
     )
     report = _report(database)
@@ -701,6 +719,9 @@ def test_phase_history_separates_new_idle_and_unknown(database: str) -> None:
     assert unknown["phase"] == "unknown"
     assert unknown["scope_break"] is True
     assert any(group["history_kind"] == "new" and group["phase"] == "cold" for group in report["groups"])
+    later = _group(report, history_kind="unknown", phase="unknown", provider="openai")
+    assert later["attempts"] == 1
+    assert later["scope_break"] is False
 
 
 def test_deduplicates_mirrored_and_duplicate_attempt_ids(database: str) -> None:
@@ -951,7 +972,7 @@ def test_rates_are_sums_and_null_when_unmeasurable(database: str) -> None:
     assert rates["token_reuse_numerator"] == 150
     assert rates["token_reuse_denominator"] == 400
     assert rates["token_reuse"] == 0.375
-    assert rates["prefix_change_measured"] == 2
+    assert rates["prefix_change_measured"] == 3
     assert rates["unexplained_prefix_changes"] == 1
     assert rates["latency_ms"] == 30
     assert rates["latency_samples"] == 2
@@ -1093,8 +1114,17 @@ def test_null_start_time_is_a_gap_and_not_a_send(database: str) -> None:
     assert report["coverage"]["completeness"] == "gapped"
     assert report["coverage"]["counted_sends"] == 1
     assert report["coverage"]["scanned_in_window"] == 2
-    assert report["coverage"]["gaps"] == [{"kind": "null_start_time", "call_id": "null-start", "session_id": "gap"}]
+    assert report["coverage"]["gaps"] == [{"kind": "null_start_time", "count": 1}]
+    assert "call_id" not in report["coverage"]["gaps"][0]
+    assert "session_id" not in report["coverage"]["gaps"][0]
     assert sum(group["attempts"] for group in report["groups"]) == 1
+    filtered = _report(database, provider="anthropic", details=True, session_id="other-session")
+    assert json.dumps(filtered["coverage"]["gaps"]) == "[]"
+    unrelated = _report(database, provider="anthropic", details=True)
+    gap_text = json.dumps(unrelated["coverage"]["gaps"])
+    assert "null-start" not in gap_text
+    assert "call_id" not in gap_text
+    assert "session_id" not in gap_text
 
 
 def test_cli_matches_sql_and_repeat_calls_are_identical(database: str) -> None:
@@ -1132,3 +1162,131 @@ def test_cli_matches_sql_and_repeat_calls_are_identical(database: str) -> None:
     assert json.loads(cli_first.stdout) == parsed
     _assert_contract(parsed)
     assert parsed["coverage"]["counted_sends"] == 1
+
+
+def test_distinct_attempts_on_one_logical_call_stay_separate(database: str) -> None:
+    primary = _evidence(attempt_id="attempt-primary", cached_read=_count("positive", 10))
+    primary["logical_call_id"] = "logical-1"
+    primary["attempt_ordinal"] = 1
+    fallback = _evidence(attempt_id="attempt-fallback", cached_read=_count("positive", 4))
+    fallback["logical_call_id"] = "logical-1"
+    fallback["attempt_ordinal"] = 2
+    fallback["dispatch_kind"] = "fallback"
+    mirrored = _evidence(attempt_id="attempt-primary", cached_read=_count("positive", 99))
+    mirrored["logical_call_id"] = "logical-1"
+    mirrored["mirrored_observation"] = True
+    ordinal_primary = {
+        "schema_version": 1,
+        "logical_call_id": "logical-2",
+        "attempt_ordinal": 1,
+        "dispatch_kind": "primary",
+        "terminal_outcome": "completed",
+        "resolved_provider": "openai",
+        "wire_model": "gpt-5.4",
+        "endpoint": "responses",
+        "workload": "ordinary",
+        "workload_source": "trusted_launch",
+        "phase": "cold",
+        "input": _count("positive", 20),
+        "cached_read": _count("positive", 5),
+        "cache_write": _count("explicit_zero"),
+    }
+    ordinal_retry = {
+        **ordinal_primary,
+        "attempt_ordinal": 2,
+        "dispatch_kind": "retry",
+        "cached_read": _count("positive", 1),
+    }
+    _insert(
+        database,
+        [
+            _row(
+                "call-primary",
+                "attempts",
+                "2026-12-15T13:00:00Z",
+                input_tokens=20,
+                cache_read_input_tokens=10,
+                metadata={"pc16_cache_evidence_v1": primary},
+            ),
+            _row(
+                "call-fallback",
+                "attempts",
+                "2026-12-15T13:00:05Z",
+                input_tokens=20,
+                cache_read_input_tokens=4,
+                metadata={"pc16_cache_evidence_v1": fallback},
+            ),
+            _row(
+                "call-mirror",
+                "attempts",
+                "2026-12-15T13:00:06Z",
+                input_tokens=20,
+                cache_read_input_tokens=99,
+                metadata={"pc16_cache_evidence_v1": mirrored},
+            ),
+            _row(
+                "ordinal-primary",
+                "ordinals",
+                "2026-12-15T13:10:00Z",
+                metadata={"pc16_cache_evidence_v1": ordinal_primary},
+            ),
+            _row(
+                "ordinal-retry",
+                "ordinals",
+                "2026-12-15T13:10:05Z",
+                metadata={"pc16_cache_evidence_v1": ordinal_retry},
+            ),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    sent_groups = [
+        group
+        for group in report["groups"]
+        if group["attempt_class"] == "sent" and group["workload"] == "ordinary"
+    ]
+    assert sum(group["attempts"] for group in sent_groups) == 2
+    assert sum(group["hits"] for group in sent_groups) == 2
+    fallback_group = _group(report, attempt_class="fallback")
+    assert fallback_group["attempts"] == 1
+    assert fallback_group["measured"] == 0
+    retry = _group(report, attempt_class="retry")
+    assert retry["attempts"] == 1
+    assert retry["measured"] == 0
+    assert report["summary"]["attempts"] == 4
+
+
+def test_partial_cache_hit_with_positive_reads_is_a_hit(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="partial-xai",
+        provider="xai",
+        model="grok-4",
+        cached_read=_count("missing"),
+        input_count=_count("positive", 200),
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "partial-xai",
+                "xai",
+                "2026-12-15T14:00:00Z",
+                provider="xai",
+                model="grok-4",
+                input_tokens=200,
+                cache_read_input_tokens=128,
+                provider_cache_status="partial_cache_hit",
+                provider_cache_miss=True,
+                provider_cache_miss_reason="partial",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            )
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    group = _group(report, provider="xai")
+    assert group["attempts"] == 1
+    assert group["measured"] == 1
+    assert group["hits"] == 1
+    assert group["misses"] == 0
+    assert group["unknown"] == 0

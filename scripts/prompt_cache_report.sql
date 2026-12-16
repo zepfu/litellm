@@ -1,7 +1,8 @@
 -- Read-only PC16 prompt-cache report. One jsonb parameter, one column: report.
 -- Primary scan is litellm_environment plus start_time in (since, until].
--- Null start_time is gap evidence only, bounded by created_at in (since, until].
--- Lookbehind is a second start_time branch.
+-- Null start_time is a count-only gap, bounded by created_at in (since, until].
+-- Gap objects never carry call or session identifiers.
+-- Lookbehind is a second start_time branch. A missing lookbehind predecessor is unknown.
 -- end_time is never a scan predicate. Rates are sums over the measured population.
 WITH params AS (
     SELECT CASE
@@ -63,16 +64,34 @@ window_rows AS (
       AND sh.start_time <= b.until_ts
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
 ),
-null_start_rows AS (
-    SELECT sh.id, sh.session_id, sh.litellm_call_id
+null_start_count AS (
+    SELECT COUNT(*) AS gap_count
     FROM public.session_history AS sh
     CROSS JOIN bounds AS b
     WHERE b.ok
       AND sh.litellm_environment = b.environment
-      AND sh.start_time IS NULL
       AND sh.created_at > b.since_ts
       AND sh.created_at <= b.until_ts
+      AND sh.start_time IS NULL
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
+),
+session_floor AS (
+    SELECT seeds.session_id, floor_row.first_start
+    FROM (
+        SELECT DISTINCT window_rows.session_id
+        FROM window_rows
+        WHERE window_rows.session_id IS NOT NULL
+    ) AS seeds
+    CROSS JOIN bounds AS b
+    LEFT JOIN LATERAL (
+        SELECT sh.start_time AS first_start
+        FROM public.session_history AS sh
+        WHERE sh.session_id = seeds.session_id
+          AND sh.litellm_environment = b.environment
+          AND sh.start_time IS NOT NULL
+        ORDER BY sh.start_time ASC
+        LIMIT 1
+    ) AS floor_row ON TRUE
 ),
 lookbehind_rows AS (
     SELECT sh.*, 'lookbehind'::text AS scan_role
@@ -135,8 +154,26 @@ keyed AS (
         COALESCE(
             NULLIF(annotated.evidence->>'attempt_id', ''),
             NULLIF(annotated.metadata->>'attempt_id', ''),
-            NULLIF(annotated.evidence->>'logical_call_id', ''),
-            NULLIF(annotated.metadata->>'logical_call_id', ''),
+            CASE
+                WHEN NULLIF(COALESCE(
+                    annotated.evidence->>'logical_call_id',
+                    annotated.metadata->>'logical_call_id'
+                ), '') IS NOT NULL
+                 AND NULLIF(COALESCE(
+                    annotated.evidence->>'attempt_ordinal',
+                    annotated.metadata->>'attempt_ordinal'
+                ), '') IS NOT NULL
+                THEN CONCAT_WS(
+                    '#',
+                    COALESCE(annotated.evidence->>'logical_call_id', annotated.metadata->>'logical_call_id'),
+                    COALESCE(annotated.evidence->>'attempt_ordinal', annotated.metadata->>'attempt_ordinal'),
+                    COALESCE(
+                        NULLIF(annotated.evidence->>'dispatch_kind', ''),
+                        NULLIF(annotated.metadata->>'dispatch_kind', ''),
+                        'primary'
+                    )
+                )
+            END,
             NULLIF(annotated.litellm_call_id, ''),
             'row:' || annotated.id::text
         ) AS dedup_key
@@ -401,14 +438,17 @@ measured AS (
         ) AS baseline,
         CASE
             WHEN classed.attempt_class <> 'sent' THEN 'unmeasured'
+            WHEN classed.cached_state IN ('cache_creation', 'proxy_response_cache') THEN 'ineligible'
+            WHEN (
+                COALESCE(classed.cached_count, 0) > 0
+                OR COALESCE(classed.cache_read_input_tokens, 0) > 0
+            ) THEN 'hit'
             WHEN classed.evidence IS NOT NULL AND (
                 classed.cached_state IN ('unsupported', 'ineligible')
                 OR classed.cached_presence IN ('unsupported', 'ineligible')
             ) THEN 'ineligible'
-            WHEN classed.evidence IS NOT NULL
-             AND classed.cached_count > 0
-             AND classed.cached_state IS DISTINCT FROM 'cache_creation'
-             AND classed.cached_state IS DISTINCT FROM 'proxy_response_cache'
+            WHEN classed.provider_cache_status = 'partial_cache_hit'
+             AND COALESCE(classed.cache_read_input_tokens, 0) > 0
             THEN 'hit'
             WHEN classed.evidence IS NOT NULL
              AND classed.cached_presence = 'present'
@@ -461,6 +501,10 @@ measured AS (
         (
             classed.evidence IS NOT NULL
             AND classed.comparison->>'availability' = 'available'
+        ) AS prefix_known,
+        (
+            classed.evidence IS NOT NULL
+            AND classed.comparison->>'availability' = 'available'
             AND (
                 classed.comparison->'append_only' = 'false'::jsonb
                 OR jsonb_typeof(classed.comparison->'first_changed_position') = 'number'
@@ -476,7 +520,7 @@ measured AS (
                     WHERE field.value IN ('changed', 'new')
                 )
             )
-        ) AS prefix_raw
+        ) AS prefix_changed
     FROM classed
 ),
 send_lag AS (
@@ -513,8 +557,10 @@ linked AS (
         pred.read_present AS pred_read_present,
         pred.write_count AS pred_write_count,
         pred.write_present AS pred_write_present,
-        pred.call_id AS pred_call_id
+        pred.call_id AS pred_call_id,
+        session_floor.first_start AS session_first_start
     FROM with_lag AS current_row
+    LEFT JOIN session_floor ON session_floor.session_id = current_row.session_id
     LEFT JOIN LATERAL (
         SELECT candidate.*
         FROM measured AS candidate
@@ -568,7 +614,14 @@ phased AS (
               OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
             THEN 'unknown'
             WHEN evaluated.producer_phase IS NOT NULL THEN evaluated.producer_phase
-            WHEN evaluated.pred_row_id IS NULL OR evaluated.comp_reason = 'first_request' THEN 'cold'
+            WHEN evaluated.comp_reason = 'first_request'
+              OR (
+                  evaluated.pred_row_id IS NULL
+                  AND evaluated.session_first_start IS NOT NULL
+                  AND evaluated.start_time = evaluated.session_first_start
+              )
+            THEN 'cold'
+            WHEN evaluated.pred_row_id IS NULL THEN 'unknown'
             WHEN evaluated.gap_seconds > evaluated.comparison_gap_seconds THEN 'cold'
             WHEN evaluated.gap_seconds >= 0
              AND evaluated.gap_seconds <= evaluated.comparison_gap_seconds
@@ -580,7 +633,14 @@ phased AS (
             WHEN evaluated.comp_reason IN ('scope_mismatch', 'identity_unavailable')
               OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
             THEN 'unknown'
-            WHEN evaluated.pred_row_id IS NULL OR evaluated.comp_reason = 'first_request' THEN 'new'
+            WHEN evaluated.comp_reason = 'first_request'
+              OR (
+                  evaluated.pred_row_id IS NULL
+                  AND evaluated.session_first_start IS NOT NULL
+                  AND evaluated.start_time = evaluated.session_first_start
+              )
+            THEN 'new'
+            WHEN evaluated.pred_row_id IS NULL THEN 'unknown'
             WHEN evaluated.gap_seconds > evaluated.comparison_gap_seconds THEN 'idle'
             WHEN evaluated.gap_seconds >= 0
              AND evaluated.gap_seconds <= evaluated.comparison_gap_seconds
@@ -668,10 +728,11 @@ grouped AS (
         COUNT(*) FILTER (WHERE population.outcome = 'miss') AS misses,
         COUNT(*) FILTER (WHERE population.outcome = 'unknown') AS unknown_count,
         COUNT(*) FILTER (WHERE population.outcome = 'ineligible') AS ineligible_count,
-        COUNT(*) FILTER (WHERE population.outcome IN ('hit', 'miss') AND population.prefix_raw) AS prefix_change_measured,
+        COUNT(*) FILTER (WHERE population.outcome IN ('hit', 'miss') AND population.prefix_known) AS prefix_change_measured,
         COUNT(*) FILTER (
             WHERE population.outcome IN ('hit', 'miss')
-              AND population.prefix_raw
+              AND population.prefix_known
+              AND population.prefix_changed
               AND NULLIF(population.comparison->>'provider_reported_cause', '') IS NULL
         ) AS unexplained_prefix_changes,
         BOOL_AND(population.input_present AND population.read_present) FILTER (
@@ -775,6 +836,19 @@ coverage_stats AS (
               AND population.row_estimate_quality = 'historical'
         ) AS historical_sends
     FROM population
+),
+summary_stats AS (
+    SELECT
+        COALESCE(SUM(grouped.attempts), 0) AS attempts,
+        COALESCE(SUM(grouped.measured), 0) AS measured,
+        COALESCE(SUM(grouped.hits), 0) AS hits,
+        COALESCE(SUM(grouped.misses), 0) AS misses,
+        COALESCE(SUM(grouped.unknown_count), 0) AS unknown_count,
+        COALESCE(SUM(grouped.ineligible_count), 0) AS ineligible_count,
+        COALESCE(SUM(grouped.prefix_change_measured), 0) AS prefix_change_measured,
+        COALESCE(SUM(grouped.unexplained_prefix_changes), 0) AS unexplained_prefix_changes,
+        COUNT(*) AS groups_total
+    FROM grouped
 )
 SELECT jsonb_build_object(
     'schema_version', 1,
@@ -864,8 +938,14 @@ SELECT jsonb_build_object(
                     WHEN numbered_groups.tokens_complete THEN to_jsonb(trim_scale(numbered_groups.input_sum))
                     ELSE 'null'::jsonb
                 END,
-                'prefix_change_measured', numbered_groups.prefix_change_measured,
-                'unexplained_prefix_changes', numbered_groups.unexplained_prefix_changes,
+                'prefix_change_measured', CASE
+                    WHEN numbered_groups.prefix_change_measured = 0 THEN 'null'::jsonb
+                    ELSE to_jsonb(numbered_groups.prefix_change_measured)
+                END,
+                'unexplained_prefix_changes', CASE
+                    WHEN numbered_groups.prefix_change_measured = 0 THEN 'null'::jsonb
+                    ELSE to_jsonb(numbered_groups.unexplained_prefix_changes)
+                END,
                 'latency_ms', CASE
                     WHEN numbered_groups.latency_n > 0
                     THEN to_jsonb(trim_scale(round(numbered_groups.latency_sum, 6)))
@@ -892,12 +972,47 @@ SELECT jsonb_build_object(
         FROM numbered_groups
         WHERE numbered_groups.ord <= bounds.report_limit
     ), '[]'::jsonb),
+    'summary', (
+        SELECT jsonb_build_object(
+            'attempts', summary_stats.attempts,
+            'measured', summary_stats.measured,
+            'hits', summary_stats.hits,
+            'misses', summary_stats.misses,
+            'unknown', summary_stats.unknown_count,
+            'ineligible', summary_stats.ineligible_count,
+            'groups_total', summary_stats.groups_total,
+            'groups_returned', LEAST(summary_stats.groups_total, bounds.report_limit),
+            'details_total', CASE
+                WHEN bounds.details_requested
+                THEN COALESCE((SELECT MAX(miss_rows.miss_count) FROM miss_rows), 0)
+                ELSE 0
+            END,
+            'details_returned', CASE
+                WHEN bounds.details_requested
+                THEN LEAST(
+                    COALESCE((SELECT MAX(miss_rows.miss_count) FROM miss_rows), 0),
+                    bounds.report_limit
+                )
+                ELSE 0
+            END,
+            'prefix_change_measured', CASE
+                WHEN summary_stats.prefix_change_measured = 0 THEN 'null'::jsonb
+                ELSE to_jsonb(summary_stats.prefix_change_measured)
+            END,
+            'unexplained_prefix_changes', CASE
+                WHEN summary_stats.prefix_change_measured = 0 THEN 'null'::jsonb
+                ELSE to_jsonb(summary_stats.unexplained_prefix_changes)
+            END
+        )
+        FROM summary_stats
+    ),
     'details', CASE
         WHEN NOT bounds.details_requested THEN '[]'::jsonb
         ELSE COALESCE((
             SELECT jsonb_agg(
                 jsonb_build_object(
                     'call_id', miss_rows.call_id,
+                    'attempt_id', NULLIF(miss_rows.attempt_id, ''),
                     'predecessor_call_id', miss_rows.pred_call_id,
                     'session_id', miss_rows.session_id,
                     'gap_seconds', CASE
@@ -996,7 +1111,7 @@ SELECT jsonb_build_object(
                   AND COALESCE((SELECT MAX(miss_rows.miss_count) > bounds.report_limit FROM miss_rows), FALSE)
               )
             THEN 'truncated'
-            WHEN EXISTS (SELECT 1 FROM null_start_rows) THEN 'gapped'
+            WHEN COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0) > 0 THEN 'gapped'
             ELSE 'complete'
         END,
         'truncation', jsonb_build_object(
@@ -1008,22 +1123,12 @@ SELECT jsonb_build_object(
         ),
         'gaps', CASE
             WHEN NOT bounds.ok THEN jsonb_build_array(jsonb_build_object('kind', 'missing_bounds'))
-            ELSE COALESCE((
-                SELECT jsonb_agg(
-                    jsonb_build_object(
-                        'kind', 'null_start_time',
-                        'call_id', COALESCE(null_start_rows.litellm_call_id, null_start_rows.id::text),
-                        'session_id', null_start_rows.session_id
-                    )
-                    ORDER BY null_start_rows.id
-                )
-                FROM (
-                    SELECT null_start_rows.*
-                    FROM null_start_rows
-                    ORDER BY null_start_rows.id
-                    LIMIT 200
-                ) AS null_start_rows
-            ), '[]'::jsonb)
+            WHEN COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0) > 0
+            THEN jsonb_build_array(jsonb_build_object(
+                'kind', 'null_start_time',
+                'count', (SELECT null_start_count.gap_count FROM null_start_count)
+            ))
+            ELSE '[]'::jsonb
         END,
         'comparison_gap_seconds', bounds.comparison_gap_seconds,
         'comparison_gap_is_provider_ttl', FALSE,
@@ -1041,7 +1146,7 @@ SELECT jsonb_build_object(
         'producer_field_source', 'metadata.pc16_cache_evidence_v1',
         'scanned_in_window',
             COALESCE((SELECT COUNT(*) FROM window_rows), 0)
-            + COALESCE((SELECT COUNT(*) FROM null_start_rows), 0),
+            + COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0),
         'counted_sends', COALESCE((SELECT coverage_stats.counted_sends FROM coverage_stats), 0),
         'predecessor_context_rows', COALESCE((
             SELECT COUNT(*) FROM deduped WHERE deduped.scan_role = 'lookbehind'
