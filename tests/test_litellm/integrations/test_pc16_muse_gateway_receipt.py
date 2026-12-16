@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
+import textwrap
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -272,18 +276,12 @@ def _assert_identity_unavailable(evidence: dict[str, Any], *secrets: str) -> Non
 
 
 def _assert_projection(principal: Any, hashed: str) -> None:
-    assert principal is not None
-    assert not isinstance(principal, UserAPIKeyAuth)
-    assert not isinstance(principal, dict)
-    assert principal.token == hashed
-    assert principal.api_key == hashed
-    assert principal.token == hash_token(_RAW_KEY)
-    assert principal.token != _RAW_KEY
-    assert not str(principal.token).startswith("sk-")
-    assert not hasattr(principal, "user_id")
-    assert not hasattr(principal, "user_email")
-    assert not hasattr(principal, "team_id")
-    rendered = json.dumps(vars(principal), default=str)
+    assert principal == {"token": hashed}
+    assert principal["token"] == hash_token(_RAW_KEY)
+    assert principal["token"] != _RAW_KEY
+    assert not principal["token"].startswith("sk-")
+    assert "api_key" not in principal
+    rendered = json.dumps(principal)
     assert _RAW_KEY not in rendered
     assert _USER_ID not in rendered
     assert _EMAIL not in rendered
@@ -502,6 +500,49 @@ def test_unrewritten_credentials_are_not_principals(
         assert evidence["cached_read"]["count"] == 0
         assert "bounded_attempt" not in evidence
         _assert_callback_omits(principals, credential)
+
+
+def test_muse_import_does_not_change_auth_provenance() -> None:
+    """Creating the same key before or after the gateway import stays rewritten."""
+
+    script = textwrap.dedent(
+        """
+        import json
+        from litellm.proxy._types import (
+            UserAPIKeyAuth,
+            aawm_check_api_key_rewrote_credential,
+        )
+
+        before = UserAPIKeyAuth(api_key="sk-import-order-secret")
+        init_before = UserAPIKeyAuth.__init__
+        import litellm.proxy.pass_through_endpoints.muse_code_gateway as gateway
+        after = UserAPIKeyAuth(api_key="sk-import-order-secret")
+        synthetic = UserAPIKeyAuth(api_key="a" * 64)
+        assert UserAPIKeyAuth.__init__ is init_before
+        assert gateway.UserAPIKeyAuth.__init__ is init_before
+        assert not getattr(UserAPIKeyAuth.__init__, "_aawm_muse_rewrite_observer", False)
+        assert UserAPIKeyAuth.__init__.__module__ != gateway.__name__
+        assert aawm_check_api_key_rewrote_credential(before) is True
+        assert aawm_check_api_key_rewrote_credential(after) is True
+        assert before.model_dump() == after.model_dump()
+        assert aawm_check_api_key_rewrote_credential(synthetic) is False
+        print(json.dumps({"ok": True}))
+        """
+    )
+    import litellm
+
+    checkout = os.path.dirname(os.path.dirname(litellm.__file__))
+    env = os.environ.copy()
+    env["PYTHONPATH"] = checkout
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert '"ok": true' in completed.stdout
 
 
 def test_streamed_native_zero_stays_explicit_and_missing_stays_unmeasured(
