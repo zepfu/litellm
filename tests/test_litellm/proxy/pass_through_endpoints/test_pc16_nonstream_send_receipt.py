@@ -44,6 +44,22 @@ def _sent_body() -> dict[str, Any]:
     }
 
 
+def _minimal_hashed_principal() -> dict[str, str]:
+    """Hash an sk- test key the way UserAPIKeyAuth stores it.
+
+    The callback receives only that hash. A raw key, a typed 64-hex string,
+    and a hashed-jwt value are not a principal.
+    """
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    authenticated = UserAPIKeyAuth(api_key="sk-pc16-nonstream-receipt")
+    token = authenticated.token
+    assert isinstance(token, str) and token
+    assert not token.startswith(("sk-", "bearer ", "hashed-jwt-"))
+    return {"token": token}
+
+
 def _message_fingerprint(messages: list[dict[str, str]]) -> list[Any]:
     from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
         bound_pc16_request,
@@ -173,6 +189,7 @@ async def test_nonstream_passthrough_history_callback_receives_send_receipt(
         custom_llm_provider="nous",
         call_type="pass_through_endpoint",
         litellm_call_id="nous-nonstream-receipt",
+        user_api_key_dict=_minimal_hashed_principal(),
         litellm_params={
             "metadata": {
                 "session_id": "pc16-nonstream-receipt",
@@ -206,8 +223,12 @@ async def test_nonstream_passthrough_history_callback_receives_send_receipt(
     assert history.kwargs["messages"] == [
         {"role": "user", "content": "redacted-by-litellm"}
     ]
-    assert "user_api_key_dict" not in history.kwargs
     assert len(queued) == 1
-    rendered_evidence = json.dumps(queued[0]["metadata"])
+    evidence = queued[0]["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["comparison"]["reason"] != "final_wire_unavailable"
+    assert evidence["bounded_attempt"]["message_fingerprint"] == expected
+    rendered_evidence = json.dumps(evidence)
     assert _SECRET not in rendered_evidence
+    assert "envelope-not-sent" not in rendered_evidence
+    assert "sk-pc16-nonstream-receipt" not in rendered_evidence
     assert _message_fingerprint(envelope["messages"]) != expected
