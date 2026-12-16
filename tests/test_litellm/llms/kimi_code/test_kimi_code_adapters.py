@@ -828,6 +828,64 @@ async def test_should_use_full_codex_replay_without_prisma_session_database(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input"),
+    [
+        ("exec", "text(1)"),
+        ("apply_patch", "*** Begin Patch\n*** End Patch"),
+    ],
+)
+async def test_should_preserve_paired_custom_tool_history(tool_name, tool_input):
+    call_id = f"{tool_name}:42"
+    plan = await _prepare_codex_kimi_chat_completions_adapter_route(
+        request=_request(),
+        adapter_model="kimi_code/k3",
+        prepared_request_body={
+            "model": "kimi_code/k3",
+            "input": [
+                {"role": "user", "content": "Continue."},
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_42",
+                    "call_id": call_id,
+                    "name": tool_name,
+                    "input": tool_input,
+                    "status": "completed",
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "id": "cto_42",
+                    "call_id": call_id,
+                    "output": [
+                        {"type": "input_text", "text": "/workspace"},
+                    ],
+                },
+            ],
+            "tools": [{"type": "custom", "name": tool_name}],
+        },
+    )
+
+    messages = plan.perform_kwargs["completion_kwargs"]["messages"]
+    assert messages[0] == {"role": "user", "content": "Continue."}
+    assistant_message = messages[1]
+    assert assistant_message["role"] == "assistant"
+    assert "content" not in assistant_message
+    assert len(assistant_message["tool_calls"]) == 1
+    tool_call = assistant_message["tool_calls"][0]
+    assert tool_call["id"] == call_id
+    assert tool_call["type"] == "function"
+    assert tool_call["function"]["name"] == tool_name
+    assert json.loads(tool_call["function"]["arguments"]) == {"input": tool_input}
+    assert messages[2:] == [
+        {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": "/workspace",
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_should_preserve_adjacent_kimi_tool_result_order(
     monkeypatch,
 ):
