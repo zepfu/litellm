@@ -173,6 +173,10 @@ class ProxyInitializationHelpers:
         )  # noqa
         config = Config()
         config.bind = [f"{host}:{port}"]
+        if os.getenv("AAWM_LITELLM_ENVIRONMENT", "").strip() == "litellm-alpha":
+            listener_fd = os.getenv("AAWM_ALPHA_LISTENER_FD")
+            if listener_fd is not None:
+                config.bind = [f"fd://{int(listener_fd)}"]
         from litellm.proxy.pass_through_endpoints.cursor_agent_cli_hypercorn import (
             configure_hypercorn_for_cursor_agent_cli,
         )
