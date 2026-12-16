@@ -402,6 +402,8 @@ def _classify_provider_error(
     error_type: Optional[str],
     error_text: str,
 ) -> str:
+    if status_code == 409 and error_code == "aawm_session_owner_redispatch_required":
+        return "session_owner_redispatch"
     normalized = " ".join(
         part
         for part in (
@@ -445,6 +447,8 @@ def _classify_provider_error(
         return "provider_5xx"
     if any(marker in normalized for marker in ("timeout", "timed out", "deadline")):
         return "provider_timeout"
+    if status_code is None and error_type == "ConnectError":
+        return "network_error"
     if any(
         marker in normalized
         for marker in (
