@@ -9645,6 +9645,44 @@ def test_build_provider_error_observation_classifies_anthropic_upstream_reset_50
     assert failure_record["provider_error_observations"][0]["error_class"] == "provider_5xx"
 
 
+@pytest.mark.parametrize("message", ["Session ownership requires a fresh dispatch.", "SocketTimeoutError"])
+def test_build_provider_error_observation_classifies_session_owner_redispatch(
+    message: str,
+) -> None:
+    kwargs = _base_kwargs()
+    kwargs["model"] = "gpt-6.3-astra"
+    kwargs["custom_llm_provider"] = "openai"
+    kwargs["litellm_call_id"] = "call-session-owner-redispatch"
+    kwargs["litellm_params"]["metadata"].update(
+        {
+            "session_id": "session-owner-redispatch",
+            "trace_id": "trace-session-owner-redispatch",
+            "litellm_environment": "dev",
+        }
+    )
+    error = HTTPException(
+        status_code=409,
+        detail={
+            "error": {
+                "code": "aawm_session_owner_redispatch_required",
+                "message": message,
+            }
+        },
+    )
+
+    observation = aawm_agent_identity._build_provider_error_observation(
+        kwargs=kwargs,
+        result=error,
+        start_time="2026-12-15T12:00:00Z",
+        end_time="2026-12-15T12:00:01Z",
+    )
+
+    assert observation is not None
+    assert observation["status_code"] == 409
+    assert observation["error_code"] == "aawm_session_owner_redispatch_required"
+    assert observation["error_class"] == "session_owner_redispatch"
+
+
 def test_build_provider_error_observation_classifies_openrouter_5xx() -> None:
     kwargs = _base_kwargs()
     kwargs["model"] = "openrouter/meta-llama/llama-3.3-70b-instruct"

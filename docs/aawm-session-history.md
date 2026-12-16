@@ -1923,6 +1923,12 @@ OpenRouter provider-capacity errors, metadata also records bounded
 record for expected provider errors that should not reopen traceback-style
 runtime error intake.
 
+Session-owner HTTP 409 responses with error code
+`aawm_session_owner_redispatch_required` use
+`error_class=session_owner_redispatch`. This structured classification takes
+precedence over timeout or other incidental message text because these failures
+require a fresh dispatch and do not establish a provider failure.
+
 For Grok native alias probes, the specific upstream 403
 `permission-denied` response that says access to the chat endpoint is denied is
 recorded as a candidate-unavailable condition, allowing the alias to progress to

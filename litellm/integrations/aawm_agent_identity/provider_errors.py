@@ -402,6 +402,8 @@ def _classify_provider_error(
     error_type: Optional[str],
     error_text: str,
 ) -> str:
+    if status_code == 409 and error_code == "aawm_session_owner_redispatch_required":
+        return "session_owner_redispatch"
     normalized = " ".join(
         part
         for part in (
