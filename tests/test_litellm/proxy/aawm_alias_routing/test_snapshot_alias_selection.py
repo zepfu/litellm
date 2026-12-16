@@ -769,22 +769,23 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
         window_start = dt.datetime(2026, 8, 18, 14, 0, tzinfo=dt.timezone.utc)
         window_end = dt.datetime(2026, 8, 19, 0, 0, tzinfo=dt.timezone.utc)
         promoted_models = {
-            "work-other": "alibaba_token_plan/deepseek-v4.1-flash-1214",
-            "basic-other": "alibaba_token_plan/deepseek-v4.1-flash-1214",
-            "expert-other": "alibaba_token_plan/qwen3.8-max",
-            "auto-review-other": "alibaba_token_plan/deepseek-v4.1-flash-1214",
+            "work-other": (
+                    ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
+                    ("alibaba_token_plan/deepseek-v4-pro", 2),
+            ),
+            "basic-other": (("alibaba_token_plan/deepseek-v4.1-flash-1214", 3),),
+            "expert-other": (("alibaba_token_plan/qwen3.8-max", 0),),
+            "auto-review-other": (
+                ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
+            ),
         }
 
-        for alias_name, promoted_model in promoted_models.items():
+        for alias_name, promoted in promoted_models.items():
             at_start = snapshot_select._select_snapshot_candidates(
-                alias_name,
-                ingress="codex",
-                now_utc=window_start,
+                alias_name, ingress="codex", now_utc=window_start
             )
             at_end = snapshot_select._select_snapshot_candidates(
-                alias_name,
-                ingress="codex",
-                now_utc=window_end,
+                alias_name, ingress="codex", now_utc=window_end
             )
             preserved = snapshot_select._select_snapshot_candidates(
                 alias_name,
@@ -792,14 +793,25 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
                 now_utc=window_end,
                 include_out_of_schedule=True,
             )
+            for promoted_model, expected_index in promoted:
+                assert at_start[expected_index]["model"] == promoted_model
+                assert promoted_model not in {
+                    candidate["model"] for candidate in at_end
+                }
+                assert promoted_model in {
+                    candidate["model"] for candidate in preserved
+                }
 
-            assert promoted_model in {candidate["model"] for candidate in at_start}
-            assert promoted_model not in {
-                candidate["model"] for candidate in at_end
-            }
-            assert promoted_model in {
-                candidate["model"] for candidate in preserved
-            }
+
+        basic_open = snapshot_select._select_snapshot_candidates(
+            "basic-other", ingress="codex", now_utc=window_start
+        )
+        flash, openrouter = basic_open[3], basic_open[4]
+        assert (flash["selection_priority"], openrouter["selection_priority"]) == (
+            140,
+            130,
+        )
+        assert openrouter["provider"] == "openrouter"
     finally:
         snapshot_select.set_active_routing_snapshot(previous)
 

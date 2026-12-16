@@ -167,12 +167,14 @@ wait for both health endpoints before testing.
 The current alpha alias YAML exposes these test paths:
 
 - `basic` references `basic-other`, then low-effort `gpt-6-luna`. The helper
-  includes scheduled Alibaba DeepSeek V4.1 Flash.
-- `work` references `work-other`, then high-effort `gpt-6-luna`. The helper
-  orders scheduled `sota-zai` and `sota-deepseek`, then `sota-moonshot` and
-  `sota-xai`.
-- `expert` references `expert-other` before OpenAI `gpt-6.3-astra`;
-  `expert-other` orders nightly Alibaba Qwen Max, Cursor Grok, then native xAI.
+  orders Z.AI, Cohere, Nous, scheduled Alibaba DeepSeek V4.1 Flash, then
+  OpenRouter.
+- `work` references `work-other`, then medium-effort `gpt-6.2-sol`. The helper
+  orders scheduled `sota-zai`, scheduled Alibaba DeepSeek V4.1 Flash at max
+  effort, scheduled `sota-deepseek`, then `sota-moonshot` and `sota-xai`.
+- `expert` references `expert-other` before high-effort OpenAI `gpt-6.3-astra`;
+  `expert-other` orders nightly Alibaba Qwen4 Max at max effort, discounted
+  Qwen3.8 Max, then native xAI.
 - `auto-review` references `auto-review-other`, then low-effort
   `gpt-6-luna`. The helper orders scheduled Z.AI GLM 5.3 Flash and Alibaba
   DeepSeek V4.1 Flash, both at low effort.
