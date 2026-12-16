@@ -8,6 +8,7 @@ CLI credential.
 
 from __future__ import annotations
 
+import json
 from contextlib import suppress
 from copy import deepcopy
 from inspect import isawaitable
@@ -500,7 +501,7 @@ def _sanitize_kimi_chat_messages(
 def normalize_kimi_code_custom_tool_outputs(
     request_body: dict[str, Any],
 ) -> dict[str, Any]:
-    """Preserve Codex custom-tool results for Kimi's function-tool wire shape."""
+    """Preserve paired Codex custom-tool exchanges for Kimi's function tools."""
 
     input_items = request_body.get("input")
     if not isinstance(input_items, list):
@@ -509,6 +510,26 @@ def normalize_kimi_code_custom_tool_outputs(
     updated_input_items: list[Any] = []
     changed = False
     for item in input_items:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "custom_tool_call"
+            and isinstance(item.get("call_id"), str)
+            and item["call_id"].strip()
+            and isinstance(item.get("name"), str)
+            and item["name"].strip()
+            and item.get("namespace") is None
+            and isinstance(item.get("input"), str)
+        ):
+            updated_item = dict(item)
+            updated_item["type"] = "function_call"
+            updated_item["arguments"] = json.dumps(
+                {"input": updated_item.pop("input")},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            updated_input_items.append(updated_item)
+            changed = True
+            continue
         if (
             isinstance(item, dict)
             and item.get("type") == "custom_tool_call_output"

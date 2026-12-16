@@ -99,14 +99,18 @@ instead of relaying caller authorization.
 
 Codex and Anthropic adapter continuations preserve assistant tool calls and
 their paired tool results. Codex continuations keep tool results in their
-original order. If history contains an unrepresentable tool-result sequence,
-the adapter returns HTTP 400 with `kimi_code_invalid_tool_result_history`
-before provider egress. When replay contains an assistant tool-call message
-whose text content is blank, the adapter omits the `content` field instead of
-sending `null` or an empty value that Kimi rejects. A remaining Kimi 400/422
-request-shape rejection is returned once as a bounded client error; it is not
-retried as provider capacity and must not surface as HTTP 500 or a raw
-traceback.
+original order. Unnamespaced custom-tool calls and custom-tool results retain
+their original identifiers, output, and order when converted to Kimi's
+function-tool shape. Unnamespaced call arguments encode the original input in a
+JSON object with one `input` string. Namespaced calls use the existing namespace
+adapter, which preserves their JSON arguments. If history contains an
+unrepresentable tool-result sequence, the adapter returns HTTP 400 with
+`kimi_code_invalid_tool_result_history` before provider egress. When replay
+contains an assistant tool-call message whose text content is blank, the adapter
+omits the `content` field instead of sending `null` or an empty value that Kimi
+rejects. A remaining Kimi 400/422 request-shape rejection is returned once as a
+bounded client error; it is not retried as provider capacity and must not
+surface as HTTP 500 or a raw traceback.
 
 Codex collaboration may transport a `spawn_agent` or follow-up assignment as an
 empty `NEW_TASK`/`MESSAGE` payload wrapper plus a dedicated
