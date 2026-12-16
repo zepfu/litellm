@@ -371,6 +371,12 @@ def _detail_mapping(usage: Any) -> Mapping[str, Any] | None:
     return None
 
 
+def _native_cached_field_present(usage: Any) -> bool:
+    """True when this process marked the provider field, not a stored default."""
+
+    return getattr(usage, "_aawm_cached_tokens_field_present", None) is True
+
+
 def _litellm_default_cache_zero(usage: Any) -> bool:
     """True when a 0 is LiteLLM's reconstructed default, not a native counter.
 
@@ -378,7 +384,7 @@ def _litellm_default_cache_zero(usage: Any) -> bool:
     ``0`` when the provider omitted the field. That pair is not a miss.
     A nested native dict that itself sets zero is not this case.
     """
-    if usage is None:
+    if usage is None or _native_cached_field_present(usage):
         return False
     if isinstance(usage, Mapping):
         if usage.get("cached_tokens_state") in {"positive", "explicit_zero", "missing"}:
@@ -440,6 +446,8 @@ def _unstamped_nested_cache_dict(usage: Any) -> bool:
 
     details = _detail_mapping(usage)
     if not isinstance(details, Mapping):
+        return False
+    if _native_cached_field_present(usage):
         return False
     if details.get("cached_tokens_field_present") is True:
         return False

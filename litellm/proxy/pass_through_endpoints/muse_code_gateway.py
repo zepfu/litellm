@@ -35,6 +35,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import fastapi
@@ -164,6 +165,48 @@ class _GatewayRouteKwargs(dict[str, object]):
     pass
 
 
+class _NativeMuseUsage(dict):
+    """Terminal usage. Native cached-token presence is an instance attribute."""
+
+
+class _MuseProviderSendLogging:
+    """Container ``note_pc16_provider_send`` already writes. Not the client envelope."""
+
+    __slots__ = ("model_call_details",)
+
+    def __init__(self) -> None:
+        self.model_call_details: dict[str, Any] = {"additional_args": {}}
+
+
+def _install_validator_rewrite_observer() -> None:
+    """Mark an auth object when ``check_api_key`` replaces ``api_key``.
+
+    The stored value is not self-describing: hashing it again does not equal
+    the real ``sk-`` hash, and an unchanged string is not a rewrite.
+    """
+
+    original = UserAPIKeyAuth.__init__
+    if getattr(original, "_aawm_muse_rewrite_observer", False):
+        return
+
+    def _init(self: UserAPIKeyAuth, **kwargs: Any) -> None:
+        submitted = kwargs.get("api_key")
+        original(self, **kwargs)
+        stored = self.api_key if isinstance(self.api_key, str) else self.token
+        if (
+            isinstance(submitted, str)
+            and isinstance(stored, str)
+            and stored != submitted
+        ):
+            object.__setattr__(self, "_aawm_muse_validator_rewrote_api_key", True)
+
+    setattr(_init, "_aawm_muse_rewrite_observer", True)
+    UserAPIKeyAuth.__init__ = _init  # type: ignore[method-assign]
+
+
+_install_validator_rewrite_observer()
+
+
 class _NativeMuseUsageObserver:
     """Retain only a bounded terminal usage event from an unchanged SSE body."""
 
@@ -237,6 +280,8 @@ class _NativeMuseUsageObserver:
                 )
                 normalized_prompt_details["cached_tokens"] = cached_tokens
                 normalized_usage["prompt_tokens_details"] = normalized_prompt_details
+                normalized_usage = _NativeMuseUsage(normalized_usage)
+                normalized_usage._aawm_cached_tokens_field_present = True
         self._terminal = {
             "usage": normalized_usage,
             "response_id": response.get("id"),
@@ -399,6 +444,65 @@ def _response_output_items_from_sse(chunks: bytes) -> list[dict[str, Any]]:
     return []
 
 
+def _prompt_cache_auth_unverified(request: Any) -> bool:
+    state = getattr(request, "state", None)
+    return getattr(state, "aawm_prompt_cache_auth_unverified", False) is True
+
+
+def _muse_callback_principal(
+    user_api_key_dict: Any,
+    request: Any,
+) -> SimpleNamespace | None:
+    """Project a key ``check_api_key`` rewrote. Do not copy the auth object.
+
+    The permissive-echo flag and a credential the validator left unchanged are
+    not principals. A caller dict is not a principal either.
+    """
+
+    if _prompt_cache_auth_unverified(request):
+        return None
+    if not isinstance(user_api_key_dict, UserAPIKeyAuth):
+        return None
+    rewritten = getattr(
+        user_api_key_dict,
+        "_aawm_muse_validator_rewrote_api_key",
+        False,
+    )
+    if rewritten is not True:
+        return None
+    token = user_api_key_dict.token
+    api_key = user_api_key_dict.api_key
+    if not isinstance(token, str) or token != api_key:
+        return None
+    token = token.strip()
+    if not token or token.startswith("sk-") or token.lower().startswith("bearer "):
+        return None
+    return SimpleNamespace(token=token, api_key=token)
+
+
+def _attach_muse_callback_context(
+    kwargs: dict[str, Any],
+    *,
+    logging_obj: Any | None,
+    user_api_key_dict: Any | None,
+) -> None:
+    """Attach the send receipt and the rewritten proxy key. Do not copy the auth object."""
+
+    if logging_obj is not None:
+        kwargs["litellm_logging_obj"] = logging_obj
+    token = getattr(user_api_key_dict, "token", None)
+    api_key = getattr(user_api_key_dict, "api_key", None)
+    if (
+        isinstance(user_api_key_dict, SimpleNamespace)
+        and isinstance(token, str)
+        and token == api_key
+        and token
+        and not token.startswith("sk-")
+        and not token.lower().startswith("bearer ")
+    ):
+        kwargs["user_api_key_dict"] = SimpleNamespace(token=token, api_key=token)
+
+
 def _codex_body_session_id(provider_bound_body: dict[str, Any] | None) -> str:
     """Session id Codex puts in the body when it does not send ``session_id``."""
 
@@ -425,6 +529,8 @@ async def _record_adapted_muse_tool_activity(
     start_time: datetime,
     end_time: datetime,
     provider_bound_body: dict[str, Any] | None = None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     """Store Codex function calls that the Muse stream actually carried."""
 
@@ -460,6 +566,11 @@ async def _record_adapted_muse_tool_activity(
             "custom_llm_provider": "muse_code",
         },
     }
+    _attach_muse_callback_context(
+        kwargs,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+    )
     result = type(
         "_AdaptedMuseToolResult",
         (),
@@ -496,6 +607,8 @@ async def _record_native_muse_session_history_success(
     upstream_request_id: str | None,
     start_time: datetime,
     end_time: datetime,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     kwargs = _build_native_muse_session_history_kwargs(
         request=request,
@@ -505,6 +618,11 @@ async def _record_native_muse_session_history_success(
     )
     if kwargs is None:
         return
+    _attach_muse_callback_context(
+        kwargs,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+    )
     response_id = _bounded_native_identity(terminal.get("response_id"))
     response_model = _bounded_native_identity(terminal.get("response_model"))
     result = {
@@ -545,6 +663,8 @@ async def _record_adapted_muse_session_history_success(
     output_chunks: bytes,
     record_tool_activity: bool,
     inbound_model_alias: str | None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     kwargs = _build_native_muse_session_history_kwargs(
         request=request,
@@ -555,6 +675,11 @@ async def _record_adapted_muse_session_history_success(
     )
     if kwargs is None:
         return
+    _attach_muse_callback_context(
+        kwargs,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+    )
     attribution = muse_code_adapted_client_attribution(request)
     metadata = kwargs["litellm_params"]["metadata"]
     tags = ["route:muse_code", "muse-code", "codex-cli"]
@@ -620,6 +745,8 @@ async def _record_adapted_muse_session_history_success(
         start_time=start_time,
         end_time=end_time,
         provider_bound_body=provider_bound_body,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
     )
 
 
@@ -1642,6 +1769,8 @@ async def _stream_response(  # noqa: PLR0915
     capture_native_usage: bool = False,
     capture_adapted_tool_activity: bool = False,
     inbound_model_alias: str | None = None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> AsyncIterator[bytes]:
     body_iterator: Any = response.aiter_raw()
     adapted_usage_recorded = False
@@ -1687,6 +1816,8 @@ async def _stream_response(  # noqa: PLR0915
             output_chunks=chunks,
             record_tool_activity=capture_tool_activity,
             inbound_model_alias=inbound_model_alias,
+            logging_obj=logging_obj,
+            user_api_key_dict=user_api_key_dict,
         )
         adapted_usage_recorded = True
 
@@ -1761,6 +1892,8 @@ async def _stream_response(  # noqa: PLR0915
                         upstream_request_id=upstream_request_id,
                         start_time=start_time,
                         end_time=end_time,
+                        logging_obj=logging_obj,
+                        user_api_key_dict=user_api_key_dict,
                     )
         if capture_adapted_tool_activity:
             await _record_adapted_usage(bytes(tool_activity_chunks or b""))
@@ -1778,6 +1911,8 @@ async def _stream_response(  # noqa: PLR0915
                 start_time=start_time,
                 end_time=datetime.now(UTC),
                 provider_bound_body=provider_bound_body,
+                logging_obj=logging_obj,
+                user_api_key_dict=user_api_key_dict,
             )
         record_aawm_route_rollup_turn(route_kwargs)
     finally:
@@ -1902,6 +2037,8 @@ async def _record_nonstream_adapted_muse_tool_activity(
     session_id: str,
     response_body: bytes,
     provider_bound_body: dict[str, Any] | None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     """Store function calls from a non-streaming adapted Muse response."""
 
@@ -1915,6 +2052,8 @@ async def _record_nonstream_adapted_muse_tool_activity(
         start_time=recorded_at,
         end_time=recorded_at,
         provider_bound_body=provider_bound_body,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
     )
 
 
@@ -1926,6 +2065,7 @@ async def _proxy_muse_code_request(
     request_body: Optional[bytes] = None,
     alias_subscription_snapshots: Optional[list[dict[str, Any]]] = None,
     inbound_model_alias: str | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> Response:
     register_aawm_route_rollup_access_log_replacement(request)
     if request_body is None:
@@ -1999,6 +2139,8 @@ async def _proxy_muse_code_request(
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8")
+    provider_send_logging = _MuseProviderSendLogging()
+    callback_principal = _muse_callback_principal(user_api_key_dict, request)
     try:
         client, upstream_response = await _send_upstream_with_transient_retry(
             request=request,
@@ -2007,6 +2149,7 @@ async def _proxy_muse_code_request(
             request_payload=request_payload,
             session_id=session_id,
             provider_bound_body=provider_bound_body,
+            logging_obj=provider_send_logging,
         )
     except httpx.HTTPError as copilot_exc:
         detail = "Muse Code gateway upstream request failed."
@@ -2057,6 +2200,8 @@ async def _proxy_muse_code_request(
                     not catalog
                     and not _is_muse_client_identity(request)
                 ),
+                logging_obj=provider_send_logging,
+                user_api_key_dict=callback_principal,
             ),
             status_code=upstream_response.status_code,
             headers=response_headers,
@@ -2115,6 +2260,8 @@ async def _proxy_muse_code_request(
             session_id=session_id,
             response_body=response_body,
             provider_bound_body=provider_bound_body,
+            logging_obj=provider_send_logging,
+            user_api_key_dict=callback_principal,
         )
     response = Response(
         content=response_body,
@@ -2270,6 +2417,7 @@ async def proxy_muse_code_responses_candidate(
     request_body: dict[str, Any],
     *,
     inbound_model_alias: str | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> Response:
     """Use the native gateway for a managed alias without changing ingress state."""
 
@@ -2336,6 +2484,7 @@ async def proxy_muse_code_responses_candidate(
             ).encode("utf-8"),
             alias_subscription_snapshots=subscription_snapshots,
             inbound_model_alias=inbound_model_alias,
+            user_api_key_dict=user_api_key_dict,
         )
     except HTTPException as exc:
         if exc.status_code == 401:
