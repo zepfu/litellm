@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from fastapi import Response
+from starlette.requests import Request
 
 from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
     codex_candidate_calls,
@@ -52,6 +53,88 @@ def _openai_responses_endpoint(endpoint: str) -> bool:
     return normalized in {"/v1/responses", "/responses"} or normalized.startswith(
         "/v1/responses/"
     )
+
+
+@pytest.mark.asyncio
+async def test_direct_nous_uses_native_adapter_with_codex_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.aawm_agent_identity.provider_normalize import (
+        _normalize_session_history_provider,
+    )
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints import (
+        llm_passthrough_endpoints as host,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+        codex_oauth,
+        session_affinity,
+    )
+
+    body = {"model": "nous/upstage/solar-mini-4-5:free", "input": "hello"}
+    monkeypatch.setenv("LITELLM_CODEX_OAUTH_INVENTORY", "{}")
+    monkeypatch.setattr(host, "get_request_body", AsyncMock(return_value=body))
+    monkeypatch.setattr(
+        host,
+        "_aresolve_auto_agent_alias_route_host_attribution",
+        AsyncMock(return_value={}),
+    )
+    for operation in (
+        "select_and_bind_direct_codex_oauth_inventory",
+        "_load_bound_codex_oauth_auth",
+    ):
+        monkeypatch.setattr(
+            codex_oauth,
+            operation,
+            AsyncMock(
+                side_effect=AssertionError("Direct Nous cannot select OpenAI auth")
+            ),
+        )
+    credentials = MagicMock(
+        side_effect=AssertionError("Direct Nous cannot select OpenAI API keys")
+    )
+    monkeypatch.setattr(
+        host.passthrough_endpoint_router, "get_credentials", credentials
+    )
+    native_response = Response(content=b"native Nous")
+    native = AsyncMock(return_value=native_response)
+    monkeypatch.setattr(
+        host, "_handle_codex_nous_chat_completions_adapter_route", native
+    )
+    monkeypatch.setattr(
+        session_affinity,
+        "get_session_owner_record",
+        AsyncMock(return_value=(None, "stock-thread", None)),
+    )
+    guard = AsyncMock()
+    monkeypatch.setattr(
+        session_affinity, "ensure_session_owner_guard_for_request", guard
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai_passthrough/responses",
+            "headers": [(b"x-codex-thread-id", b"stock-thread")],
+            "query_string": b"",
+        }
+    )
+
+    response = await host.openai_proxy_route(
+        "responses", request, Response(), UserAPIKeyAuth()
+    )
+
+    assert response is native_response
+    native.assert_awaited_once()
+    assert native.await_args.kwargs["adapter_model"] == "upstage/solar-mini-4-5:free"
+    metadata = native.await_args.kwargs["prepared_request_body"]["litellm_metadata"]
+    assert metadata["passthrough_route_family"] == _CODEX_NOUS_ROUTE_FAMILY
+    assert _normalize_session_history_provider("openai", body["model"], metadata) == (
+        "nous"
+    )
+    codex_oauth.select_and_bind_direct_codex_oauth_inventory.assert_not_awaited()
+    codex_oauth._load_bound_codex_oauth_auth.assert_not_awaited()
+    credentials.assert_not_called()
 
 
 def test_should_resolve_prefixed_direct_nous_models_on_responses() -> None:
