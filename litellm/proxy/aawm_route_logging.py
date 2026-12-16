@@ -59,6 +59,9 @@ _AAWM_ROUTE_ROLLUP_MAX_SUBLINES = 16
 _AAWM_ROUTE_ROLLUP_MAX_ORIGIN_IDENTITIES = 256
 _AAWM_ROUTE_ROLLUP_MAX_REVIEW_RATIONALES = 8
 _AAWM_ROUTE_ROLLUP_CONTEXT_METADATA_KEY = "aawm_route_rollup_context"
+_AAWM_ROUTE_ROLLUP_PERSISTENT_EFFORT_MODEL_RE = re.compile(
+    r"\A(?:[A-Za-z0-9_.-]+/)*gpt-6(?:\.\d+)?-astra(?:\([^()\s]*\))?\Z"
+)
 _AAWM_ROUTE_ROLLUP_ACCOUNT_HASH_RE = re.compile(
     rf"\A[0-9a-f]{{{CODEX_OAUTH_ACCOUNT_HASH_LENGTH}}}\Z"
 )
@@ -1974,8 +1977,15 @@ def _format_aawm_route_rollup_lines(
     ) in sublines:
         message_suffix = f" [{message}]" if message else ""
         account_suffix = f" ({account_display})" if account_display else ""
+        # Display-only: grouping keys and history metadata keep ``disabled``.
+        display_effort = (
+            "persistent"
+            if effort == "disabled"
+            and _AAWM_ROUTE_ROLLUP_PERSISTENT_EFFORT_MODEL_RE.fullmatch(model_label)
+            else effort
+        )
         lines.append(
-            f" - {model_label}{account_suffix}:{effort} - Turns: {turns}"
+            f" - {model_label}{account_suffix}:{display_effort} - Turns: {turns}"
             f"{_format_aawm_route_rollup_retry_suffix(retry_count=retry_count, elapsed_wait_seconds=retry_wait_seconds, reasons=retry_reasons)}"
             f"{message_suffix}"
             f"{_format_aawm_route_rollup_status_tag(status)}"
