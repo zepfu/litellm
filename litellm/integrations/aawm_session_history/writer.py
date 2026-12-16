@@ -12,6 +12,7 @@ import inspect
 
 import asyncio
 import atexit
+import copy
 import queue
 import threading
 from typing import (
@@ -86,6 +87,7 @@ from litellm.integrations.aawm_session_history.runtime import (  # noqa: F401
     _writer_importlib,
     _writer_time,
 )
+from litellm.integrations.aawm_session_history.sql import merge_pc16_cache_evidence
 
 
 def _close_session_history_postcommit_dispatcher() -> None:
@@ -414,6 +416,104 @@ async def _drop_aawm_session_history_pools_for_current_loop() -> int:
     return len(pools_to_drop)
 
 
+# Attempt bodies this process has already seen retained. A contradictory
+# replay does not raise: the SQL merge keeps the first body and sets a
+# conflict. Only that retained body may advance the predecessor registry.
+_PC16_RETAINED_ATTEMPT_EVIDENCE: dict[str, dict[str, Any]] = {}
+
+
+def _pc16_evidence_from_record(record: dict[str, Any]) -> dict[str, Any] | None:
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    evidence = metadata.get("pc16_cache_evidence_v1")
+    if isinstance(evidence, dict):
+        return evidence
+    return None
+
+
+def _pc16_attempt_snapshot(evidence: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in evidence.items()
+        if key not in {"attempts", "conflicts"}
+    }
+
+
+def _pc16_retained_attempt_body(merged: Any, attempt_id: str) -> dict[str, Any] | None:
+    if not isinstance(merged, dict):
+        return None
+    attempts = merged.get("attempts")
+    if isinstance(attempts, dict):
+        body = attempts.get(attempt_id)
+        if isinstance(body, dict):
+            return body
+        return None
+    if merged.get("attempt_id") == attempt_id:
+        return _pc16_attempt_snapshot(merged)
+    return None
+
+
+def _pc16_incoming_attempt_retained(stored: Any, incoming: dict[str, Any]) -> bool:
+    attempt_id = incoming.get("attempt_id")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        return False
+    merged = merge_pc16_cache_evidence(stored, incoming)
+    retained = _pc16_retained_attempt_body(merged, attempt_id)
+    return retained == _pc16_attempt_snapshot(incoming)
+
+
+def _pc16_retention_report(persist_result: Any) -> dict[str, Any] | None:
+    """Metadata the persist path reports as the body actually stored.
+
+    ``None`` means the persist call did not report retention. A mapping under
+    ``pc16_retained_evidence`` is keyed by ``litellm_call_id`` or attempt id
+    and holds the retained ``pc16_cache_evidence_v1`` object.
+    """
+
+    if not isinstance(persist_result, dict):
+        return None
+    report = persist_result.get("pc16_retained_evidence")
+    if isinstance(report, dict):
+        return report
+    return None
+
+
+def _pc16_records_for_durable_acceptance(
+    records: list[dict[str, Any]],
+    persist_result: Any,
+) -> list[dict[str, Any]]:
+    """Keep only attempts whose incoming body is the retained body."""
+
+    report = _pc16_retention_report(persist_result)
+    accepted: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        incoming = _pc16_evidence_from_record(record)
+        attempt_id = incoming.get("attempt_id") if isinstance(incoming, dict) else None
+        if not isinstance(incoming, dict) or not isinstance(attempt_id, str) or not attempt_id:
+            accepted.append(record)
+            continue
+        if report is not None:
+            call_id = record.get("litellm_call_id")
+            if isinstance(call_id, str) and call_id in report:
+                stored: Any = report[call_id]
+            elif attempt_id in report:
+                stored = report[attempt_id]
+            else:
+                continue
+        else:
+            stored = _PC16_RETAINED_ATTEMPT_EVIDENCE.get(attempt_id)
+        if stored is not None and not _pc16_incoming_attempt_retained(stored, incoming):
+            if isinstance(stored, dict):
+                _PC16_RETAINED_ATTEMPT_EVIDENCE[attempt_id] = copy.deepcopy(stored)
+            continue
+        _PC16_RETAINED_ATTEMPT_EVIDENCE[attempt_id] = copy.deepcopy(incoming)
+        accepted.append(record)
+    return accepted
+
+
 def _record_pc16_durable_acceptance(records: list[dict[str, Any]]) -> None:
     """Advance PC16 predecessors only after this flush has persisted."""
 
@@ -481,15 +581,18 @@ def _flush_session_history_batch(
             return False
 
     started_at = _writer_time().perf_counter()
+    persist_result: list[Any] = []
 
     async def _persist_records() -> None:
         persist_coro = _get_persist_session_history_records()(records)
         if timeout_seconds is None:
-            await persist_coro
+            persist_result.append(await persist_coro)
             return
-        await asyncio.wait_for(
-            persist_coro,
-            timeout=max(0.0, timeout_seconds),
+        persist_result.append(
+            await asyncio.wait_for(
+                persist_coro,
+                timeout=max(0.0, timeout_seconds),
+            )
         )
 
     try:
@@ -554,7 +657,12 @@ def _flush_session_history_batch(
         return False
 
     _session_history_finish_worker_batch(records, persisted=True)
-    _record_pc16_durable_acceptance(records)
+    _record_pc16_durable_acceptance(
+        _pc16_records_for_durable_acceptance(
+            records,
+            persist_result[-1] if persist_result else None,
+        )
+    )
     suppressed_failures = _call("_reset_session_history_flush_failure_window", )
     if suppressed_failures is not None:
         verbose_logger.warning(

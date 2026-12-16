@@ -2897,6 +2897,23 @@ def _handle_session_history_success_event(
 _PC16_EXPLICIT_OUTCOMES = frozenset(
     {"completed", "failed", "cancelled", "incomplete", "error", "unsent"}
 )
+_PC16_UNSENT_OUTCOMES = frozenset(
+    {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"}
+)
+_PC16_USAGE_METADATA_KEYS = frozenset(
+    {
+        "usage_object",
+        "usage_input_tokens",
+        "usage_output_tokens",
+        "usage_total_tokens",
+        "usage_cache_read_input_tokens",
+        "usage_cache_creation_input_tokens",
+        "usage_reasoning_tokens_reported",
+        "response_cost",
+        "litellm_response_cost",
+        "usage_openrouter_cost",
+    }
+)
 
 
 def _pc16_failure_outcome(kwargs: Any, response_obj: Any) -> str:
@@ -2926,6 +2943,97 @@ def _pc16_failure_outcome(kwargs: Any, response_obj: Any) -> str:
     return "failed"
 
 
+def _pc16_metadata_from_kwargs(kwargs: Any) -> dict[str, Any]:
+    if not isinstance(kwargs, dict):
+        return {}
+    params = kwargs.get("litellm_params")
+    if isinstance(params, dict) and isinstance(params.get("metadata"), dict):
+        return params["metadata"]
+    return {}
+
+
+def _pc16_text_marks_unsent(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        text = value
+    else:
+        text = f"{type(value).__name__} {getattr(value, 'message', '')}"
+    lowered = text.lower()
+    return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
+
+
+def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
+    """True when the call was not dispatched, so it must not be billed."""
+
+    metadata = _pc16_metadata_from_kwargs(kwargs)
+    for key in (
+        "terminal_outcome",
+        "pc16_terminal_outcome",
+        "dispatch_state",
+        "attempt_state",
+        "state",
+    ):
+        if metadata.get(key) in _PC16_UNSENT_OUTCOMES:
+            return True
+    namespace = metadata.get("codex_prompt_cache_v1")
+    attempts = namespace.get("attempts") if isinstance(namespace, dict) else None
+    if isinstance(attempts, dict) and attempts:
+        markers = []
+        for entry in attempts.values():
+            if not isinstance(entry, dict):
+                continue
+            markers.append(entry.get("terminal_outcome") or entry.get("state"))
+        if markers and all(item in _PC16_UNSENT_OUTCOMES for item in markers):
+            return True
+    candidates = [response_obj]
+    if isinstance(kwargs, dict):
+        candidates.append(kwargs.get("exception"))
+        candidates.append(kwargs.get("original_exception"))
+    return any(_pc16_text_marks_unsent(item) for item in candidates)
+
+
+def _pc16_metadata_without_usage(metadata: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in _PC16_USAGE_METADATA_KEYS
+    }
+
+
+def _pc16_kwargs_for_unsent_failure(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Copy the call without provider-usage or cost that a pre-send path invented."""
+
+    copied = dict(kwargs)
+    copied.pop("response_cost", None)
+    standard = kwargs.get("standard_logging_object")
+    if isinstance(standard, dict):
+        standard_copy = dict(standard)
+        standard_copy.pop("response_cost", None)
+        response = standard_copy.get("response")
+        if isinstance(response, dict):
+            standard_copy["response"] = {
+                key: value for key, value in response.items() if key != "usage"
+            }
+        output = standard_copy.get("output")
+        if isinstance(output, dict):
+            standard_copy["output"] = {
+                key: value for key, value in output.items() if key != "usage"
+            }
+        standard_metadata = standard_copy.get("metadata")
+        if isinstance(standard_metadata, dict):
+            standard_copy["metadata"] = _pc16_metadata_without_usage(standard_metadata)
+        copied["standard_logging_object"] = standard_copy
+    params = kwargs.get("litellm_params")
+    if isinstance(params, dict):
+        params_copy = dict(params)
+        metadata = params_copy.get("metadata")
+        if isinstance(metadata, dict):
+            params_copy["metadata"] = _pc16_metadata_without_usage(metadata)
+        copied["litellm_params"] = params_copy
+    return copied
+
+
 def _pc16_failure_generation_record(
     kwargs: Any,
     response_obj: Any,
@@ -2936,11 +3044,25 @@ def _pc16_failure_generation_record(
     if not isinstance(kwargs, dict):
         return None
     metadata = _ensure_mutable_metadata(kwargs)
+    unsent = _pc16_failure_is_unsent(kwargs, response_obj)
     if isinstance(metadata, dict):
-        explicit = metadata.get("terminal_outcome") or metadata.get("pc16_terminal_outcome")
-        if explicit not in _PC16_EXPLICIT_OUTCOMES:
-            metadata["pc16_terminal_outcome"] = _pc16_failure_outcome(kwargs, response_obj)
-    if (
+        # Zero-token classification keys off source_status, not the session id.
+        metadata["source_status"] = "failure"
+        if unsent:
+            # pre_send_aborted is not a PC16 terminal. Keep it unsent so the
+            # row cannot pick up a failed-but-billed outcome.
+            metadata["terminal_outcome"] = "unsent"
+            metadata["pc16_terminal_outcome"] = "unsent"
+        else:
+            explicit = metadata.get("terminal_outcome") or metadata.get("pc16_terminal_outcome")
+            if explicit not in _PC16_EXPLICIT_OUTCOMES:
+                metadata["pc16_terminal_outcome"] = _pc16_failure_outcome(kwargs, response_obj)
+    build_kwargs = kwargs
+    build_result = response_obj if response_obj is not None else kwargs.get("exception")
+    if unsent:
+        build_kwargs = _pc16_kwargs_for_unsent_failure(kwargs)
+        build_result = {}
+    elif (
         kwargs.get("exception") is None
         and kwargs.get("original_exception") is None
         and response_obj is not None
@@ -2948,8 +3070,8 @@ def _pc16_failure_generation_record(
         kwargs["exception"] = response_obj
     try:
         return _build_session_history_record(
-            kwargs=kwargs,
-            result=response_obj if response_obj is not None else kwargs.get("exception"),
+            kwargs=build_kwargs,
+            result=build_result,
             start_time=start_time,
             end_time=end_time,
         )
@@ -2977,6 +3099,10 @@ def _handle_session_history_failure_event(
         # dispatched attempt. A missing observation drops it outright.
         # Keep the real attempt, including its failed or cancelled outcome.
         if record is None or record.get("_skip_session_history") is True:
+            if isinstance(kwargs, dict):
+                failure_metadata = _ensure_mutable_metadata(kwargs)
+                if isinstance(failure_metadata, dict):
+                    failure_metadata["source_status"] = "failure"
             generation = _pc16_failure_generation_record(
                 kwargs,
                 response_obj,
@@ -3116,10 +3242,17 @@ def _install_record_functions() -> None:
     # object if not already present (tests often patch host.verbose_logger).
     host_globals.setdefault("verbose_logger", verbose_logger)
     host_globals["_PC16_EXPLICIT_OUTCOMES"] = _PC16_EXPLICIT_OUTCOMES
+    host_globals["_PC16_UNSENT_OUTCOMES"] = _PC16_UNSENT_OUTCOMES
+    host_globals["_PC16_USAGE_METADATA_KEYS"] = _PC16_USAGE_METADATA_KEYS
     mod_globals = sys.modules[__name__].__dict__
     for name in (
         "_publish_alias_routing_quota_observations",
         "_pc16_failure_outcome",
+        "_pc16_metadata_from_kwargs",
+        "_pc16_text_marks_unsent",
+        "_pc16_failure_is_unsent",
+        "_pc16_metadata_without_usage",
+        "_pc16_kwargs_for_unsent_failure",
         "_pc16_failure_generation_record",
         *_RECORD_API_NAMES,
     ):
