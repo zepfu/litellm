@@ -19,22 +19,22 @@ aliases:
         route_family: codex_openrouter_completion_adapter
         priority: 150
 
+      - provider: alibaba_token_plan
+        model: alibaba_token_plan/deepseek-v4.1-flash-1214
+        route_family: codex_alibaba_token_plan_chat_completions_adapter
+        priority: 140
+        schedule:
+          start_time: "22:00:00"
+          end_time: "08:00:00"
+          utc_offset: "+08:00"
+
       - provider: zai_coding_plan
         model: zai_coding_plan/glm-5.3-flash
         route_family: codex_zai_coding_plan_chat_completions_adapter
-        priority: 140
+        priority: 130
         schedule:
           start_time: "14:00:00"
           end_time: "18:00:00"
           utc_offset: "+08:00"
           weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
           exclude: true
-
-      - provider: alibaba_token_plan
-        model: alibaba_token_plan/deepseek-v4.1-flash-1214
-        route_family: codex_alibaba_token_plan_chat_completions_adapter
-        priority: 130
-        schedule:
-          start_time: "22:00:00"
-          end_time: "08:00:00"
-          utc_offset: "+08:00"
