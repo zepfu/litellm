@@ -59,6 +59,16 @@ def _optional_text(value: str | None) -> str | None:
     return text or None
 
 
+def _filter_text(value: str | None, flag: str) -> str | None:
+    """Keep an omitted filter empty. A blank explicit filter must not broaden."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        raise SystemExit(f"--{flag} must not be blank")
+    return text
+
+
 def _scrub(text: str) -> str:
     redacted: list[str] = []
     for line in text.splitlines():
@@ -106,7 +116,7 @@ def build_report_parameters(
     limit: int = _DEFAULT_LIMIT,
     group_limit: int = _DEFAULT_GROUP_LIMIT,
     preset: str | None = None,
-    statement_timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
+    statement_timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Validate CLI bounds and return the jsonb payload. Does not query."""
     if preset is not None and preset not in _PRESETS:
@@ -122,13 +132,16 @@ def build_report_parameters(
         or group_limit > _MAX_GROUP_LIMIT
     ):
         raise SystemExit(f"--group-limit must be an integer from 1 to {_MAX_GROUP_LIMIT}")
-    if (
+    explicit_timeout = statement_timeout_seconds is not None
+    if explicit_timeout and (
         isinstance(statement_timeout_seconds, bool)
         or not isinstance(statement_timeout_seconds, int)
         or statement_timeout_seconds < 1
         or statement_timeout_seconds > _MAX_TIMEOUT_SECONDS
     ):
         raise SystemExit(f"--statement-timeout-seconds must be an integer from 1 to {_MAX_TIMEOUT_SECONDS}")
+    if not explicit_timeout:
+        statement_timeout_seconds = _DEFAULT_TIMEOUT_SECONDS
 
     since_value = _optional_text(since)
     until_value = _optional_text(until)
@@ -150,26 +163,23 @@ def build_report_parameters(
             raise SystemExit("--since must be earlier than --until")
         if until_dt - since_dt > _MAX_WINDOW:
             raise SystemExit("window must not exceed 31 days")
-        if (
-            until_dt - since_dt > _LONG_WINDOW
-            and statement_timeout_seconds == _DEFAULT_TIMEOUT_SECONDS
-        ):
+        if until_dt - since_dt > _LONG_WINDOW and not explicit_timeout:
             statement_timeout_seconds = _LONG_WINDOW_TIMEOUT_SECONDS
 
     return {
         "since": since_value,
         "until": until_value,
-        "environment": _optional_text(environment),
-        "provider": _optional_text(provider),
-        "model": _optional_text(model),
-        "endpoint": _optional_text(endpoint),
-        "alias": _optional_text(alias),
-        "account_scope": _optional_text(account_scope),
-        "revision": _optional_text(revision),
-        "workload": _optional_text(workload),
-        "phase": _optional_text(phase),
-        "session_id": _optional_text(session_id),
-        "attempt_id": _optional_text(attempt_id),
+        "environment": _filter_text(environment, "--environment"),
+        "provider": _filter_text(provider, "--provider"),
+        "model": _filter_text(model, "--model"),
+        "endpoint": _filter_text(endpoint, "--endpoint"),
+        "alias": _filter_text(alias, "--alias"),
+        "account_scope": _filter_text(account_scope, "--account-scope"),
+        "revision": _filter_text(revision, "--revision"),
+        "workload": _filter_text(workload, "--workload"),
+        "phase": _filter_text(phase, "--phase"),
+        "session_id": _filter_text(session_id, "--session-id"),
+        "attempt_id": _filter_text(attempt_id, "--attempt-id"),
         "details": bool(details),
         "limit": limit,
         "group_limit": group_limit,
@@ -230,6 +240,8 @@ def fetch_prompt_cache_report_text(
             "details",
             "limit",
             "group_limit",
+            "lookbehind_seconds",
+            "comparison_gap_seconds",
         )
     }
     payload = json.dumps(payload_values, sort_keys=True, separators=(",", ":"))
@@ -308,7 +320,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preset", choices=tuple(_PRESETS))
     parser.add_argument("--via-docker", required=True, help="Postgres container name, for example aawm-dev-postgresql.")
     parser.add_argument("--fixture-database", help="Throwaway database named pc16_report_fixture_*.")
-    parser.add_argument("--statement-timeout-seconds", type=int, default=_DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument("--statement-timeout-seconds", type=int, default=None)
     return parser
 
 

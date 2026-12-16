@@ -54,7 +54,20 @@ bounds AS (
             parsed.since_ts IS NOT NULL
             AND parsed.until_ts IS NOT NULL
             AND parsed.since_ts < parsed.until_ts
+            AND parsed.until_ts - parsed.since_ts <= interval '31 days'
             AND parsed.environment IS NOT NULL
+            AND parsed.lookbehind_seconds >= 0
+            AND parsed.lookbehind_seconds <= 31 * 86400
+            AND NOT EXISTS (
+                SELECT 1
+                FROM jsonb_each_text(parsed.raw) AS field(key, value)
+                WHERE field.key IN (
+                    'environment', 'provider', 'model', 'endpoint', 'alias',
+                    'account_scope', 'revision', 'workload', 'phase',
+                    'session_id', 'attempt_id'
+                )
+                  AND btrim(field.value) = ''
+            )
         ) AS ok
     FROM parsed
 ),
@@ -185,7 +198,34 @@ evidence_root AS (
              AND btrim(evidence_raw.raw_object->>'schema_version')::numeric = 1
             THEN evidence_raw.raw_object
             ELSE NULL
-        END AS evidence_root
+        END AS evidence_root,
+        CASE
+            WHEN jsonb_typeof(COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1') = 'object'
+             AND jsonb_typeof((COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1')->'attempts') = 'object'
+            THEN (
+                SELECT COUNT(*)
+                FROM jsonb_each((COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1')->'attempts') AS attempt(key, value)
+                WHERE jsonb_typeof(attempt.value) = 'object'
+            )
+            ELSE 0
+        END AS attempt_map_size,
+        CASE
+            WHEN jsonb_typeof(COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1') = 'object'
+             AND jsonb_typeof((COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1')->'attempts') = 'object'
+            THEN (
+                SELECT COUNT(*)
+                FROM jsonb_each((COALESCE(combined.metadata, '{}'::jsonb)->'pc16_cache_evidence_v1')->'attempts') AS attempt(key, value)
+                WHERE jsonb_typeof(attempt.value) = 'object'
+                  AND (
+                      jsonb_typeof(attempt.value->'started_at') = 'number'
+                      OR (
+                          jsonb_typeof(attempt.value->'started_at') = 'string'
+                          AND btrim(attempt.value->>'started_at') ~ '^[0-9]+(\.[0-9]+)?$'
+                      )
+                  )
+            )
+            ELSE 0
+        END AS attempts_with_clock
     FROM combined
     CROSS JOIN LATERAL (
         SELECT CASE
@@ -362,12 +402,62 @@ features AS (
             THEN (deduped.evidence->'cache_write'->>'count')::numeric
             ELSE NULL
         END AS write_count_native,
-        (
-            deduped.scan_role = 'window'
-            AND deduped.start_time IS NOT NULL
-            AND deduped.start_time > b.since_ts
-            AND deduped.start_time <= b.until_ts
-        ) AS in_window
+        CASE
+            WHEN jsonb_typeof(deduped.evidence->'started_at') = 'number'
+             AND (deduped.evidence->>'started_at')::numeric >= 0
+            THEN (deduped.evidence->>'started_at')::numeric
+            WHEN jsonb_typeof(deduped.evidence->'started_at') = 'string'
+             AND btrim(deduped.evidence->>'started_at') ~ '^[0-9]+(\.[0-9]+)?$'
+            THEN btrim(deduped.evidence->>'started_at')::numeric
+            ELSE NULL
+        END AS started_epoch,
+        CASE
+            WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'number'
+             AND (deduped.evidence->>'completed_at')::numeric >= 0
+            THEN (deduped.evidence->>'completed_at')::numeric
+            WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'string'
+             AND btrim(deduped.evidence->>'completed_at') ~ '^[0-9]+(\.[0-9]+)?$'
+            THEN btrim(deduped.evidence->>'completed_at')::numeric
+            ELSE NULL
+        END AS completed_epoch,
+        CASE
+            WHEN jsonb_typeof(deduped.evidence->'started_at') = 'number'
+              OR (
+                  jsonb_typeof(deduped.evidence->'started_at') = 'string'
+                  AND btrim(deduped.evidence->>'started_at') ~ '^[0-9]+(\.[0-9]+)?$'
+              )
+            THEN to_timestamp(
+                CASE
+                    WHEN jsonb_typeof(deduped.evidence->'started_at') = 'number'
+                    THEN (deduped.evidence->>'started_at')::numeric
+                    ELSE btrim(deduped.evidence->>'started_at')::numeric
+                END
+            )
+            WHEN deduped.evidence IS NULL THEN deduped.start_time
+            WHEN COALESCE(deduped.attempt_map_size, 0) > 1
+             AND COALESCE(deduped.attempts_with_clock, 0) > 0
+            THEN NULL
+            ELSE deduped.start_time
+        END AS dispatch_ts,
+        CASE
+            WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'number'
+              OR (
+                  jsonb_typeof(deduped.evidence->'completed_at') = 'string'
+                  AND btrim(deduped.evidence->>'completed_at') ~ '^[0-9]+(\.[0-9]+)?$'
+              )
+            THEN to_timestamp(
+                CASE
+                    WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'number'
+                    THEN (deduped.evidence->>'completed_at')::numeric
+                    ELSE btrim(deduped.evidence->>'completed_at')::numeric
+                END
+            )
+            WHEN deduped.evidence IS NULL THEN deduped.end_time
+            WHEN COALESCE(deduped.attempt_map_size, 0) > 1
+             AND COALESCE(deduped.attempts_with_clock, 0) > 0
+            THEN NULL
+            ELSE deduped.end_time
+        END AS complete_ts
     FROM deduped
     CROSS JOIN bounds AS b
 ),
@@ -395,8 +485,17 @@ classed AS (
             WHEN features.evidence->'account_scope'->>'status' = 'trustworthy'
              AND NULLIF(features.evidence->'account_scope'->>'scope_digest', '') IS NOT NULL
             THEN features.evidence->'account_scope'->>'scope_digest'
-            ELSE NULL
+            ELSE COALESCE(
+                NULLIF(features.metadata #>> '{codex_prompt_cache_v1,account_hash}', ''),
+                NULLIF(features.metadata #>> '{codex_prompt_cache_v1,attempts,1,account_hash}', '')
+            )
         END AS account_scope,
+        NULLIF(features.metadata #>> '{codex_prompt_cache_v1,predecessor,litellm_call_id}', '') AS codex_pred_call_id,
+        (
+            features.dispatch_ts IS NOT NULL
+            AND features.dispatch_ts > features.since_ts
+            AND features.dispatch_ts <= features.until_ts
+        ) AS in_window,
         COALESCE(
             NULLIF(features.evidence->>'deployed_revision', ''),
             NULLIF(features.litellm_fork_version, '')
@@ -498,14 +597,6 @@ classed AS (
                 NULLIF(features.metadata->>'terminal_outcome', '')
             ) = 'unsent'
             THEN 'unsent'
-            WHEN COALESCE(
-                NULLIF(features.evidence->>'dispatch_kind', ''),
-                NULLIF(features.metadata->>'dispatch_kind', '')
-            ) = 'retry' THEN 'retry'
-            WHEN COALESCE(
-                NULLIF(features.evidence->>'dispatch_kind', ''),
-                NULLIF(features.metadata->>'dispatch_kind', '')
-            ) = 'fallback' THEN 'fallback'
             WHEN features.cached_state = 'proxy_response_cache'
               OR features.evidence->>'native_state' = 'proxy_response_cache'
             THEN 'proxy'
@@ -515,15 +606,33 @@ classed AS (
               OR lower(COALESCE(features.metadata->'grok_prompt_cache_v1'->>'side_channel', '')) IN ('true', 't', '1')
               OR COALESCE(features.classification->'timing_only_side_channel', 'false'::jsonb) = 'true'::jsonb
             THEN 'timing_only'
-            WHEN lower(COALESCE(features.call_type, '')) ~ '^(embedding|image|rerank|moderation|transcription|speech|ocr|search|wait_accounting)($|_)'
+            WHEN lower(COALESCE(features.call_type, '')) ~ '^(a|async_)?(embedding|image|rerank|moderation|transcription|speech|ocr|search|wait_accounting)($|_)'
             THEN 'non_generation'
+            WHEN COALESCE(
+                NULLIF(features.evidence->>'terminal_outcome', ''),
+                NULLIF(features.metadata->>'terminal_outcome', '')
+            ) = 'incomplete'
+            THEN 'incomplete'
+            WHEN COALESCE(
+                NULLIF(features.evidence->>'dispatch_kind', ''),
+                NULLIF(features.metadata->>'dispatch_kind', '')
+            ) = 'retry' THEN 'retry'
+            WHEN COALESCE(
+                NULLIF(features.evidence->>'dispatch_kind', ''),
+                NULLIF(features.metadata->>'dispatch_kind', '')
+            ) = 'fallback' THEN 'fallback'
             WHEN COALESCE(
                 NULLIF(features.evidence->>'terminal_outcome', ''),
                 NULLIF(features.metadata->>'terminal_outcome', '')
             ) IN ('failed', 'cancelled', 'error')
               OR features.empty_completion_failure IS TRUE
             THEN 'failed'
-            WHEN features.end_time IS NULL
+            WHEN (
+                CASE
+                    WHEN COALESCE(features.attempt_map_size, 0) > 1 THEN features.complete_ts
+                    ELSE COALESCE(features.complete_ts, features.end_time)
+                END
+            ) IS NULL
              AND (
                 NULLIF(features.call_type, '') IS NOT NULL
                 OR NULLIF(features.evidence->>'attempt_id', '') IS NOT NULL
@@ -535,9 +644,30 @@ classed AS (
                 OR features.evidence IS NOT NULL
              )
             THEN 'incomplete'
-            WHEN features.end_time IS NULL THEN 'unconfirmed'
+            WHEN (
+                CASE
+                    WHEN COALESCE(features.attempt_map_size, 0) > 1 THEN features.complete_ts
+                    ELSE COALESCE(features.complete_ts, features.end_time)
+                END
+            ) IS NULL THEN 'unconfirmed'
             ELSE 'sent'
-        END AS attempt_class
+        END AS attempt_class,
+        CASE
+            WHEN features.evidence IS NULL THEN 'column'
+            WHEN features.cached_state IN ('unsupported', 'ineligible')
+              OR features.cached_presence IN ('unsupported', 'ineligible')
+            THEN NULL
+            WHEN (
+                features.cached_presence = 'present'
+                AND features.cached_count IS NOT NULL
+            ) OR features.cached_state = 'explicit_zero'
+            THEN 'native'
+            WHEN COALESCE(features.attempt_map_size, 0) <= 1
+             AND features.provider_cache_status = 'partial_cache_hit'
+             AND COALESCE(features.cache_read_input_tokens, 0) > 0
+            THEN 'column'
+            ELSE NULL
+        END AS token_source
     FROM features
 ),
 measured AS MATERIALIZED (
@@ -545,7 +675,7 @@ measured AS MATERIALIZED (
         classed.*,
         (
             classed.attempt_class IN ('sent', 'retry', 'fallback', 'failed')
-            AND classed.start_time IS NOT NULL
+            AND classed.dispatch_ts IS NOT NULL
         ) AS is_send,
         (classed.alias_name IS NULL AND NOT classed.codex_via_grok) AS direct_route,
         (classed.alias_name IS NOT NULL) AS aliased_route,
@@ -557,49 +687,45 @@ measured AS MATERIALIZED (
         CASE
             WHEN classed.attempt_class <> 'sent' THEN 'unmeasured'
             WHEN classed.cached_state IN ('cache_creation', 'proxy_response_cache') THEN 'ineligible'
-            WHEN (
-                COALESCE(classed.cached_count, 0) > 0
-                OR COALESCE(classed.cache_read_input_tokens, 0) > 0
-            ) THEN 'hit'
-            WHEN classed.evidence IS NOT NULL AND (
-                classed.cached_state IN ('unsupported', 'ineligible')
-                OR classed.cached_presence IN ('unsupported', 'ineligible')
-            ) THEN 'ineligible'
-            WHEN classed.provider_cache_status = 'partial_cache_hit'
-             AND COALESCE(classed.cache_read_input_tokens, 0) > 0
-            THEN 'hit'
-            WHEN classed.evidence IS NOT NULL
+            WHEN classed.cached_state IN ('unsupported', 'ineligible')
+              OR classed.cached_presence IN ('unsupported', 'ineligible')
+            THEN 'ineligible'
+            WHEN classed.token_source = 'native' AND classed.cached_count > 0 THEN 'hit'
+            WHEN classed.token_source = 'native'
              AND classed.cached_presence = 'present'
              AND classed.cached_state = 'explicit_zero'
              AND classed.cached_count = 0
             THEN 'miss'
-            WHEN classed.evidence IS NOT NULL THEN 'unknown'
-            WHEN classed.cache_read_input_tokens > 0 THEN 'hit'
-            WHEN classed.provider_cache_status IN ('unsupported', 'ineligible') THEN 'ineligible'
-            WHEN classed.provider_cache_status = 'miss'
+            WHEN classed.token_source = 'native' THEN 'unknown'
+            WHEN classed.token_source = 'column' AND classed.cache_read_input_tokens > 0 THEN 'hit'
+            WHEN classed.token_source = 'column'
+             AND classed.provider_cache_status IN ('unsupported', 'ineligible')
+            THEN 'ineligible'
+            WHEN classed.token_source = 'column'
+             AND classed.provider_cache_status = 'miss'
              AND classed.provider_cache_miss IS TRUE
              AND NULLIF(BTRIM(classed.provider_cache_miss_reason), '') IS NOT NULL
              AND classed.cache_read_input_tokens = 0
             THEN 'miss'
             ELSE 'unknown'
         END AS outcome,
-        CASE
-            WHEN classed.evidence IS NOT NULL
-            THEN classed.input_presence = 'present' AND classed.input_count_native IS NOT NULL
-            ELSE classed.input_tokens IS NOT NULL
-        END AS input_present,
-        CASE
-            WHEN classed.evidence IS NOT NULL THEN classed.input_count_native
-            ELSE classed.input_tokens::numeric
+        (
+            (classed.token_source = 'native' AND classed.input_count_native IS NOT NULL)
+            OR (classed.token_source = 'column' AND classed.input_tokens IS NOT NULL)
+        ) AS input_present,
+        CASE classed.token_source
+            WHEN 'native' THEN classed.input_count_native
+            WHEN 'column' THEN classed.input_tokens::numeric
+            ELSE NULL
         END AS input_count,
-        CASE
-            WHEN classed.evidence IS NOT NULL
-            THEN classed.cached_presence = 'present' AND classed.cached_count IS NOT NULL
-            ELSE classed.cache_read_input_tokens IS NOT NULL
-        END AS read_present,
-        CASE
-            WHEN classed.evidence IS NOT NULL THEN classed.cached_count
-            ELSE classed.cache_read_input_tokens::numeric
+        (
+            (classed.token_source = 'native' AND classed.cached_count IS NOT NULL)
+            OR (classed.token_source = 'column' AND classed.cache_read_input_tokens IS NOT NULL)
+        ) AS read_present,
+        CASE classed.token_source
+            WHEN 'native' THEN classed.cached_count
+            WHEN 'column' THEN classed.cache_read_input_tokens::numeric
+            ELSE NULL
         END AS read_count,
         CASE
             WHEN classed.evidence IS NOT NULL
@@ -658,7 +784,7 @@ send_lag AS (
     WINDOW attempt_order AS (
         PARTITION BY measured.session_id
         ORDER BY
-            measured.start_time,
+            measured.dispatch_ts,
             CASE
                 WHEN COALESCE(measured.evidence->>'attempt_ordinal', '') ~ '^[0-9]+$'
                 THEN (measured.evidence->>'attempt_ordinal')::integer
@@ -684,7 +810,8 @@ pred_keys AS (
         measured.session_id,
         measured.attempt_id,
         measured.start_time,
-        measured.end_time,
+        measured.complete_ts AS end_time,
+        measured.dispatch_ts,
         measured.is_compact_summary,
         measured.provider_name,
         measured.model_name,
@@ -698,6 +825,7 @@ pred_keys AS (
         measured.write_present,
         measured.call_id
     FROM measured
+    WHERE measured.is_send
 ),
 producer_ranked AS (
     SELECT
@@ -730,63 +858,111 @@ producer_ranked AS (
      AND pred.attempt_id = current_row.wanted_pred
      AND pred.attempt_id IS DISTINCT FROM current_row.attempt_id
 ),
+codex_ranked AS (
+    SELECT
+        current_row.id AS current_id,
+        current_row.attempt_id AS current_attempt_id,
+        pred.id AS pred_row_id,
+        pred.end_time AS pred_end,
+        COALESCE(pred.is_compact_summary, FALSE) AS pred_compact,
+        pred.provider_name AS pred_provider,
+        pred.model_name AS pred_model,
+        pred.endpoint_name AS pred_endpoint,
+        pred.account_scope AS pred_account,
+        pred.input_count AS pred_input_count,
+        pred.input_present AS pred_input_present,
+        pred.read_count AS pred_read_count,
+        pred.read_present AS pred_read_present,
+        pred.write_count AS pred_write_count,
+        pred.write_present AS pred_write_present,
+        pred.call_id AS pred_call_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY current_row.id, current_row.attempt_id
+            ORDER BY pred.dispatch_ts, pred.id
+        ) AS pred_rank
+    FROM with_lag AS current_row
+    JOIN pred_keys AS pred
+      ON current_row.evidence IS NULL
+     AND current_row.codex_pred_call_id IS NOT NULL
+     AND pred.call_id = current_row.codex_pred_call_id
+     AND pred.account_scope IS NOT NULL
+     AND pred.account_scope = current_row.account_scope
+     AND pred.provider_name IS NOT DISTINCT FROM current_row.provider_name
+     AND pred.model_name IS NOT DISTINCT FROM current_row.model_name
+     AND pred.endpoint_name IS NOT DISTINCT FROM current_row.endpoint_name
+     AND pred.id IS DISTINCT FROM current_row.id
+),
 linked AS (
     SELECT
         current_row.*,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_row_id
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_row_id
             ELSE hist.id
         END AS pred_row_id,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_end
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_end
             ELSE hist.end_time
         END AS pred_end,
         CASE
             WHEN current_row.link_mode = 'producer' THEN COALESCE(producer_ranked.pred_compact, FALSE)
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN COALESCE(codex_ranked.pred_compact, FALSE)
             ELSE COALESCE(hist.is_compact_summary, FALSE)
         END AS pred_compact,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_provider
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_provider
             ELSE hist.provider_name
         END AS pred_provider,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_model
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_model
             ELSE hist.model_name
         END AS pred_model,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_endpoint
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_endpoint
             ELSE hist.endpoint_name
         END AS pred_endpoint,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_account
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_account
             ELSE hist.account_scope
         END AS pred_account,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_input_count
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_input_count
             ELSE hist.input_count
         END AS pred_input_count,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_input_present
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_input_present
             ELSE hist.input_present
         END AS pred_input_present,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_read_count
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_read_count
             ELSE hist.read_count
         END AS pred_read_count,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_read_present
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_read_present
             ELSE hist.read_present
         END AS pred_read_present,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_write_count
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_write_count
             ELSE hist.write_count
         END AS pred_write_count,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_write_present
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_write_present
             ELSE hist.write_present
         END AS pred_write_present,
         CASE
             WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_call_id
+            WHEN codex_ranked.pred_row_id IS NOT NULL THEN codex_ranked.pred_call_id
             ELSE hist.call_id
         END AS pred_call_id,
         scanned_floor.first_start AS session_first_start,
@@ -798,6 +974,10 @@ linked AS (
       ON producer_ranked.current_id = current_row.id
      AND producer_ranked.current_attempt_id IS NOT DISTINCT FROM current_row.attempt_id
      AND producer_ranked.pred_rank = 1
+    LEFT JOIN codex_ranked
+      ON codex_ranked.current_id = current_row.id
+     AND codex_ranked.current_attempt_id IS NOT DISTINCT FROM current_row.attempt_id
+     AND codex_ranked.pred_rank = 1
     LEFT JOIN pred_keys AS hist
       ON current_row.link_mode = 'historical'
      AND current_row.prior_send_id IS NOT NULL
@@ -812,11 +992,32 @@ evaluated AS (
             AND linked.provider_name IS NOT DISTINCT FROM linked.pred_provider
             AND linked.model_name IS NOT DISTINCT FROM linked.pred_model
             AND linked.endpoint_name IS NOT DISTINCT FROM linked.pred_endpoint
-            AND linked.account_scope IS NOT DISTINCT FROM linked.pred_account
-        ) AS identity_match,
+            AND linked.account_scope IS NOT NULL
+            AND linked.account_scope = linked.pred_account
+            AND (
+                linked.link_mode = 'producer'
+                OR (
+                    linked.codex_pred_call_id IS NOT NULL
+                    AND linked.pred_call_id = linked.codex_pred_call_id
+                )
+            )
+        ) AS project_predecessor,
+        (
+            linked.pred_row_id IS NOT NULL
+            AND (
+                linked.provider_name IS DISTINCT FROM linked.pred_provider
+                OR linked.model_name IS DISTINCT FROM linked.pred_model
+                OR linked.endpoint_name IS DISTINCT FROM linked.pred_endpoint
+                OR (
+                    linked.account_scope IS NOT NULL
+                    AND linked.pred_account IS NOT NULL
+                    AND linked.account_scope <> linked.pred_account
+                )
+            )
+        ) AS identity_switched,
         CASE
-            WHEN linked.pred_end IS NOT NULL AND linked.start_time IS NOT NULL
-            THEN EXTRACT(EPOCH FROM (linked.start_time - linked.pred_end))
+            WHEN linked.pred_end IS NOT NULL AND linked.dispatch_ts IS NOT NULL
+            THEN EXTRACT(EPOCH FROM (linked.dispatch_ts - linked.pred_end))
             ELSE NULL
         END AS gap_seconds
     FROM linked
@@ -825,25 +1026,33 @@ phased AS (
     SELECT
         evaluated.*,
         (
-            evaluated.comp_reason = 'scope_mismatch'
-            OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
-        ) IS TRUE AS scope_break,
+            evaluated.comp_reason IS DISTINCT FROM 'identity_unavailable'
+            AND (
+                COALESCE(evaluated.comp_reason = 'scope_mismatch', FALSE)
+                OR COALESCE(evaluated.identity_switched, FALSE)
+            )
+        ) AS scope_break,
         CASE
             WHEN evaluated.is_compact_summary IS TRUE THEN 'compaction'
             WHEN evaluated.pred_row_id IS NOT NULL
-             AND (evaluated.pred_end IS NULL OR evaluated.pred_end > evaluated.start_time)
+             AND (evaluated.pred_end IS NULL OR evaluated.pred_end > evaluated.dispatch_ts)
             THEN 'overlap'
             WHEN evaluated.pred_compact IS TRUE THEN 'post_compaction'
             WHEN evaluated.comp_reason = 'identity_unavailable' THEN 'unknown'
             WHEN evaluated.comp_reason = 'scope_mismatch'
-              OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
+              OR evaluated.identity_switched
             THEN 'unknown'
             WHEN evaluated.producer_phase IS NOT NULL THEN evaluated.producer_phase
+            WHEN (
+                evaluated.wanted_pred IS NOT NULL
+                OR evaluated.codex_pred_call_id IS NOT NULL
+            ) AND evaluated.pred_row_id IS NULL
+            THEN 'unknown'
             WHEN evaluated.comp_reason = 'first_request'
               OR (
                   evaluated.pred_row_id IS NULL
                   AND evaluated.session_first_start IS NOT NULL
-                  AND evaluated.start_time = evaluated.session_first_start
+                  AND evaluated.dispatch_ts = evaluated.session_first_start
                   AND NOT evaluated.session_has_older
               )
             THEN 'cold'
@@ -851,20 +1060,26 @@ phased AS (
             WHEN evaluated.gap_seconds > evaluated.comparison_gap_seconds THEN 'cold'
             WHEN evaluated.gap_seconds >= 0
              AND evaluated.gap_seconds <= evaluated.comparison_gap_seconds
-             AND evaluated.identity_match
+             AND NOT evaluated.identity_switched
+             AND (evaluated.evidence IS NULL OR evaluated.project_predecessor)
             THEN 'warm'
             ELSE 'unknown'
         END AS phase,
         CASE
             WHEN evaluated.comp_reason = 'identity_unavailable' THEN 'unknown'
             WHEN evaluated.comp_reason = 'scope_mismatch'
-              OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
+              OR evaluated.identity_switched
+            THEN 'unknown'
+            WHEN (
+                evaluated.wanted_pred IS NOT NULL
+                OR evaluated.codex_pred_call_id IS NOT NULL
+            ) AND evaluated.pred_row_id IS NULL
             THEN 'unknown'
             WHEN evaluated.comp_reason = 'first_request'
               OR (
                   evaluated.pred_row_id IS NULL
                   AND evaluated.session_first_start IS NOT NULL
-                  AND evaluated.start_time = evaluated.session_first_start
+                  AND evaluated.dispatch_ts = evaluated.session_first_start
                   AND NOT evaluated.session_has_older
               )
             THEN 'new'
@@ -872,7 +1087,8 @@ phased AS (
             WHEN evaluated.gap_seconds > evaluated.comparison_gap_seconds THEN 'idle'
             WHEN evaluated.gap_seconds >= 0
              AND evaluated.gap_seconds <= evaluated.comparison_gap_seconds
-             AND evaluated.identity_match
+             AND NOT evaluated.identity_switched
+             AND (evaluated.evidence IS NULL OR evaluated.project_predecessor)
             THEN 'continuing'
             ELSE 'unknown'
         END AS history_kind
@@ -882,13 +1098,13 @@ sequenced AS (
     SELECT
         bounded.*,
         CASE
+            WHEN bounded.phase IS DISTINCT FROM 'warm' OR NOT bounded.is_send THEN FALSE
             WHEN bounded.explicit_ff IS NOT NULL THEN bounded.explicit_ff
-            WHEN NOT bounded.is_send OR bounded.phase NOT IN ('warm', 'post_compaction') THEN FALSE
             ELSE ROW_NUMBER() OVER (
-                PARTITION BY bounded.session_id, bounded.boundary_n, bounded.is_send, (
-                    bounded.phase IN ('warm', 'post_compaction')
+                PARTITION BY bounded.session_id, bounded.boundary_n, (
+                    bounded.phase = 'warm' AND bounded.is_send
                 )
-                ORDER BY bounded.start_time, bounded.id
+                ORDER BY bounded.dispatch_ts, bounded.id
             ) = 1
         END AS first_followup
     FROM (
@@ -1290,11 +1506,61 @@ SELECT jsonb_build_object(
                     'group_ref', miss_rows.group_ref,
                     'call_id', miss_rows.call_id,
                     'attempt_id', NULLIF(miss_rows.attempt_id, ''),
-                    'predecessor_call_id', miss_rows.pred_call_id,
+                    'predecessor_call_id', CASE
+                        WHEN miss_rows.project_predecessor THEN miss_rows.pred_call_id
+                        ELSE NULL
+                    END,
                     'session_id', miss_rows.session_id,
                     'gap_seconds', CASE
-                        WHEN miss_rows.gap_seconds IS NULL THEN 'null'::jsonb
+                        WHEN NOT miss_rows.project_predecessor OR miss_rows.gap_seconds IS NULL THEN 'null'::jsonb
                         ELSE to_jsonb(trim_scale(round(miss_rows.gap_seconds, 6)))
+                    END,
+                    'token_source', miss_rows.token_source,
+                    'comparison_reason', CASE
+                        WHEN miss_rows.comp_reason IN (
+                            'scope_mismatch', 'compaction_boundary', 'retention_expired',
+                            'identity_unavailable', 'retry', 'fallback', 'parallel_branch',
+                            'first_request', 'comparison_exceeded_bound', 'missing_baseline',
+                            'diagnostic_failure'
+                        ) THEN miss_rows.comp_reason
+                        ELSE 'unknown'
+                    END,
+                    'observed_difference', CASE
+                        WHEN miss_rows.comparison->>'observed_difference' IN (
+                            'identity_changed', 'prefix_changed', 'tool_or_key_changed',
+                            'settings_changed', 'changed', 'new', 'removed', 'unchanged', 'identical'
+                        ) THEN miss_rows.comparison->>'observed_difference'
+                        WHEN EXISTS (
+                            SELECT 1
+                            FROM jsonb_each_text(
+                                CASE
+                                    WHEN jsonb_typeof(miss_rows.comparison->'fields') = 'object'
+                                    THEN miss_rows.comparison->'fields'
+                                    ELSE '{}'::jsonb
+                                END
+                            ) AS field(key, value)
+                            WHERE field.value = 'removed'
+                        ) THEN 'removed'
+                        WHEN EXISTS (
+                            SELECT 1
+                            FROM jsonb_each_text(
+                                CASE
+                                    WHEN jsonb_typeof(miss_rows.comparison->'fields') = 'object'
+                                    THEN miss_rows.comparison->'fields'
+                                    ELSE '{}'::jsonb
+                                END
+                            ) AS field(key, value)
+                            WHERE field.value IN ('changed', 'new')
+                        ) THEN 'changed'
+                        ELSE 'unknown'
+                    END,
+                    'attributed_cause', CASE
+                        WHEN NULLIF(BTRIM(miss_rows.comparison->>'provider_reported_cause'), '') IN (
+                            'identity_changed', 'prefix_changed', 'tool_or_key_changed',
+                            'settings_changed', 'changed', 'new', 'removed',
+                            'compaction_boundary', 'retention_expired', 'scope_mismatch'
+                        ) THEN NULLIF(BTRIM(miss_rows.comparison->>'provider_reported_cause'), '')
+                        ELSE 'unknown'
                     END,
                     'outcome', miss_rows.outcome,
                     'miss_reason', CASE
@@ -1321,15 +1587,18 @@ SELECT jsonb_build_object(
                     ),
                     'predecessor', jsonb_build_object(
                         'input_tokens', CASE
-                            WHEN miss_rows.pred_input_present THEN to_jsonb(trim_scale(miss_rows.pred_input_count))
+                            WHEN miss_rows.project_predecessor AND miss_rows.pred_input_present
+                            THEN to_jsonb(trim_scale(miss_rows.pred_input_count))
                             ELSE 'null'::jsonb
                         END,
                         'cached_tokens', CASE
-                            WHEN miss_rows.pred_read_present THEN to_jsonb(trim_scale(miss_rows.pred_read_count))
+                            WHEN miss_rows.project_predecessor AND miss_rows.pred_read_present
+                            THEN to_jsonb(trim_scale(miss_rows.pred_read_count))
                             ELSE 'null'::jsonb
                         END,
                         'write_tokens', CASE
-                            WHEN miss_rows.pred_write_present THEN to_jsonb(trim_scale(miss_rows.pred_write_count))
+                            WHEN miss_rows.project_predecessor AND miss_rows.pred_write_present
+                            THEN to_jsonb(trim_scale(miss_rows.pred_write_count))
                             ELSE 'null'::jsonb
                         END
                     ),
@@ -1361,9 +1630,12 @@ SELECT jsonb_build_object(
                         'codex_via_grok', miss_rows.codex_via_grok
                     ),
                     'timing', jsonb_build_object(
-                        'start_time', to_char(miss_rows.start_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                        'start_time', CASE
+                            WHEN miss_rows.dispatch_ts IS NULL THEN NULL
+                            ELSE to_char(miss_rows.dispatch_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                        END,
                         'predecessor_end_time', CASE
-                            WHEN miss_rows.pred_end IS NULL THEN NULL
+                            WHEN NOT miss_rows.project_predecessor OR miss_rows.pred_end IS NULL THEN NULL
                             ELSE to_char(miss_rows.pred_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
                         END
                     ),

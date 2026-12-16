@@ -567,11 +567,14 @@ or to UTC now when `--until` is omitted, and is rejected together with
 `--since`. The script rejects naive times, a `since` greater than or equal
 to `until`, and a window longer than 31 days. The statement timeout defaults
 to 15 seconds. A window longer than 48 hours, including preset `7d`, uses 45
-seconds when the caller left the default unchanged. An explicit
-`--statement-timeout-seconds` is kept. The maximum is 60 seconds. The timeout
-is set on a `READ ONLY` transaction. Dashboard Shell uses the same 15-second
-and 45-second limits for those windows. No new index is required. Missing
-required bounds match no rows and set `coverage.completeness` to `gapped`.
+seconds only when `--statement-timeout-seconds` is omitted. An explicit value,
+including 15, 14, or 16, is kept. The maximum is 60 seconds. The timeout is
+set on a `READ ONLY` transaction. Dashboard Shell uses the same omitted-default
+pair, 15 seconds through 48 hours and 45 seconds after that, and it keeps an
+explicit timeout. No new index is required. The SQL also rejects a window
+longer than 31 days, a lookbehind outside 0 to 31 days, and a blank explicit
+filter such as `session_id`. Those requests match no rows and set
+`coverage.completeness` to `gapped`. Missing required bounds do the same.
 
 The verified Thoth command carries no credentials:
 
@@ -605,16 +608,20 @@ retries, failures, proxy, timing-only, non-generation, and unsent rows are
 not baselines.
 
 An explicit zero is a miss: presence `present` and count `0` is a confirmed
-miss. A positive native cached-read count, or a positive
-`cache_read_input_tokens` column, is a hit. That includes
-`provider_cache_status` `partial_cache_hit` when the read count is positive,
-even if `provider_cache_miss` is true. Cache creation and a proxy response
-cache are not provider reads. `unsupported` or `ineligible` is ineligible. A
-default `0` without native evidence is `unknown`, not a miss. So is
-`missing`, `invalid`, `unknown`, `error`, or a historical `0` without a miss
-reason. A historical miss also requires `provider_cache_status` `miss`,
-`provider_cache_miss` true, a non-empty miss reason, and
-`cache_read_input_tokens` `0`.
+miss. A native cached-read count on the attempt wins over the shared row
+column, including when that column is a larger positive `GREATEST` merge. A
+positive `cache_read_input_tokens` column is a hit only when it is
+attributable to this send: a historical row, or one attempt whose native
+cached read is missing and whose `provider_cache_status` is
+`partial_cache_hit`. That partial hit stays a hit when `provider_cache_miss`
+is true. Input and cached totals for a row use that same source. Cache
+creation and a proxy response cache are not provider reads. `unsupported` or
+`ineligible` is ineligible and ignores the shared column. A default `0`
+without native evidence is `unknown`, not a miss. So is `missing`, `invalid`,
+`unknown`, `error`, or a historical `0` without a miss reason. On a row with
+several attempts, a missing native count stays unknown. A historical miss
+also requires `provider_cache_status` `miss`, `provider_cache_miss` true, a
+non-empty miss reason, and `cache_read_input_tokens` `0`.
 
 `hit_rate` and `token_reuse` are fractions in `0..1`, or null. Both are
 taken from totals over the measured population, where measured is hits plus
@@ -626,19 +633,27 @@ denominator is `0` or any measured row lacks a present count.
 `history_kind` is separate from phase. It is `new`, `idle`, `continuing`, or
 `unknown`. The report uses `comparison.predecessor_attempt_id` only when
 availability is `available` and the reason is not `scope_mismatch`,
-`identity_unavailable`, `retry`, `fallback`, or `parallel_branch`. Otherwise
-it does not invent a cross-session link. A historical row may use only the
-prior deduplicated send in the same `session_id`. `history_kind` `new` and
-phase `cold` apply when `comparison.reason` is `first_request`, or when this
-row's `start_time` is the earliest non-null `start_time` for that session and
-environment. A missing lookbehind predecessor is `unknown`, not `new`.
-`history_kind` `idle` and phase `cold` apply when the gap is greater than
-`comparison_gap_seconds`. Phase `warm` and `history_kind` `continuing` apply
-when the gap is in `[0, comparison_gap_seconds]` and provider, model,
-endpoint, and the trustworthy account digest match. A provider, model,
-endpoint, or account change is phase `unknown`, `history_kind` `unknown`,
-and `scope_break` true. A producer `phase` still wins over the computed
-phase.
+`identity_unavailable`, `retry`, `fallback`, or `parallel_branch`. The
+predecessor itself must be a counted send. A non-send link does not supply
+ids, counts, or phase. Otherwise it does not invent a cross-session link. A
+historical row may estimate phase from the prior deduplicated send in the
+same `session_id`. That estimate stays weaker: it does not copy predecessor
+ids, times, or counters unless provider, model, endpoint, and a non-null
+account all match and the link is the producer predecessor or the trusted
+`metadata.codex_prompt_cache_v1` predecessor. A null account is not a match
+and is not by itself a scope break. A known predecessor that does not match
+is `unknown`, not `new`. `history_kind` `new` and phase `cold` apply when
+`comparison.reason` is `first_request`, or when this dispatch is the earliest
+non-null dispatch for that session and environment. A missing lookbehind
+predecessor is `unknown`, not `new`. `history_kind` `idle` and phase `cold`
+apply when the gap is greater than `comparison_gap_seconds`. Phase `warm`
+and `history_kind` `continuing` apply when the gap is in
+`[0, comparison_gap_seconds]` and the route did not switch. A provider,
+model, endpoint, or two differing non-null accounts make phase `unknown`,
+`history_kind` `unknown`, and `scope_break` true. `identity_unavailable`
+forces phase and history `unknown` and `scope_break` false. A producer
+`phase` still wins over the computed phase. `first_followup` is true only
+for the first warm send. `post_compaction` is false.
 
 Dedup keeps each dispatched attempt. The key is `attempt_id` when present.
 Otherwise it is `logical_call_id`, `attempt_ordinal`, and `dispatch_kind`
@@ -658,8 +673,10 @@ with no comparison is unobserved, not zero changes.
 
 `summary` is the full population: `attempts`, `measured`, `hits`, `misses`,
 `unknown`, `ineligible`, `groups_total`, `groups_returned`, `details_total`,
-`details_returned`, and the same prefix fields. `groups` and `details` are
-still limited. A null `start_time` inside the `created_at` window is a gap
+`details_returned`, `conflict_attempts`, and the same prefix fields.
+`conflict_attempts` counts attempts whose stored `conflicts` entry is true.
+It is not an extra send. `groups` and `details` are still limited. A null
+`start_time` inside the `created_at` window is a gap
 count only: `{"kind":"null_start_time","count":N}`. Gap objects do not carry
 call or session identifiers. The count respects `environment` and
 `session_id`. Other filters do not attach identifiers from rows outside the
@@ -668,10 +685,14 @@ filter.
 Details appear only when requested, include misses only, and stay within
 `limit`. They are privacy-safe and omit raw content. A detail may carry
 `group_ref`, `call_id`, `attempt_id`, `predecessor_call_id`, `session_id`,
-`gap_seconds`, `outcome`, `miss_reason`, current and predecessor token
-counts, `first_divergence_index`, `settings_changed` key names, route,
-timing, and `evidence_limits`. It never includes raw messages, tool schemas,
-cache keys, or credentials.
+`gap_seconds`, `outcome`, `miss_reason`, `token_source`, current and
+predecessor token counts, `first_divergence_index`, `settings_changed` key
+names, route, timing, and `evidence_limits`. Predecessor ids, timing, and
+counters are present only for a trusted link. Each detail also carries
+`comparison_reason`, `observed_difference`, and `attributed_cause`. Those
+three are closed tokens or the literal `unknown`. `removed` is an observed
+difference. Free text is not copied. A detail never includes raw messages,
+tool schemas, cache keys, or credentials.
 
 Every group and every detail carries the same `group_ref` when they share a
 group. `coverage.group_reference` names the algorithm
@@ -682,15 +703,22 @@ scope, and revision are inside the digest, so a detail joins its group by
 separately. The digest has no session id, prompt, or credential. Match the
 emitted value. Another JSON encoder is not the same digest.
 
-`incomplete` is a known dispatch with a null `end_time`. `unconfirmed` is a
-null `end_time` without a call type, attempt id, dispatch kind, terminal
+`incomplete` is `terminal_outcome` `incomplete`, including when `end_time`
+is set, or a known dispatch whose own completion time is null. `unconfirmed`
+is a null completion without a call type, attempt id, dispatch kind, terminal
 outcome, cache status, or producer object. Neither is a counted send or a
 predecessor. `failed` is `terminal_outcome` `failed`, `cancelled`, or
 `error`, or `empty_completion_failure`. A missing `end_time` alone is not a
-failure. Counted sends are `sent`, `retry`, `fallback`, and `failed` with a
-non-null `start_time`. `proxy`, `timing_only`, `non_generation`, `unsent`,
-`incomplete`, and `unconfirmed` stay visible in their own groups and stay
-out of `counted_sends` and predecessor chains. A normal 24h or 48h group
+failure. `proxy`, `timing_only`, and `non_generation` are classified before
+`retry` and `fallback`. Non-generation includes `embedding`, `aembedding`,
+`arerank`, and the other async non-generation call types. Counted sends are
+`sent`, `retry`, `fallback`, and `failed` with a verifiable dispatch time.
+An attempt uses `started_at` and `completed_at` as UTC epoch seconds when
+those numbers are present. A flat legacy row uses the row times. A row of
+several attempts does not borrow another attempt's clock or usage. `proxy`,
+`timing_only`, `non_generation`, `unsent`, `incomplete`, and `unconfirmed`
+stay visible in their own groups and stay out of `counted_sends` and
+predecessor chains. A normal 24h or 48h group
 page is intended to fit in the default `group_limit`. A 7d page may
 truncate; `summary` and `groups_total` remain the coverage figures.
 `completeness` is `truncated` when either the group page or the detail page
@@ -700,7 +728,7 @@ The following object is a synthetic example. It is not live data. Its
 `group_ref` is a 32-hex shape placeholder, not the MD5 of that object.
 
 ```json
-{"schema_version":1,"since":"2026-12-15T00:00:00Z","until":"2026-12-16T00:00:00Z","environment":"litellm-alpha","groups":[{"group_ref":"00000000000000000000000000000000","provider":"openai","model":"gpt-5.4","endpoint":"responses","workload":"ordinary","workload_source":"trusted_launch","phase":"warm","first_followup":true,"history_kind":"continuing","history_confidence":"high","history_reason":null,"attempt_class":"sent","baseline":true,"scope_break":false,"route":{"paid":null,"free":false,"direct":true,"aliased":false,"codex_via_grok":false},"alias":null,"account_scope":"digest_example","revision":"05cb8c45d7561ad1b4ce1490b371310b55bed0f8","estimate_quality":"producer","attempts":4,"measured":3,"hits":2,"misses":1,"unknown":1,"ineligible":0,"input_tokens":3000,"cached_tokens":1800,"write_tokens":0,"uncached_input_tokens":1200,"hit_rate":0.666667,"hit_rate_numerator":2,"hit_rate_denominator":3,"token_reuse":0.6,"token_reuse_numerator":1800,"token_reuse_denominator":3000,"prefix_change_measured":2,"unexplained_prefix_changes":1,"latency_ms":null,"latency_samples":null,"estimated_cost_usd":null,"observed_cost_usd":null,"price_basis":null}],"summary":{"attempts":4,"measured":3,"hits":2,"misses":1,"unknown":1,"ineligible":0,"groups_total":1,"groups_returned":1,"details_total":1,"details_returned":1,"prefix_change_measured":2,"unexplained_prefix_changes":1},"details":[{"group_ref":"00000000000000000000000000000000","call_id":"attempt-2","attempt_id":"attempt-2","predecessor_call_id":"attempt-1","session_id":"sess-1","gap_seconds":4.2,"outcome":"miss","miss_reason":"explicit_zero","current":{"input_tokens":1000,"cached_tokens":0,"write_tokens":0},"predecessor":{"input_tokens":900,"cached_tokens":800,"write_tokens":0},"first_divergence_index":12,"settings_changed":["tools"],"route":{"paid":null,"free":false,"direct":true,"aliased":false,"codex_via_grok":false},"timing":{"start_time":"2026-12-15T12:00:04Z","predecessor_end_time":"2026-12-15T12:00:00Z"},"evidence_limits":["no_raw_content","no_credentials","no_arbitrary_sql"]}],"coverage":{"completeness":"complete","truncation":{"groups":false,"details":false},"gaps":[],"comparison_gap_seconds":600,"comparison_gap_is_provider_ttl":false,"lookbehind_seconds":1800,"estimate_quality":"producer","producer_field_source":"metadata.pc16_cache_evidence_v1","group_reference":{"algorithm":"md5-postgresql-jsonb-text-v1","join":"group_ref","fields":["account_scope","alias","aliased","attempt_class","baseline","codex_via_grok","direct","endpoint","estimate_quality","first_followup","free","history_confidence","history_kind","history_reason","model","paid","phase","provider","revision","scope_break","workload","workload_source"]},"scanned_in_window":4,"counted_sends":4,"predecessor_context_rows":1,"ordinary_baseline_workloads":["ordinary"],"excluded_from_ordinary_baseline":["validation","synthetic","unknown","inferred","retry","fallback","failed","incomplete","unconfirmed","proxy","timing_only","non_generation","unsent"]}}
+{"schema_version":1,"since":"2026-12-15T00:00:00Z","until":"2026-12-16T00:00:00Z","environment":"litellm-alpha","groups":[{"group_ref":"00000000000000000000000000000000","provider":"openai","model":"gpt-5.4","endpoint":"responses","workload":"ordinary","workload_source":"trusted_launch","phase":"warm","first_followup":true,"history_kind":"continuing","history_confidence":"high","history_reason":null,"attempt_class":"sent","baseline":true,"scope_break":false,"route":{"paid":null,"free":false,"direct":true,"aliased":false,"codex_via_grok":false},"alias":null,"account_scope":"digest_example","revision":"05cb8c45d7561ad1b4ce1490b371310b55bed0f8","estimate_quality":"producer","attempts":4,"measured":3,"hits":2,"misses":1,"unknown":1,"ineligible":0,"input_tokens":3000,"cached_tokens":1800,"write_tokens":0,"uncached_input_tokens":1200,"hit_rate":0.666667,"hit_rate_numerator":2,"hit_rate_denominator":3,"token_reuse":0.6,"token_reuse_numerator":1800,"token_reuse_denominator":3000,"prefix_change_measured":2,"unexplained_prefix_changes":1,"latency_ms":null,"latency_samples":null,"estimated_cost_usd":null,"observed_cost_usd":null,"price_basis":null}],"summary":{"attempts":4,"measured":3,"hits":2,"misses":1,"unknown":1,"ineligible":0,"groups_total":1,"groups_returned":1,"details_total":1,"details_returned":1,"prefix_change_measured":2,"unexplained_prefix_changes":1,"conflict_attempts":0},"details":[{"group_ref":"00000000000000000000000000000000","call_id":"attempt-2","attempt_id":"attempt-2","predecessor_call_id":"attempt-1","session_id":"sess-1","gap_seconds":4.2,"outcome":"miss","miss_reason":"explicit_zero","current":{"input_tokens":1000,"cached_tokens":0,"write_tokens":0},"predecessor":{"input_tokens":900,"cached_tokens":800,"write_tokens":0},"first_divergence_index":12,"settings_changed":["tools"],"route":{"paid":null,"free":false,"direct":true,"aliased":false,"codex_via_grok":false},"timing":{"start_time":"2026-12-15T12:00:04Z","predecessor_end_time":"2026-12-15T12:00:00Z"},"token_source":"native","comparison_reason":"unknown","observed_difference":"removed","attributed_cause":"unknown","evidence_limits":["no_raw_content","no_credentials","no_arbitrary_sql"]}],"coverage":{"completeness":"complete","truncation":{"groups":false,"details":false},"gaps":[],"comparison_gap_seconds":600,"comparison_gap_is_provider_ttl":false,"lookbehind_seconds":1800,"estimate_quality":"producer","producer_field_source":"metadata.pc16_cache_evidence_v1","group_reference":{"algorithm":"md5-postgresql-jsonb-text-v1","join":"group_ref","fields":["account_scope","alias","aliased","attempt_class","baseline","codex_via_grok","direct","endpoint","estimate_quality","first_followup","free","history_confidence","history_kind","history_reason","model","paid","phase","provider","revision","scope_break","workload","workload_source"]},"scanned_in_window":4,"counted_sends":4,"predecessor_context_rows":1,"ordinary_baseline_workloads":["ordinary"],"excluded_from_ordinary_baseline":["validation","synthetic","unknown","inferred","retry","fallback","failed","incomplete","unconfirmed","proxy","timing_only","non_generation","unsent"]}}
 ```
 
 ## Runtime / Client Identity Backfill

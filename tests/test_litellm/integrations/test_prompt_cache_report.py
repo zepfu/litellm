@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -474,6 +475,29 @@ def test_cli_rejects_bad_bounds_without_querying() -> None:
         statement_timeout_seconds=20,
     )
     assert explicit["statement_timeout_seconds"] == 20
+    explicit_15 = build_report_parameters(
+        since="2026-12-09T17:00:00Z",
+        until="2026-12-16T17:00:00Z",
+        environment=ENV,
+        statement_timeout_seconds=15,
+    )
+    assert explicit_15["statement_timeout_seconds"] == 15
+    explicit_14 = build_report_parameters(
+        since="2026-12-09T17:00:00Z",
+        until="2026-12-16T17:00:00Z",
+        environment=ENV,
+        statement_timeout_seconds=14,
+    )
+    assert explicit_14["statement_timeout_seconds"] == 14
+    explicit_16 = build_report_parameters(
+        since="2026-12-09T17:00:00Z",
+        until="2026-12-16T17:00:00Z",
+        environment=ENV,
+        statement_timeout_seconds=16,
+    )
+    assert explicit_16["statement_timeout_seconds"] == 16
+    with pytest.raises(SystemExit, match="--session-id"):
+        build_report_parameters(since=SINCE, until=UNTIL, environment=ENV, session_id="  ")
     with pytest.raises(SystemExit, match="aawm_tristore"):
         main(
             [
@@ -1317,7 +1341,7 @@ def test_partial_cache_hit_with_positive_reads_is_a_hit(database: str) -> None:
         provider="xai",
         model="grok-4",
         cached_read=_count("missing"),
-        input_count=_count("positive", 200),
+        input_count=_count("positive", 999),
     )
     _insert(
         database,
@@ -1345,6 +1369,11 @@ def test_partial_cache_hit_with_positive_reads_is_a_hit(database: str) -> None:
     assert group["hits"] == 1
     assert group["misses"] == 0
     assert group["unknown"] == 0
+    assert group["input_tokens"] == 200
+    assert group["cached_tokens"] == 128
+    assert group["token_reuse_numerator"] == 128
+    assert group["token_reuse_denominator"] == 200
+    assert group["token_reuse"] == 0.64
 
 
 def test_upsert_attempt_object_counts_each_dispatch_once(database: str) -> None:
@@ -1462,7 +1491,12 @@ def test_non_sends_stay_out_of_counted_sends_and_predecessor_chains(database: st
     assert _group(report, attempt_class="non_generation")["attempts"] == 1
     assert report["summary"]["attempts"] == 4
     detail = next(item for item in report["details"] if item["call_id"] == "send-2")
-    assert detail["predecessor_call_id"] == "send-1"
+    assert detail["predecessor_call_id"] is None
+    assert detail["predecessor"] == {"input_tokens": None, "cached_tokens": None, "write_tokens": None}
+    assert detail["timing"]["predecessor_end_time"] is None
+    assert detail["comparison_reason"] == "unknown"
+    assert detail["observed_difference"] == "unknown"
+    assert detail["attributed_cause"] == "unknown"
 
 
 def test_identity_unavailable_is_a_gap_not_a_scope_break(database: str) -> None:
@@ -1670,5 +1704,227 @@ def test_missing_end_time_is_unconfirmed_or_incomplete_not_a_send(database: str)
     assert _group(report, attempt_class="sent")["attempts"] == 1
     assert report["coverage"]["counted_sends"] == 2
     detail = next(item for item in report["details"] if item["call_id"] == "later-miss")
-    assert detail["predecessor_call_id"] == "failed-open"
+    assert detail["predecessor_call_id"] is None
     assert detail["group_ref"] == _group(report, attempt_class="sent")["group_ref"]
+
+
+def test_native_explicit_zero_is_not_overridden_by_the_row_column(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="native-zero",
+        cached_read=_count("explicit_zero"),
+        input_count=_count("positive", 10),
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "native-zero",
+                "native",
+                "2026-12-15T18:00:00Z",
+                input_tokens=10,
+                cache_read_input_tokens=50,
+                metadata={"pc16_cache_evidence_v1": evidence},
+            )
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    group = _group(report, attempt_class="sent")
+    assert group["hits"] == 0
+    assert group["misses"] == 1
+    assert group["cached_tokens"] == 0
+    assert group["input_tokens"] == 10
+    detail = report["details"][0]
+    assert detail["token_source"] == "native"
+    assert detail["current"]["cached_tokens"] == 0
+    assert detail["current"]["input_tokens"] == 10
+
+
+def test_terminal_incomplete_and_nonsend_precede_retry(database: str) -> None:
+    proxy = _evidence(attempt_id="proxy-retry", cached_read=_count("proxy_response_cache"))
+    proxy["dispatch_kind"] = "retry"
+    _insert(
+        database,
+        [
+            _row(
+                "still-open",
+                "class-order",
+                "2026-12-15T18:10:00Z",
+                metadata={"terminal_outcome": "incomplete", "dispatch_kind": "retry"},
+            ),
+            _row(
+                "proxy-retry",
+                "class-order",
+                "2026-12-15T18:11:00Z",
+                metadata={"pc16_cache_evidence_v1": proxy},
+            ),
+            _row(
+                "embed-async",
+                "class-order",
+                "2026-12-15T18:12:00Z",
+                call_type="aembedding",
+            ),
+            _row(
+                "rerank-async",
+                "class-order",
+                "2026-12-15T18:13:00Z",
+                call_type="arerank",
+            ),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert _group(report, attempt_class="incomplete")["attempts"] == 1
+    assert _group(report, attempt_class="proxy")["attempts"] == 1
+    nongen = [group for group in report["groups"] if group["attempt_class"] == "non_generation"]
+    assert sum(group["attempts"] for group in nongen) == 2
+    assert report["coverage"]["counted_sends"] == 0
+    assert not any(group["attempt_class"] == "retry" for group in report["groups"])
+
+
+def test_attempt_dispatch_time_splits_one_row_across_the_window(database: str) -> None:
+    inside = int(datetime(2026, 12, 15, 12, tzinfo=UTC).timestamp())
+    before = int(datetime(2026, 12, 14, 23, tzinfo=UTC).timestamp())
+    early = _evidence(attempt_id="early-dispatch", cached_read=_count("positive", 4))
+    late = _evidence(attempt_id="late-dispatch", cached_read=_count("positive", 4))
+    early["started_at"] = before
+    early["completed_at"] = before + 1
+    late["started_at"] = inside
+    late["completed_at"] = inside + 1
+    early_snapshot = {key: value for key, value in early.items() if key not in {"attempts", "conflicts"}}
+    late_snapshot = {key: value for key, value in late.items() if key not in {"attempts", "conflicts"}}
+    stored = {
+        **late,
+        "attempts": {
+            "early-dispatch": early_snapshot,
+            "late-dispatch": late_snapshot,
+        },
+    }
+    _insert(
+        database,
+        [
+            _row(
+                "split-row",
+                "dispatch",
+                "2026-12-15T12:00:00Z",
+                input_tokens=4,
+                cache_read_input_tokens=4,
+                metadata={"pc16_cache_evidence_v1": stored},
+            )
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert report["summary"]["attempts"] == 1
+    assert report["summary"]["hits"] == 1
+
+
+def test_post_compaction_is_not_first_followup(database: str) -> None:
+    _insert(
+        database,
+        [
+            _row("compacted", "compact", "2026-12-15T19:00:00Z", is_compact_summary=True),
+            _row("after-compact", "compact", "2026-12-15T19:00:10Z"),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    follow = _group(report, phase="post_compaction")
+    assert follow["first_followup"] is False
+    assert follow["attempts"] == 1
+
+
+def test_untrusted_predecessor_does_not_leak_and_codex_link_can(database: str) -> None:
+    proxy = _evidence(attempt_id="proxy-pred", cached_read=_count("proxy_response_cache"), phase=None)
+    sent = _evidence(
+        attempt_id="after-proxy",
+        cached_read=_count("explicit_zero"),
+        phase=None,
+        comparison={
+            "availability": "available",
+            "reason": None,
+            "predecessor_attempt_id": "proxy-pred",
+            "fields": {"tools": "removed"},
+            "observed_difference": "free text that must not be copied",
+            "provider_reported_cause": "this is raw prompt text " + RAW_PROMPT,
+        },
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "proxy-pred",
+                "leak",
+                "2026-12-15T19:20:00Z",
+                metadata={"pc16_cache_evidence_v1": proxy},
+            ),
+            _row(
+                "after-proxy",
+                "leak",
+                "2026-12-15T19:20:10Z",
+                metadata={"pc16_cache_evidence_v1": sent},
+            ),
+            _row(
+                "codex-prior",
+                "codex",
+                "2026-12-15T19:30:00Z",
+                input_tokens=9,
+                cache_read_input_tokens=1,
+                metadata={
+                    "codex_prompt_cache_v1": {
+                        "account_hash": "a" * 32,
+                        "attempts": {"1": {"account_hash": "a" * 32, "litellm_call_id": "codex-prior"}},
+                    }
+                },
+            ),
+            _row(
+                "codex-next",
+                "codex",
+                "2026-12-15T19:30:20Z",
+                input_tokens=9,
+                cache_read_input_tokens=0,
+                provider_cache_status="miss",
+                provider_cache_miss=True,
+                provider_cache_miss_reason="ttl_expired",
+                metadata={
+                    "codex_prompt_cache_v1": {
+                        "account_hash": "a" * 32,
+                        "predecessor": {"litellm_call_id": "codex-prior", "ordinal": 1},
+                        "attempts": {"1": {"account_hash": "a" * 32, "litellm_call_id": "codex-next"}},
+                    }
+                },
+            ),
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    leaked = next(item for item in report["details"] if item["call_id"] == "after-proxy")
+    assert leaked["predecessor_call_id"] is None
+    assert leaked["predecessor"]["cached_tokens"] is None
+    assert leaked["timing"]["predecessor_end_time"] is None
+    assert leaked["observed_difference"] == "removed"
+    assert leaked["attributed_cause"] == "unknown"
+    assert RAW_PROMPT not in json.dumps(leaked)
+    assert _group(report, provider="openai", history_kind="unknown", attempt_class="sent")["attempts"] >= 1
+    trusted = next(item for item in report["details"] if item["call_id"] == "codex-next")
+    assert trusted["predecessor_call_id"] == "codex-prior"
+    assert trusted["predecessor"]["input_tokens"] == 9
+
+
+def test_sql_rejects_blank_filters_and_unbounded_windows(database: str) -> None:
+    _insert(database, [_row("visible", "broad", "2026-12-15T21:00:00Z", input_tokens=3, cache_read_input_tokens=1)])
+    payload = build_report_parameters(since=SINCE, until=UNTIL, environment=ENV)
+    payload["session_id"] = " "
+    blank = fetch_prompt_cache_report(payload, container=CONTAINER, database=database)
+    assert blank["coverage"]["completeness"] == "gapped"
+    assert blank["summary"]["attempts"] == 0
+    wide = build_report_parameters(since=SINCE, until=UNTIL, environment=ENV)
+    wide["since"] = "2026-10-01T00:00:00Z"
+    wide_report = fetch_prompt_cache_report(wide, container=CONTAINER, database=database)
+    assert wide_report["coverage"]["completeness"] == "gapped"
+    assert wide_report["summary"]["attempts"] == 0
+    long_look = build_report_parameters(since=SINCE, until=UNTIL, environment=ENV)
+    long_look["lookbehind_seconds"] = 40 * 86400
+    look_report = fetch_prompt_cache_report(long_look, container=CONTAINER, database=database)
+    assert look_report["coverage"]["completeness"] == "gapped"
+    assert look_report["summary"]["attempts"] == 0
