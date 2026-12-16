@@ -502,12 +502,12 @@ replacement takes effect on the next Kimi request for every consumer.
 
 The `expert` alias first references `expert-other` (priority 110), then falls
 back to OpenAI/Codex `gpt-6.3-astra` (`codex_responses`, priority 0,
-`reasoning_effort: low`). `expert-other` orders scheduled Alibaba Token Plan
-`alibaba_token_plan/qwen4-max-preview` (priority 110, `22:00-08:00 UTC+8`,
-available until November 25, 2026 at 02:00 UTC), then
+`reasoning_effort: high`). `expert-other` orders Alibaba Token Plan
 `alibaba_token_plan/qwen3.8-max` (priority 100, `22:00-08:00 UTC+8`) and
-native xAI/OIDC `xai/grok-4.7` (priority 0). It does not include managed
-xAI/OAuth, Cursor Grok, or Anthropic candidates.
+native xAI/OIDC `xai/grok-4.7` (priority 0). The alpha override places stable
+`alibaba_token_plan/qwen4-max` (`reasoning_effort: max`) first at priority 110
+for the same `22:00-08:00 UTC+8` window. `expert-other` does not include
+managed xAI/OAuth, Cursor Grok, or Anthropic candidates.
 
 ## Maintained `auto-review` aliases
 

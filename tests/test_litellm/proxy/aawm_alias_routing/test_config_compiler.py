@@ -99,8 +99,9 @@ def test_should_prioritize_qwen4_only_in_alpha_overrides(tmp_path: Path) -> None
 
     original_expert = canonical.aliases["expert-other"].candidates
     expert_candidates = alpha.aliases["expert-other"].candidates
-    assert isinstance(expert_candidates[0], AliasReference)
-    assert expert_candidates[0].alias_name == "qwen4-preview-expiry"
+    assert isinstance(expert_candidates[0], RoutingCandidate)
+    assert expert_candidates[0].model == "alibaba_token_plan/qwen4-max"
+    assert expert_candidates[0].reasoning_effort == "max"
     assert expert_candidates[0].priority == 110
     assert expert_candidates[0].schedule is not None
     assert expert_candidates[0].schedule.kind == "daily"
@@ -108,15 +109,6 @@ def test_should_prioritize_qwen4_only_in_alpha_overrides(tmp_path: Path) -> None
     assert expert_candidates[0].schedule.end_time == dt.time(8, 0)
     assert expert_candidates[0].schedule.utc_offset == dt.timedelta(hours=8)
     assert expert_candidates[1:] == original_expert
-
-    preview_reference = alpha.aliases["qwen4-preview-expiry"].candidates[0]
-    assert isinstance(preview_reference, RoutingCandidate)
-    assert preview_reference.model == "alibaba_token_plan/qwen4-max-preview"
-    assert preview_reference.priority == 110
-    assert preview_reference.reasoning_effort == "max"
-    assert preview_reference.schedule is not None
-    assert preview_reference.schedule.start == preview_start
-    assert preview_reference.schedule.end == preview_end
 
     assert alpha.aliases["expert"].candidates == canonical.aliases["expert"].candidates
     assert alpha.aliases["sota"].dispatch == canonical.aliases["sota"].dispatch
@@ -147,17 +139,16 @@ def test_should_expire_alpha_qwen4_preview_at_provider_cutoff(tmp_path: Path) ->
     expert = "expert-other"
     ordinary_night = ["alibaba_token_plan/qwen3.8-max", "xai/grok-4.7"]
     last_night_end = dt.datetime(2026, 11, 25, tzinfo=dt.timezone.utc)
+    stable_night = [stable, *ordinary_night]
+    window_start = dt.datetime(2026, 11, 11, 14, tzinfo=dt.timezone.utc)
+    assert selected_models(expert, window_start) == stable_night
     assert selected_models(
         expert, last_night_end - dt.timedelta(microseconds=1)
-    ) == [preview, *ordinary_night]
+    ) == stable_night
     assert selected_models(expert, last_night_end) == ["xai/grok-4.7"]
-    assert selected_models(expert, preview_expiry) == ["xai/grok-4.7"]
     assert selected_models(
-        expert, dt.datetime(2026, 11, 11, 14, tzinfo=dt.timezone.utc)
-    ) == [preview, *ordinary_night]
-    assert selected_models(
-        expert, dt.datetime(2026, 11, 25, 14, tzinfo=dt.timezone.utc)
-    ) == ordinary_night
+        expert, dt.datetime(2026, 11, 25, 1, tzinfo=dt.timezone.utc)
+    ) == ["xai/grok-4.7"]
 
 
 def test_compile_produces_snapshot_with_epoch_hash_version() -> None:
