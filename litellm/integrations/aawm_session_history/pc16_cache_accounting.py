@@ -2516,6 +2516,19 @@ def server_sealed_attempts_are_unsent(attempts: Any) -> bool:
     return bool(marks) and all(marks)
 
 
+def server_sealed_attempts_have_native_usage(attempts: Any) -> bool:
+    """True when a server-sealed attempt carries provider token counts."""
+
+    if not isinstance(attempts, Mapping):
+        return False
+    for entry in attempts.values():
+        if not isinstance(entry, Mapping) or entry.get("_pc16_attempt_token") is not _PC16_ATTEMPT_TOKEN:
+            continue
+        if _sealed_native_usage(entry) is not None:
+            return True
+    return False
+
+
 def _nested_attempt_mappings(item: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     found = [item]
     for key in ("metadata", "litellm_metadata"):
@@ -2654,8 +2667,14 @@ def _match_sealed_attempt(
         if id(sealed) in used:
             continue
         ordinal = spec.get("attempt_ordinal")
-        if isinstance(ordinal, int) and ordinal == sealed.get("attempt_ordinal"):
-            return sealed
+        if not isinstance(ordinal, int) or ordinal != sealed.get("attempt_ordinal"):
+            continue
+        spec_call = _clean_text(spec.get("litellm_call_id"))
+        sealed_call = _clean_text(sealed.get("litellm_call_id"))
+        # Same ordinal on a different call is not this sealed attempt.
+        if spec_call is not None and sealed_call is not None and spec_call != sealed_call:
+            continue
+        return sealed
     spec_call = _clean_text(spec.get("litellm_call_id"))
     if spec_call is None:
         return None
@@ -2699,10 +2718,38 @@ def _bind_sealed_identity(
     return bound
 
 
+def _capped_previous_matches_seals(
+    previous: list[dict[str, Any]],
+    sealed: list[dict[str, Any]],
+) -> bool:
+    """True when a full router tail names sealed calls. A shorter caller list does not."""
+
+    if len(previous) < _ROUTER_PREVIOUS_MODEL_CAP:
+        return False
+    sealed_calls: set[str] = set()
+    for spec in sealed:
+        call_id = _clean_text(spec.get("litellm_call_id"))
+        if call_id is not None:
+            sealed_calls.add(call_id)
+    if not sealed_calls:
+        return False
+    for spec in previous:
+        call_id = _clean_text(spec.get("litellm_call_id"))
+        if call_id is None or call_id not in sealed_calls:
+            return False
+    return True
+
+
 def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
     sealed = _codex_attempt_specs(metadata)
     previous = _previous_model_specs(metadata, kwargs)
-    if previous:
+    if not previous:
+        return sealed
+    if not sealed:
+        return previous
+    # A capped router tail may bind onto the seals it still names. Any other
+    # caller previous_models list must not replace sealed ordinals or usage.
+    if _capped_previous_matches_seals(previous, sealed):
         return _bind_sealed_identity(previous, sealed)
     return sealed
 
@@ -2730,39 +2777,76 @@ def _sealed_same_call_success(
     return found[0] if found else None
 
 
-def _retarget_same_call_retry(
-    identity: dict[str, Any],
-    specs: list[dict[str, Any]],
-    call: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Bind a success callback to the sealed retry. Do not mint another send."""
+_SAME_CALL_SEALED_OUTCOMES = frozenset({"failed", "cancelled", "incomplete", "unsent"})
 
-    current_call = _clean_text(call.get("litellm_call_id"))
-    if current_call is None:
-        return identity
-    if identity.get("terminal_outcome") in {"completed", "incomplete"}:
-        sealed_success = _sealed_same_call_success(specs, current_call)
-        if sealed_success is not None:
-            updated = dict(identity)
-            updated["logical_call_id"] = _clean_text(identity.get("logical_call_id")) or current_call
-            updated["dispatch_kind"] = sealed_success.get("dispatch_kind")
-            updated["attempt_ordinal"] = sealed_success.get("attempt_ordinal")
-            if sealed_success.get("attempt_id"):
-                updated["attempt_id"] = sealed_success.get("attempt_id")
-            outcome = sealed_success.get("terminal_outcome")
-            if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
-                updated["terminal_outcome"] = outcome
-            return updated
-    same = [
+
+def _with_sealed_target(
+    identity: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    logical: str,
+) -> dict[str, Any]:
+    """Copy one sealed attempt's kind, ordinal, id, and outcome onto the callback."""
+
+    updated = dict(identity)
+    updated["logical_call_id"] = logical
+    kind = spec.get("dispatch_kind")
+    if kind in _DISPATCH_KINDS:
+        updated["dispatch_kind"] = kind
+    ordinal = spec.get("attempt_ordinal")
+    if isinstance(ordinal, int):
+        updated["attempt_ordinal"] = ordinal
+    if spec.get("attempt_id"):
+        updated["attempt_id"] = spec.get("attempt_id")
+    outcome = spec.get("terminal_outcome")
+    if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
+        updated["terminal_outcome"] = outcome
+    return updated
+
+
+def _same_call_specs(
+    specs: list[dict[str, Any]],
+    current_call: str,
+    outcomes: frozenset[str],
+) -> list[dict[str, Any]]:
+    return [
         spec
         for spec in specs
-        if _clean_text(spec.get("litellm_call_id")) == current_call
-        and spec.get("native_usage") is not None
-        and spec.get("terminal_outcome") in {"failed", "cancelled"}
+        if _clean_text(spec.get("litellm_call_id")) == current_call and spec.get("terminal_outcome") in outcomes
     ]
-    if not same:
-        return identity
-    logical = _clean_text(identity.get("logical_call_id")) or current_call
+
+
+def _match_same_call_sealed(
+    identity: Mapping[str, Any],
+    specs: list[dict[str, Any]],
+    current_call: str,
+) -> dict[str, Any] | None:
+    """The sealed failed, cancelled, incomplete, or unsent attempt this callback is."""
+
+    candidates = _same_call_specs(specs, current_call, _SAME_CALL_SEALED_OUTCOMES)
+    if not candidates:
+        return None
+    attempt_id = _clean_text(identity.get("attempt_id"))
+    if attempt_id is not None:
+        for spec in candidates:
+            if _clean_text(spec.get("attempt_id")) == attempt_id:
+                return spec
+    ordinal = identity.get("attempt_ordinal")
+    if isinstance(ordinal, int):
+        for spec in candidates:
+            if spec.get("attempt_ordinal") == ordinal:
+                return spec
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _mint_retry_ordinal(
+    identity: Mapping[str, Any],
+    specs: list[dict[str, Any]],
+    logical: str,
+) -> dict[str, Any]:
+    """A later dispatch. Primary usage is not required for the new ordinal to exist."""
+
     taken = {_clean_text(spec.get("attempt_id")) for spec in specs}
     taken.discard(None)
     updated = dict(identity)
@@ -2777,6 +2861,64 @@ def _retarget_same_call_retry(
     updated["attempt_ordinal"] = ordinal
     updated["attempt_id"] = f"{logical}:retry:{ordinal}"
     return updated
+
+
+def _retarget_same_call_retry(
+    identity: dict[str, Any],
+    specs: list[dict[str, Any]],
+    call: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind this callback to the sealed attempt before inventing another send."""
+
+    current_call = _clean_text(call.get("litellm_call_id"))
+    if current_call is None:
+        return identity
+    logical = _clean_text(identity.get("logical_call_id")) or current_call
+    if identity.get("terminal_outcome") in {"completed", "incomplete"}:
+        sealed_success = _sealed_same_call_success(specs, current_call)
+        if sealed_success is not None:
+            return _with_sealed_target(identity, sealed_success, logical)
+    taken = {_clean_text(spec.get("attempt_id")) for spec in specs}
+    taken.discard(None)
+    if identity.get("dispatch_kind") == "retry" and _clean_text(identity.get("attempt_id")) not in taken:
+        updated = dict(identity)
+        updated["logical_call_id"] = logical
+        return updated
+    # A failed, cancelled, or incomplete seal is this dispatch. Do not mint max+1.
+    if identity.get("terminal_outcome") != "completed":
+        matched = _match_same_call_sealed(identity, specs, current_call)
+        if matched is not None:
+            return _with_sealed_target(identity, matched, logical)
+    prior_failures = _same_call_specs(specs, current_call, frozenset({"failed", "cancelled"}))
+    if identity.get("terminal_outcome") == "completed" and prior_failures:
+        return _mint_retry_ordinal(identity, specs, logical)
+    return identity
+
+
+def _usage_for_matched_seal(
+    identity: dict[str, Any],
+    matched_spec: Mapping[str, Any] | None,
+    usage: Any,
+) -> Any:
+    """Keep the sealed outcome and native counts for this same dispatch."""
+
+    if not isinstance(matched_spec, Mapping):
+        return usage
+    outcome = matched_spec.get("terminal_outcome")
+    if outcome == "unsent":
+        identity["terminal_outcome"] = "unsent"
+        identity["dispatch_kind"] = "reservation"
+    elif outcome in {"failed", "cancelled", "incomplete"}:
+        identity["terminal_outcome"] = outcome
+        kind = matched_spec.get("dispatch_kind")
+        if kind in _DISPATCH_KINDS:
+            identity["dispatch_kind"] = kind
+    else:
+        return usage
+    sealed_usage = matched_spec.get("native_usage")
+    if sealed_usage is not None:
+        return sealed_usage
+    return usage
 
 
 def _attempt_snapshot(evidence: Mapping[str, Any]) -> dict[str, Any]:
@@ -2915,9 +3057,7 @@ def attach_pc16_generation_evidence(
         sealed_specs = _prior_dispatches(metadata, call)
         identity = _retarget_same_call_retry(identity, sealed_specs, call)
         matched_spec = _matched_sealed_spec(sealed_specs, identity, call)
-        if matched_spec is not None and matched_spec.get("terminal_outcome") == "unsent":
-            identity["terminal_outcome"] = "unsent"
-            identity["dispatch_kind"] = "reservation"
+        usage = _usage_for_matched_seal(identity, matched_spec, usage)
         _assign_attempt_clocks(identity, matched_spec, call)
         if usage is None and isinstance(matched_spec, Mapping) and matched_spec.get("native_usage"):
             usage = matched_spec.get("native_usage")

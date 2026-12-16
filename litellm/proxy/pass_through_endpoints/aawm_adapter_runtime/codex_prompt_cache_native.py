@@ -608,12 +608,14 @@ def publish_prompt_cache_attempts(
         if not attempts:
             return
         namespace = metadata.get(CODEX_PROMPT_CACHE_METADATA_KEY)
-        if not isinstance(namespace, dict):
-            namespace = {
-                **logical_namespace,
-                "attempts": {},
-            }
-            metadata[CODEX_PROMPT_CACHE_METADATA_KEY] = namespace
+        client_attempts = namespace.get("attempts") if isinstance(namespace, dict) else None
+        # Client logical_request_id, canonical_session_id, and other namespace
+        # fields must not replace the server logical scope or its retry bindings.
+        namespace = {
+            **logical_namespace,
+            "attempts": client_attempts if isinstance(client_attempts, dict) else {},
+        }
+        metadata[CODEX_PROMPT_CACHE_METADATA_KEY] = namespace
         existing_attempts = namespace.get("attempts")
         if not isinstance(existing_attempts, dict):
             existing_attempts = {}

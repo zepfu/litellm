@@ -3053,25 +3053,61 @@ def _pc16_text_marks_unsent(value: Any) -> bool:
     return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
 
 
+def _pc16_positive_token(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _pc16_usage_has_provider_tokens(usage: Any) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    for key in ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens"):
+        if _pc16_positive_token(usage.get(key)):
+            return True
+    for key in ("prompt_tokens_details", "input_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict) and _pc16_positive_token(details.get("cached_tokens")):
+            return True
+    return False
+
+
+def _pc16_callback_has_native_usage(kwargs: Any, response_obj: Any) -> bool:
+    """Provider usage on the callback. A metadata outcome flag is not usage."""
+
+    if isinstance(response_obj, dict) and _pc16_usage_has_provider_tokens(response_obj.get("usage")):
+        return True
+    if not isinstance(kwargs, dict):
+        return False
+    standard = kwargs.get("standard_logging_object")
+    if isinstance(standard, dict):
+        for key in ("response", "output"):
+            nested = standard.get(key)
+            if isinstance(nested, dict) and _pc16_usage_has_provider_tokens(nested.get("usage")):
+                return True
+    metadata = _pc16_metadata_from_kwargs(kwargs)
+    if _pc16_usage_has_provider_tokens(metadata.get("usage_object")):
+        return True
+    return any(
+        _pc16_positive_token(metadata.get(key))
+        for key in (
+            "usage_input_tokens",
+            "usage_output_tokens",
+            "usage_total_tokens",
+            "usage_cache_read_input_tokens",
+        )
+    )
+
+
 def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
     """True when the call was not dispatched, so it must not be billed."""
 
     metadata = _pc16_metadata_from_kwargs(kwargs)
-    for key in (
-        "terminal_outcome",
-        "pc16_terminal_outcome",
-        "dispatch_state",
-        "attempt_state",
-        "state",
-    ):
-        if metadata.get(key) in _PC16_UNSENT_OUTCOMES:
-            return True
     namespace = metadata.get("codex_prompt_cache_v1")
     attempts = namespace.get("attempts") if isinstance(namespace, dict) else None
-    # Rebound onto the identity module, so this helper is imported here rather
-    # than as a free name. Unsigned caller attempts are not an unsent signal.
+    # Rebound onto the identity module, so these helpers are imported here
+    # rather than as free names. Unsigned caller attempts are not an unsent signal.
     from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
         server_sealed_attempts_are_unsent,
+        server_sealed_attempts_have_native_usage,
     )
 
     if server_sealed_attempts_are_unsent(attempts):
@@ -3086,7 +3122,22 @@ def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
         # Missing attempted_provider_call is not unsent. Only an explicit False.
         if getattr(item, "attempted_provider_call", None) is False:
             return True
-    return any(_pc16_text_marks_unsent(item) for item in candidates)
+    if any(_pc16_text_marks_unsent(item) for item in candidates):
+        return True
+    # Caller terminal_outcome=unsent must not erase provider usage. A seal or
+    # the callback that already returned tokens stays billed.
+    if server_sealed_attempts_have_native_usage(attempts) or _pc16_callback_has_native_usage(kwargs, response_obj):
+        return False
+    for key in (
+        "terminal_outcome",
+        "pc16_terminal_outcome",
+        "dispatch_state",
+        "attempt_state",
+        "state",
+    ):
+        if metadata.get(key) in _PC16_UNSENT_OUTCOMES:
+            return True
+    return False
 
 
 def _pc16_metadata_without_usage(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -3352,6 +3403,9 @@ def _install_record_functions() -> None:
         "_pc16_failure_outcome",
         "_pc16_metadata_from_kwargs",
         "_pc16_text_marks_unsent",
+        "_pc16_positive_token",
+        "_pc16_usage_has_provider_tokens",
+        "_pc16_callback_has_native_usage",
         "_pc16_failure_is_unsent",
         "_pc16_metadata_without_usage",
         "_pc16_kwargs_for_unsent_failure",

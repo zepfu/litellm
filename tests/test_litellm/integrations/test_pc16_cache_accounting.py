@@ -1675,6 +1675,254 @@ def test_preflight_false_is_unsent_and_a_missing_flag_is_not() -> None:
     assert text_unsent.get("response_cost_usd") in (None, 0, 0.0)
 
 
+def _native_provider_usage(prompt_tokens: int, cached_tokens: int, completion_tokens: int = 0) -> dict:
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": cached_tokens,
+            "cached_tokens_field_present": True,
+        },
+    }
+
+
+def _publish_native_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    logical: str,
+    call_id: str,
+    outcome: str,
+) -> dict:
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
+    )
+
+    transport = _isolated_codex_transport(monkeypatch, logical)
+    request = Request({"type": "http", "method": "POST", "path": "/x"})
+    transport["attempts"][1] = _seal_context(history_litellm_call_id=call_id)
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=1,
+            terminal_outcome=outcome,
+            projection=_usage_projection(native, 40, 4, "2026-12-16T00:00:12Z"),
+        )
+        is not None
+    )
+    metadata = {
+        "session_id": f"session-{call_id}",
+        "codex_prompt_cache_v1": {
+            "version": 1,
+            "logical_request_id": "from-client",
+            "canonical_session_id": "from-client",
+            "environment": "from-client",
+            "followup_started_at_utc": "from-client",
+            "predecessor": {"litellm_call_id": "from-client", "ordinal": 9},
+            "attempts": {
+                "1": {
+                    "ordinal": 1,
+                    "litellm_call_id": "from-client",
+                    "terminal_outcome": "completed",
+                    "attempt_id": "from-client",
+                }
+            },
+        },
+    }
+    native.publish_prompt_cache_attempts(request=request, metadata=metadata, litellm_call_id=call_id)
+    return metadata
+
+
+def _native_failure_record(metadata: dict, call_id: str, *, cost: float = 0.002):
+    from litellm.integrations import aawm_agent_identity as identity
+
+    usage = _native_provider_usage(40, 4)
+    metadata["usage_input_tokens"] = 40
+    metadata["usage_output_tokens"] = 0
+    metadata["usage_total_tokens"] = 40
+    metadata["response_cost"] = cost
+    kwargs = {
+        "litellm_call_id": call_id,
+        "custom_llm_provider": "openai",
+        "model": "gpt-6-luna",
+        "response_cost": cost,
+        "exception": RuntimeError("upstream failed"),
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {
+            "metadata": {},
+            "request_tags": [],
+            "response_cost": cost,
+            "response": {"usage": usage},
+        },
+    }
+    return identity._pc16_failure_generation_record(
+        kwargs,
+        {"usage": usage},
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+
+
+def test_one_native_failure_stays_one_attempt_on_the_server_logical_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logical = "verified-logical"
+    call_id = "call-native-fail"
+    metadata = _publish_native_failure(
+        monkeypatch,
+        logical=logical,
+        call_id=call_id,
+        outcome="failed",
+    )
+    namespace = metadata["codex_prompt_cache_v1"]
+    assert namespace["logical_request_id"] == logical
+    assert namespace["canonical_session_id"] == "0196c8c1-1111-7ccc-a1a1-000000000001"
+    assert namespace["environment"] == "dev"
+    assert namespace["predecessor"] is None
+    assert namespace["attempts"]["1"]["litellm_call_id"] == call_id
+    assert namespace["attempts"]["1"]["input_tokens"]["value"] == 40
+    assert namespace["attempts"]["1"]["cached_tokens"]["value"] == 4
+
+    record = _native_failure_record(metadata, call_id)
+    assert record is not None
+    assert record["input_tokens"] == 40
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    attempts = evidence["attempts"]
+    assert evidence["logical_call_id"] == logical
+    assert set(attempts) == {call_id}
+    attempt = attempts[call_id]
+    assert attempt["attempt_ordinal"] == 1
+    assert attempt["terminal_outcome"] == "failed"
+    assert attempt["dispatch_kind"] == "primary"
+    assert attempt["input"]["count"] == 40
+    assert attempt["cached_read"]["count"] == 4
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "incomplete"])
+def test_sealed_terminal_is_not_rewritten_as_a_failed_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    call_id = f"call-native-{outcome}"
+    metadata = _publish_native_failure(
+        monkeypatch,
+        logical="verified-logical",
+        call_id=call_id,
+        outcome=outcome,
+    )
+    record = _native_failure_record(metadata, call_id)
+    assert record is not None
+    attempts = record["metadata"]["pc16_cache_evidence_v1"]["attempts"]
+    assert set(attempts) == {call_id}
+    assert attempts[call_id]["terminal_outcome"] == outcome
+    assert attempts[call_id]["attempt_ordinal"] == 1
+    assert attempts[call_id]["input"]["count"] == 40
+    assert attempts[call_id]["cached_read"]["count"] == 4
+    assert record["input_tokens"] == 40
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+
+
+def test_caller_unsent_flag_keeps_provider_usage_with_and_without_a_seal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+
+    usage = _native_provider_usage(40, 4)
+    bare = {
+        "session_id": "session-unsent-flag",
+        "logical_call_id": "logical-unsent-flag",
+        "terminal_outcome": "unsent",
+        "usage_input_tokens": 40,
+        "usage_output_tokens": 0,
+        "usage_total_tokens": 40,
+        "response_cost": 0.002,
+    }
+    kwargs = {
+        "litellm_call_id": "call-unsent-flag",
+        "custom_llm_provider": "openai",
+        "model": "gpt-6-luna",
+        "response_cost": 0.002,
+        "exception": RuntimeError("upstream failed"),
+        "litellm_params": {"metadata": bare},
+        "standard_logging_object": {
+            "metadata": {},
+            "request_tags": [],
+            "response_cost": 0.002,
+            "response": {"usage": usage},
+        },
+    }
+    unsent_flag = identity._pc16_failure_generation_record(
+        kwargs,
+        {"usage": usage},
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert unsent_flag is not None
+    assert unsent_flag["input_tokens"] == 40
+    assert unsent_flag["response_cost_usd"] == pytest.approx(0.002)
+    assert unsent_flag["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+
+    sealed = _publish_native_failure(
+        monkeypatch,
+        logical="verified-logical",
+        call_id="call-unsent-sealed",
+        outcome="failed",
+    )
+    sealed["terminal_outcome"] = "unsent"
+    sealed_record = _native_failure_record(sealed, "call-unsent-sealed")
+    assert sealed_record is not None
+    assert sealed_record["input_tokens"] == 40
+    assert sealed_record["response_cost_usd"] == pytest.approx(0.002)
+    sealed_attempts = sealed_record["metadata"]["pc16_cache_evidence_v1"]["attempts"]
+    assert set(sealed_attempts) == {"call-unsent-sealed"}
+    assert sealed_attempts["call-unsent-sealed"]["terminal_outcome"] == "failed"
+    assert sealed_attempts["call-unsent-sealed"]["input"]["count"] == 40
+    assert sealed_attempts["call-unsent-sealed"]["cached_read"]["count"] == 4
+
+
+def test_caller_previous_models_do_not_displace_the_sealed_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_id = "call-native-previous"
+    metadata = _publish_native_failure(
+        monkeypatch,
+        logical="verified-logical",
+        call_id=call_id,
+        outcome="failed",
+    )
+    metadata["previous_models"] = [
+        {
+            "model": "gpt-6-other",
+            "custom_llm_provider": "openai",
+            "exception_type": "InternalServerError",
+            "litellm_call_id": "call-from-caller",
+            "metadata": {"attempted_retries": 0},
+            "usage": _native_provider_usage(7, 1, 1),
+        },
+        {
+            "model": "gpt-6-luna",
+            "custom_llm_provider": "openai",
+            "exception_type": "InternalServerError",
+            "litellm_call_id": call_id,
+            "metadata": {"attempted_retries": 4},
+            "usage": _native_provider_usage(7, 1, 1),
+        },
+    ]
+    record = _native_failure_record(metadata, call_id)
+    assert record is not None
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    attempts = evidence["attempts"]
+    assert evidence["logical_call_id"] == "verified-logical"
+    assert set(attempts) == {call_id}
+    assert attempts[call_id]["attempt_ordinal"] == 1
+    assert attempts[call_id]["input"]["count"] == 40
+    assert attempts[call_id]["cached_read"]["count"] == 4
+    assert "call-from-caller" not in attempts
+
+
 def _cause_kwargs(call_id: str, *, exception: BaseException | None = None) -> dict:
     logging = _logged_send(_send_body())
     kwargs = {
