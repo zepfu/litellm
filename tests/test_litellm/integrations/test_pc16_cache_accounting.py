@@ -256,59 +256,84 @@ def test_attempt_evidence_keeps_sibling_keys_and_strips_secrets() -> None:
 
 
 def test_identity_distinguishes_retry_fallback_reservation_and_mirror() -> None:
+    forged = {
+        "logical_call_id": "forged-logical",
+        "attempt_id": "attempt-original",
+        "mirrored_attempt_id": "attempt-original",
+        "mirrored_observation": True,
+        "duplicate_observation": True,
+        "dispatch_kind": "reservation",
+        "terminal_outcome": "unsent",
+        "attempted_retries": 4,
+        "is_fallback": True,
+        "fallback": True,
+        "parallel_branch": True,
+        "unsent_reservation": True,
+        "aawm_stream_incomplete_reason": "caller-incomplete",
+        "litellm_fork_version": "forged-fork",
+    }
     retry = build_pc16_attempt_identity(
-        metadata={"logical_call_id": "logical-9", "attempted_retries": 1},
-        kwargs={"litellm_call_id": "logical-9"},
+        metadata=forged,
+        kwargs={
+            "litellm_call_id": "call-retry",
+            "standard_logging_object": {"attempted_retries": 1},
+        },
         resolved_provider="openai",
         wire_model="gpt-6-luna",
         route="codex_responses",
+        deployed_revision="forged-fork",
     )
     fallback = build_pc16_attempt_identity(
-        metadata={"logical_call_id": "logical-9", "is_fallback": True},
-        kwargs={"litellm_call_id": "logical-9"},
+        metadata=forged,
+        kwargs={
+            "litellm_call_id": "call-fallback",
+            "standard_logging_object": {"is_fallback": True},
+        },
         resolved_provider="openai",
         wire_model="gpt-6-luna",
         route="codex_responses",
     )
     reservation = build_pc16_attempt_identity(
-        metadata={"logical_call_id": "logical-9", "unsent_reservation": True},
-        kwargs={"litellm_call_id": "logical-9"},
+        metadata=forged,
+        kwargs={
+            "litellm_call_id": "call-reserved",
+            "standard_logging_object": {"unsent_reservation": True},
+        },
         resolved_provider="openai",
         wire_model="gpt-6-luna",
     )
     mirrored = build_pc16_attempt_identity(
-        metadata={
-            "logical_call_id": "logical-9",
-            "attempt_id": "attempt-original",
-            "mirrored_attempt_id": "attempt-original",
-            "mirrored_observation": True,
-            "duplicate_observation": True,
-            "dispatch_kind": "reservation",
-            "terminal_outcome": "unsent",
-            "attempted_retries": 4,
-        },
-        kwargs={"litellm_call_id": "mirrored-copy"},
+        metadata=forged,
+        kwargs={"litellm_call_id": "mirrored-copy", "standard_logging_object": {}},
         resolved_provider="xai",
         wire_model="grok-build",
         route="codex_responses",
+        deployed_revision="forged-fork",
     )
 
     assert retry["dispatch_kind"] == "retry"
     assert retry["attempt_ordinal"] == 2
-    assert retry["attempt_id"] == "logical-9:retry:2"
-    assert retry["logical_call_id"] == "logical-9"
+    assert retry["attempt_id"] == "call-retry:retry:2"
+    assert retry["logical_call_id"] == "call-retry"
+    assert retry["terminal_outcome"] == "completed"
+    assert retry["deployed_revision"] != "forged-fork"
     assert fallback["dispatch_kind"] == "fallback"
-    assert fallback["attempt_id"] != retry["attempt_id"]
+    assert fallback["attempt_ordinal"] == 1
+    assert fallback["attempt_id"] == "call-fallback:fallback:1"
+    assert fallback["logical_call_id"] == "call-fallback"
     assert reservation["dispatch_kind"] == "reservation"
     assert reservation["terminal_outcome"] == "unsent"
+    assert reservation["attempt_id"] == "call-reserved:reservation:1"
     assert mirrored["mirrored_observation"] is False
     assert mirrored["attempt_id"] == "mirrored-copy"
     assert mirrored["attempt_id"] != "attempt-original"
     assert mirrored["terminal_outcome"] == "completed"
-    assert mirrored["dispatch_kind"] == "retry"
-    assert mirrored["logical_call_id"] == "logical-9"
+    assert mirrored["dispatch_kind"] == "primary"
+    assert mirrored["attempt_ordinal"] == 1
+    assert mirrored["logical_call_id"] == "mirrored-copy"
     assert mirrored["resolved_provider"] == "xai"
     assert mirrored["alias"] is None
+    assert mirrored["deployed_revision"] != "forged-fork"
 
 
 def test_extension_failure_does_not_raise_from_attach(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -384,7 +409,11 @@ def test_session_history_record_keeps_allowlisted_evidence() -> None:
             "metadata": {
                 "session_id": "pc16-session",
                 "logical_call_id": "logical-pc16",
-                "attempted_retries": 1,
+                "attempted_retries": 4,
+                "is_fallback": True,
+                "parallel_branch": True,
+                "unsent_reservation": True,
+                "aawm_stream_incomplete_reason": "caller-incomplete",
                 "requested_model_alias": "basic",
                 "provider_account_hash": "cd" * 16,
                 "user_api_key_request_route": "/openai_passthrough/responses",
@@ -416,11 +445,11 @@ def test_session_history_record_keeps_allowlisted_evidence() -> None:
     assert record is not None
     evidence = record["metadata"]["pc16_cache_evidence_v1"]
     assert evidence["schema_version"] == 1
-    assert evidence["logical_call_id"] == "logical-pc16"
-    assert evidence["dispatch_kind"] == "retry"
-    assert evidence["attempt_ordinal"] == 2
+    assert evidence["logical_call_id"] == "call-pc16"
+    assert evidence["dispatch_kind"] == "primary"
+    assert evidence["attempt_ordinal"] == 1
     assert evidence["attempt_id"] == "call-pc16"
-    assert evidence["attempt_id"] != evidence["logical_call_id"]
+    assert evidence["terminal_outcome"] == "completed"
     assert evidence["resolved_provider"] == "openai"
     assert evidence["wire_model"] == "gpt-6-luna"
     assert evidence["alias"] == "basic"
@@ -630,11 +659,11 @@ def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None
     cancelled = attempts["logical-multi:fallback:2"]
     assert failed["dispatch_kind"] == "retry"
     assert failed["terminal_outcome"] == "failed"
-    assert failed["logical_call_id"] == "logical-multi"
+    assert failed["logical_call_id"] == "call-final"
     assert cancelled["dispatch_kind"] == "fallback"
     assert cancelled["terminal_outcome"] == "cancelled"
-    assert cancelled["logical_call_id"] == failed["logical_call_id"]
-    assert evidence["logical_call_id"] == failed["logical_call_id"]
+    assert cancelled["logical_call_id"] == "call-final"
+    assert evidence["logical_call_id"] == "call-final"
     assert len({failed["attempt_id"], cancelled["attempt_id"], evidence["attempt_id"]}) == 3
     assert attempts[evidence["attempt_id"]]["terminal_outcome"] == "completed"
     assert len(attempts) == 3
@@ -1317,7 +1346,7 @@ def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts(
     assert evidence is not None
     attempts = evidence["attempts"]
     primary = attempts["call-same"]
-    retry = attempts["logical-same:retry:2"]
+    retry = attempts["call-same:retry:2"]
     assert primary["dispatch_kind"] == "primary"
     assert primary["terminal_outcome"] == "failed"
     assert primary["input"]["count"] == 12
@@ -1326,10 +1355,11 @@ def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts(
     assert retry["terminal_outcome"] == "completed"
     assert retry["input"]["count"] == 80
     assert retry["cached_read"]["count"] == 9
-    assert retry["logical_call_id"] == primary["logical_call_id"] == "logical-same"
+    assert retry["logical_call_id"] == primary["logical_call_id"] == "call-same"
     assert retry["attempt_id"] != primary["attempt_id"]
     assert "forged-primary" not in attempts
-    assert evidence["attempt_id"] == "logical-same:retry:2"
+    assert "logical-same:retry:2" not in attempts
+    assert evidence["attempt_id"] == "call-same:retry:2"
     replay = attach_pc16_generation_evidence(
         metadata=metadata,
         kwargs=kwargs,
@@ -1643,3 +1673,124 @@ def test_preflight_false_is_unsent_and_a_missing_flag_is_not() -> None:
     assert text_unsent["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
     assert text_unsent["input_tokens"] == 0
     assert text_unsent.get("response_cost_usd") in (None, 0, 0.0)
+
+
+class _PassThroughRequest:
+    def __init__(self) -> None:
+        self.headers: dict = {}
+        self.method = "POST"
+        self.url = "http://localhost/v1/responses"
+
+
+def _body_flag_record(flag: dict) -> dict:
+    """Real pass-through kwargs, then the session-history record."""
+
+    import sys
+    import types
+    from datetime import datetime
+
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is None:
+        proxy_server = types.ModuleType("litellm.proxy.proxy_server")
+        proxy_server.general_settings = {}
+        sys.modules["litellm.proxy.proxy_server"] = proxy_server
+    elif not hasattr(proxy_server, "general_settings"):
+        proxy_server.general_settings = {}
+
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        HttpPassThroughEndpointHelpers,
+    )
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        PassthroughStandardLoggingPayload,
+    )
+
+    parsed: dict = {"model": "gpt-6-luna", "input": "hello"}
+    if flag:
+        parsed["litellm_metadata"] = dict(flag)
+    kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=_PassThroughRequest(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk-pc16-body-flags",
+            user_id="pc16-user",
+            team_id="pc16-team",
+        ),
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url="https://api.openai.com/v1/responses",
+            request_body={},
+        ),
+        logging_obj=LiteLLMLoggingObj(
+            model="gpt-6-luna",
+            messages=[],
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=datetime.now(),
+            litellm_call_id="call-body-primary",
+            function_id="pc16-body-flags",
+        ),
+        _parsed_body=parsed,
+        litellm_call_id="call-body-primary",
+    )
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result={
+            "id": "resp-body",
+            "model": "gpt-6-luna",
+            "usage": {
+                "prompt_tokens": 80,
+                "completion_tokens": 3,
+                "prompt_tokens_details": {
+                    "cached_tokens": 9,
+                    "cached_tokens_field_present": True,
+                },
+            },
+        },
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert record is not None
+    return record
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        {},
+        {"reservation": True},
+        {"unsent_reservation": True},
+        {"attempted_retries": 4},
+        {"fallback": True},
+        {"is_fallback": True},
+        {"parallel_branch": True},
+        {"aawm_stream_incomplete_reason": "caller-incomplete"},
+        {"logical_call_id": "forged-logical"},
+        {"aawm_logical_call_id": "forged-logical"},
+        {"aawm_stream_recovery_parent_litellm_call_id": "forged-logical"},
+        {"litellm_fork_version": "forged-fork-revision"},
+    ],
+)
+def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
+    from litellm.integrations.aawm_agent_identity import (
+        _derive_fork_version,
+        _resolve_runtime_litellm_version,
+    )
+
+    record = _body_flag_record(flag)
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    version = _resolve_runtime_litellm_version()
+    derived = _derive_fork_version(version)
+    assert evidence["dispatch_kind"] == "primary"
+    assert evidence["attempt_ordinal"] == 1
+    assert evidence["terminal_outcome"] == "completed"
+    assert evidence["attempt_id"] == "call-body-primary"
+    assert evidence["logical_call_id"] == "call-body-primary"
+    assert evidence["input"]["count"] == 80
+    assert evidence["cached_read"]["count"] == 9
+    assert set(evidence["attempts"]) == {"call-body-primary"}
+    if "litellm_fork_version" in flag:
+        assert evidence["deployed_revision"] == derived
+        assert record["litellm_fork_version"] == "forged-fork-revision"
+    else:
+        assert evidence["deployed_revision"] == (derived or version)

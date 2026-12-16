@@ -778,34 +778,22 @@ def _int_or_none(value: Any) -> int | None:
     return value
 
 
-def _first_int(*values: Any) -> int | None:
-    for value in values:
-        parsed = _int_or_none(value)
-        if parsed is not None:
-            return parsed
-    return None
-
-
 def _dispatch_and_ordinal(
     metadata: Mapping[str, Any],
     standard: Mapping[str, Any],
 ) -> tuple[str, int]:
-    explicit = metadata.get("dispatch_kind") or metadata.get("pc16_dispatch_kind")
-    retries = _first_int(
-        metadata.get("attempted_retries"),
-        standard.get("attempted_retries"),
-    )
+    """Kind and ordinal from the logging payload. Merged request metadata is not a dispatch."""
+
+    del metadata
+    retries = _int_or_none(standard.get("attempted_retries"))
     fallback = (
-        metadata.get("is_fallback") is True
-        or metadata.get("fallback") is True
-        or metadata.get("failover") is True
-        or bool(metadata.get("fallback_model_group"))
+        standard.get("is_fallback") is True
+        or standard.get("fallback") is True
+        or standard.get("failover") is True
     )
-    parallel = metadata.get("parallel_branch") is True or metadata.get("is_parallel_request") is True
-    reservation = metadata.get("reservation") is True or metadata.get("unsent_reservation") is True
-    if isinstance(explicit, str) and explicit in _DISPATCH_KINDS:
-        kind = explicit
-    elif reservation:
+    parallel = standard.get("parallel_branch") is True or standard.get("is_parallel_request") is True
+    reservation = standard.get("reservation") is True or standard.get("unsent_reservation") is True
+    if reservation:
         kind = "reservation"
     elif fallback:
         kind = "fallback"
@@ -815,9 +803,6 @@ def _dispatch_and_ordinal(
         kind = "retry"
     else:
         kind = "primary"
-    supplied = _int_or_none(metadata.get("attempt_ordinal"))
-    if supplied is not None and supplied >= 1:
-        return kind, supplied
     if kind == "retry":
         return kind, (retries or 1) + 1
     return kind, 1
@@ -907,6 +892,22 @@ _CALLER_IDENTITY_KEYS = frozenset(
         "terminal_outcome",
         "pc16_terminal_outcome",
         "attempt_ordinal",
+        "attempted_retries",
+        "is_fallback",
+        "fallback",
+        "failover",
+        "fallback_model_group",
+        "parallel_branch",
+        "is_parallel_request",
+        "reservation",
+        "unsent_reservation",
+        "aawm_stream_incomplete_reason",
+        "aawm_stream_incomplete",
+        "logical_call_id",
+        "aawm_logical_call_id",
+        "aawm_stream_recovery_parent_litellm_call_id",
+        "cancelled",
+        "litellm_fork_version",
     }
 )
 
@@ -928,13 +929,70 @@ def _exception_was_not_dispatched(value: Any) -> bool:
     return "pre_send_aborted" in text or "pre-send aborted" in text
 
 
+def _standard_status_is_incomplete(standard: Mapping[str, Any]) -> bool:
+    values = [standard.get("status")]
+    fields = standard.get("status_fields")
+    if isinstance(fields, Mapping):
+        values.append(fields.get("llm_api_status"))
+    for value in values:
+        if isinstance(value, str) and value.strip().lower() in {"incomplete", "response.incomplete"}:
+            return True
+    return False
+
+
+def _process_fork_release() -> str | None:
+    """Local fork release of this process. A metadata string is not that release."""
+
+    try:
+        from litellm.integrations.aawm_agent_identity import (
+            _derive_fork_version,
+            _resolve_runtime_litellm_version,
+        )
+    except Exception:  # noqa: BLE001 - a missing identity helper leaves the field empty
+        return None
+    return _clean_text(_derive_fork_version(_resolve_runtime_litellm_version()))
+
+
+def _revision_for_pc16(metadata: Mapping[str, Any], supplied: Any) -> str | None:
+    """PC16 revision. A caller fork version does not replace the process release."""
+
+    supplied_text = _clean_text(supplied)
+    caller_fork = _clean_text(metadata.get("litellm_fork_version"))
+    if caller_fork is None:
+        return supplied_text
+    derived = _process_fork_release()
+    if caller_fork == derived:
+        return supplied_text or derived
+    return derived
+
+
+def _sealed_namespace_logical_id(metadata: Mapping[str, Any]) -> str | None:
+    """Logical id frozen on a namespace this process sealed."""
+
+    namespace = metadata.get("codex_prompt_cache_v1")
+    if not isinstance(namespace, Mapping):
+        return None
+    attempts = namespace.get("attempts")
+    if not isinstance(attempts, Mapping):
+        return None
+    sealed = any(
+        isinstance(entry, Mapping) and entry.get("_pc16_attempt_token") is _PC16_ATTEMPT_TOKEN
+        for entry in attempts.values()
+    )
+    if not sealed:
+        return None
+    return _clean_text(namespace.get("logical_request_id"))
+
+
 def _outcome_from_server_facts(
     call: Mapping[str, Any],
     metadata: Mapping[str, Any],
+    standard: Mapping[str, Any],
     dispatch_kind: str,
 ) -> str:
     """Outcome from sealed-independent server facts. Caller outcome strings are not facts."""
 
+    del metadata
     current = call.get("exception")
     original = call.get("original_exception")
     if _exception_was_not_dispatched(current) or _exception_was_not_dispatched(original):
@@ -943,7 +1001,7 @@ def _outcome_from_server_facts(
         return "cancelled"
     if current is not None or original is not None:
         return "failed"
-    if metadata.get("aawm_stream_incomplete_reason"):
+    if _standard_status_is_incomplete(standard):
         return "incomplete"
     if dispatch_kind == "reservation":
         return "unsent"
@@ -972,18 +1030,13 @@ def build_pc16_attempt_identity(
     # exceptions are applied by the caller of this helper, not by these keys.
     server_meta = {key: value for key, value in meta.items() if key not in _CALLER_IDENTITY_KEYS}
     dispatch_kind, attempt_ordinal = _dispatch_and_ordinal(server_meta, standard)
-    logical_call_id = _clean_text(
-        server_meta.get("logical_call_id")
-        or server_meta.get("aawm_logical_call_id")
-        or server_meta.get("aawm_stream_recovery_parent_litellm_call_id")
-        or call.get("litellm_call_id")
-    )
+    logical_call_id = _sealed_namespace_logical_id(meta) or _clean_text(call.get("litellm_call_id"))
     call_id = _clean_text(call.get("litellm_call_id")) or logical_call_id
     if dispatch_kind == "primary" and attempt_ordinal == 1 or call_id is not None and call_id != logical_call_id:
         attempt_id = call_id
     else:
         attempt_id = f"{logical_call_id or call_id}:{dispatch_kind}:{attempt_ordinal}"
-    terminal_outcome = _outcome_from_server_facts(call, server_meta, dispatch_kind)
+    terminal_outcome = _outcome_from_server_facts(call, server_meta, standard, dispatch_kind)
     model = _clean_text(wire_model)
     provider = resolve_pc16_provider(resolved_provider, model, route, _alias_name(meta, inbound_alias, model))
     return {
@@ -995,7 +1048,7 @@ def build_pc16_attempt_identity(
         "endpoint": _clean_text(endpoint) or _clean_text(meta.get("user_api_key_request_route")),
         "alias": _alias_name(meta, inbound_alias, model),
         "environment": _clean_text(environment),
-        "deployed_revision": _clean_text(deployed_revision),
+        "deployed_revision": _revision_for_pc16(meta, deployed_revision),
         "terminal_outcome": terminal_outcome,
         "dispatch_kind": dispatch_kind,
         "mirrored_observation": False,
@@ -2281,7 +2334,7 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
     attempts = namespace.get("attempts")
     if not isinstance(attempts, Mapping):
         return []
-    logical = _clean_text(metadata.get("logical_request_id")) or _clean_text(metadata.get("logical_call_id"))
+    logical = _clean_text(namespace.get("logical_request_id"))
     primary_call_id = None
     for entry in attempts.values():
         if isinstance(entry, Mapping) and _ordinal_int(entry.get("ordinal"), 0) == 1:
