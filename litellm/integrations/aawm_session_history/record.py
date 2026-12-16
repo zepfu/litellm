@@ -3042,59 +3042,44 @@ def _pc16_metadata_from_kwargs(kwargs: Any) -> dict[str, Any]:
     return {}
 
 
-def _pc16_text_marks_unsent(value: Any) -> bool:
-    if value is None:
-        return False
+def _pc16_status_text(value: Any) -> str:
+    """Exception status only. Generated choice text is not a dispatch state."""
+
     if isinstance(value, str):
-        text = value
-    else:
-        text = f"{type(value).__name__} {getattr(value, 'message', '')} {value}"
-    lowered = text.lower()
+        return value
+    if not isinstance(value, BaseException):
+        return ""
+    parts = [type(value).__name__]
+    message = getattr(value, "message", None)
+    if isinstance(message, str):
+        parts.append(message)
+    for arg in getattr(value, "args", ()):
+        if isinstance(arg, str):
+            parts.append(arg)
+    return " ".join(parts)
+
+
+def _pc16_text_marks_unsent(value: Any) -> bool:
+    lowered = _pc16_status_text(value).lower()
     return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
 
 
-def _pc16_positive_token(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+def _pc16_callback_has_native_usage(kwargs: Any, response_obj: Any) -> bool:
+    """Provider usage already visible to the unflagged row and PC16 normalizer."""
 
+    call = kwargs if isinstance(kwargs, dict) else {}
+    usage = _extract_usage_object(call, response_obj)
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        normalize_pc16_native_counts,
+    )
 
-def _pc16_usage_has_provider_tokens(usage: Any) -> bool:
-    if not isinstance(usage, dict):
-        return False
-    for key in ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens"):
-        if _pc16_positive_token(usage.get(key)):
-            return True
-    for key in ("prompt_tokens_details", "input_tokens_details"):
-        details = usage.get(key)
-        if isinstance(details, dict) and _pc16_positive_token(details.get("cached_tokens")):
+    counts = normalize_pc16_native_counts(usage)
+    for key in ("input", "cached_read", "cache_write"):
+        part = counts.get(key)
+        count = part.get("count") if isinstance(part, dict) else None
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
             return True
     return False
-
-
-def _pc16_callback_has_native_usage(kwargs: Any, response_obj: Any) -> bool:
-    """Provider usage on the callback. A metadata outcome flag is not usage."""
-
-    if isinstance(response_obj, dict) and _pc16_usage_has_provider_tokens(response_obj.get("usage")):
-        return True
-    if not isinstance(kwargs, dict):
-        return False
-    standard = kwargs.get("standard_logging_object")
-    if isinstance(standard, dict):
-        for key in ("response", "output"):
-            nested = standard.get(key)
-            if isinstance(nested, dict) and _pc16_usage_has_provider_tokens(nested.get("usage")):
-                return True
-    metadata = _pc16_metadata_from_kwargs(kwargs)
-    if _pc16_usage_has_provider_tokens(metadata.get("usage_object")):
-        return True
-    return any(
-        _pc16_positive_token(metadata.get(key))
-        for key in (
-            "usage_input_tokens",
-            "usage_output_tokens",
-            "usage_total_tokens",
-            "usage_cache_read_input_tokens",
-        )
-    )
 
 
 def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
@@ -3402,9 +3387,8 @@ def _install_record_functions() -> None:
         "_publish_alias_routing_quota_observations",
         "_pc16_failure_outcome",
         "_pc16_metadata_from_kwargs",
+        "_pc16_status_text",
         "_pc16_text_marks_unsent",
-        "_pc16_positive_token",
-        "_pc16_usage_has_provider_tokens",
         "_pc16_callback_has_native_usage",
         "_pc16_failure_is_unsent",
         "_pc16_metadata_without_usage",

@@ -1923,6 +1923,97 @@ def test_caller_previous_models_do_not_displace_the_sealed_attempt(
     assert "call-from-caller" not in attempts
 
 
+def _typed_failure_response():
+    import litellm
+
+    return litellm.ModelResponse(
+        model="gpt-6-luna",
+        choices=[{"message": {"role": "assistant", "content": "pre_send_aborted"}}],
+        usage=litellm.Usage(
+            prompt_tokens=40,
+            completion_tokens=3,
+            total_tokens=43,
+            prompt_tokens_details={"cached_tokens": 4},
+        ),
+    )
+
+
+def _typed_failure_kwargs(call_id: str, metadata: dict) -> dict:
+    return {
+        "litellm_call_id": call_id,
+        "custom_llm_provider": "openai",
+        "model": "gpt-6-luna",
+        "response_cost": 0.002,
+        "exception": RuntimeError("upstream failed"),
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+    }
+
+
+def test_typed_usage_survives_an_unsent_flag() -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+
+    call_id = "call-typed-usage"
+    response = _typed_failure_response()
+    base = {
+        "session_id": "session-typed-usage",
+        "logical_call_id": call_id,
+    }
+    control = identity._pc16_failure_generation_record(
+        _typed_failure_kwargs(call_id, dict(base)),
+        response,
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    flagged = identity._pc16_failure_generation_record(
+        _typed_failure_kwargs(call_id, {**base, "terminal_outcome": "unsent"}),
+        response,
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert control is not None and flagged is not None
+    assert flagged["input_tokens"] == control["input_tokens"] == 40
+    assert flagged["response_cost_usd"] == pytest.approx(0.002)
+    assert control["response_cost_usd"] == pytest.approx(0.002)
+    for record in (control, flagged):
+        evidence = record["metadata"]["pc16_cache_evidence_v1"]
+        assert evidence["terminal_outcome"] == "failed"
+        assert evidence["input"]["count"] == 40
+        assert evidence["cached_read"]["count"] == 4
+        assert record["input_tokens"] == evidence["input"]["count"]
+        assert record["cache_read_input_tokens"] == evidence["cached_read"]["count"]
+
+
+def test_choice_text_does_not_unbill_a_sealed_native_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+
+    call_id = "call-choice-text"
+    metadata = _publish_native_failure(
+        monkeypatch,
+        logical="verified-logical",
+        call_id=call_id,
+        outcome="failed",
+    )
+    record = identity._pc16_failure_generation_record(
+        _typed_failure_kwargs(call_id, metadata),
+        _typed_failure_response(),
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert record is not None
+    assert record["input_tokens"] == 40
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    attempt = evidence["attempts"][call_id]
+    assert evidence["terminal_outcome"] == "failed"
+    assert attempt["terminal_outcome"] == "failed"
+    assert attempt["attempt_ordinal"] == 1
+    assert evidence["input"]["count"] == attempt["input"]["count"] == record["input_tokens"] == 40
+    assert evidence["cached_read"]["count"] == attempt["cached_read"]["count"] == record["cache_read_input_tokens"] == 4
+
+
 def _cause_kwargs(call_id: str, *, exception: BaseException | None = None) -> dict:
     logging = _logged_send(_send_body())
     kwargs = {
