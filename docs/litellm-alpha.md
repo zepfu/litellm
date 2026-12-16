@@ -95,6 +95,14 @@ in repository root. Dependencies and Docker packaging require an image rebuild
 and container recreation. Credential directory mounts expose atomic credential
 replacements to the running process.
 
+The alpha supervisor owns the listening socket on `0.0.0.0:4011` for the
+container's lifetime. Watchfiles 1.2.0 runs the ordinary LiteLLM CLI as a
+callable target through native multiprocessing, which carries the socket into
+each child. The child detaches its inherited descriptor and gives it to
+Hypercorn 0.15.0 as `fd://<fd>`. The listener therefore accepts new TCP
+connections throughout child shutdown and initialization. Other LiteLLM
+environments and unsupervised startup continue binding `host:port`.
+
 On reload, Watchfiles waits 65 seconds after SIGINT before sending SIGKILL.
 This bounds the stop while accommodating Hypercorn 0.15.0's defaults of three
 seconds for active connections and 60 seconds for lifespan shutdown, plus two
