@@ -81,6 +81,7 @@ class OpenAIResponsesWireTrace:
 
     state: OpenAIResponsesWireState = OpenAIResponsesWireState.NEW
     response_start_sent: bool = False
+    owner_stopping_pull: bool = False
     first_body_sent: bool = False
     commitment: str = "none"
     terminal_event_type: Optional[str] = None
@@ -1234,6 +1235,12 @@ class OpenAIResponsesWireCoordinator:
             await _await_shielded(self._close_source())
         except asyncio.CancelledError:
             self._discard_partial_buffer()
+            # The owner stopped this pull to send a failed terminal. Freeze
+            # delivery only when that terminal has actually reached ASGI.
+            if self.trace.owner_stopping_pull and not self.trace.metadata.get(
+                "cancellation_origin"
+            ):
+                raise
             try:
                 client_disconnected = (
                     self.trace.metadata.get("cancellation_origin") == "client_disconnect"

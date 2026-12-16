@@ -6637,9 +6637,12 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
         None,
     )
     wire_trace = getattr(response, "wire_trace", None)
-    terminal_wire_path = (
+    responses_wire = (
         isinstance(response, OpenAIResponsesStreamingResponse)
         and wire_trace is not None
+    )
+    terminal_wire_path = (
+        responses_wire
         and (
             _is_terminal_wire_owner_context(getattr(lease, "attributes", None))
             or _is_terminal_wire_owner_context(candidate_context)
@@ -6737,7 +6740,7 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
         )
 
     def _owner_failure_phase(exc: BaseException) -> Optional[str]:
-        if not terminal_wire_path or not isinstance(exc, HTTPException):
+        if not responses_wire or not isinstance(exc, HTTPException):
             return None
         detail = exc.detail
         error = detail.get("error") if isinstance(detail, Mapping) else None
@@ -7114,6 +7117,12 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                     exc_info=True,
                 )
 
+    def _pull_renewal_error() -> Optional[BaseException]:
+        # After terminal delivery, only the lease finalizer owns this failure.
+        if responses_wire and wire_trace.terminal_wire_committed:
+            return None
+        return _renewal_error()
+
     class _DeferredLeaseIterator:
         def __init__(self) -> None:
             self._iterator = original_iterator.__aiter__()
@@ -7134,8 +7143,8 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                     iterator=self,
                     finalization_task=finalization_task,
                 )
-            renewal_error = _renewal_error()
-            if renewal_error is not None and not terminal_delivered:
+            renewal_error = _pull_renewal_error()
+            if renewal_error is not None:
                 observe(
                     "renewal_failed",
                     renewal_error=renewal_error,
@@ -7159,8 +7168,8 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if renewal_task in done:
-                        renewal_error = _renewal_error()
-                        if renewal_error is not None and not terminal_delivered:
+                        renewal_error = _pull_renewal_error()
+                        if renewal_error is not None:
                             observe(
                                 "renewal_failed",
                                 renewal_error=renewal_error,
@@ -7168,6 +7177,8 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                                 iterator=self,
                                 finalization_task=finalization_task,
                             )
+                            if responses_wire and wire_trace.response_start_sent:
+                                wire_trace.owner_stopping_pull = True
                             await _cancel_and_await_tasks(next_task)
                             await _finalize(False, renewal_error)
                             await _close_original_iterator()
@@ -7218,8 +7229,8 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                     self._closed = True
                     await _close_original_iterator()
                 raise
-            renewal_error = _renewal_error()
-            if renewal_error is not None and not terminal_delivered:
+            renewal_error = _pull_renewal_error()
+            if renewal_error is not None:
                 observe(
                     "renewal_failed",
                     renewal_error=renewal_error,

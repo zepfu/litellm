@@ -10057,12 +10057,18 @@ async def test_responses_asgi_disconnect_preserves_transport_origin(abort):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "commitment",
-    ["before_start", "after_start_before_terminal", "after_delivered_completion"],
+    ("commitment", "provider"),
+    [
+        ("before_start", "xai"),
+        ("after_start_before_terminal", "xai"),
+        ("after_delivered_completion", "xai"),
+        ("after_delivered_completion", "opencode_go"),
+    ],
 )
 async def test_deferred_owner_renewal_failure_respects_response_commitment(
     monkeypatch,
     commitment,
+    provider,
 ):
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
         OpenAIResponsesStreamingResponse,
@@ -10089,6 +10095,9 @@ async def test_deferred_owner_renewal_failure_respects_response_commitment(
             response_id="resp_owner_renewal",
             status="in_progress",
         )
+        if commitment == "after_start_before_terminal":
+            fail_renewal()
+            await asyncio.Event().wait()
         if commitment == "after_delivered_completion":
             yield _response_event(
                 "response.completed",
@@ -10098,6 +10107,8 @@ async def test_deferred_owner_renewal_failure_respects_response_commitment(
             )
 
     processed_chunks, trace = wrap_openai_responses_stream(source())
+    delivered = AsyncMock()
+    trace.register_post_finalization_callback(delivered)
     response = OpenAIResponsesStreamingResponse(
         processed_chunks,
         wire_trace=trace,
@@ -10112,8 +10123,12 @@ async def test_deferred_owner_renewal_failure_respects_response_commitment(
         }
     request = _responses_request({"model": "gpt-5.4"})
     request.state.aawm_openai_candidate_context = {
-        "provider": "xai",
-        "route_family": "codex_grok_native_responses_adapter",
+        "provider": provider,
+        "route_family": (
+            "codex_grok_native_responses_adapter"
+            if provider == "xai"
+            else "codex_opencode_go_adapter"
+        ),
     }
     lease = sa.SessionOwnerLease(
         session_identity="session-renewal",
@@ -10154,17 +10169,17 @@ async def test_deferred_owner_renewal_failure_respects_response_commitment(
     async def send(message):
         messages.append(message)
         body = message.get("body", b"")
-        if not renewal.done() and (
-            (commitment == "after_start_before_terminal" and body)
-            or (commitment == "after_delivered_completion" and b"event: response.completed" in body)
-        ):
+        if commitment == "after_delivered_completion" and b"event: response.completed" in body:
             fail_renewal()
 
     if commitment == "before_start":
         fail_renewal()
     error = None
     try:
-        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, AsyncMock(), send)
+        await asyncio.wait_for(
+            response({"type": "http", "asgi": {"spec_version": "2.4"}}, AsyncMock(), send),
+            timeout=2,
+        )
     except HTTPException as exc:
         error = exc
 
@@ -10186,7 +10201,12 @@ async def test_deferred_owner_renewal_failure_respects_response_commitment(
 
     assert error is None
     assert len(starts) == 1
-    assert trace.terminal_wire_committed is True
+    delivered.assert_awaited_once()
+    snapshot = delivered.await_args.args[0]
+    assert snapshot["terminal_sent"] and snapshot["done_sent"]
+    assert snapshot["disposition"] == (
+        "failed" if commitment == "after_start_before_terminal" else "completed"
+    )
     payloads = _responses_sse_payloads(body)
     terminals = [
         payload
