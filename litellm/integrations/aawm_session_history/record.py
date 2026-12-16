@@ -3028,7 +3028,7 @@ def _pc16_text_marks_unsent(value: Any) -> bool:
     if isinstance(value, str):
         text = value
     else:
-        text = f"{type(value).__name__} {getattr(value, 'message', '')}"
+        text = f"{type(value).__name__} {getattr(value, 'message', '')} {value}"
     lowered = text.lower()
     return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
 
@@ -3048,18 +3048,24 @@ def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
             return True
     namespace = metadata.get("codex_prompt_cache_v1")
     attempts = namespace.get("attempts") if isinstance(namespace, dict) else None
-    if isinstance(attempts, dict) and attempts:
-        markers = []
-        for entry in attempts.values():
-            if not isinstance(entry, dict):
-                continue
-            markers.append(entry.get("terminal_outcome") or entry.get("state"))
-        if markers and all(item in _PC16_UNSENT_OUTCOMES for item in markers):
-            return True
+    # Rebound onto the identity module, so this helper is imported here rather
+    # than as a free name. Unsigned caller attempts are not an unsent signal.
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        server_sealed_attempts_are_unsent,
+    )
+
+    if server_sealed_attempts_are_unsent(attempts):
+        return True
     candidates = [response_obj]
     if isinstance(kwargs, dict):
         candidates.append(kwargs.get("exception"))
         candidates.append(kwargs.get("original_exception"))
+    for item in candidates:
+        if item is None or isinstance(item, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+            continue
+        # Missing attempted_provider_call is not unsent. Only an explicit False.
+        if getattr(item, "attempted_provider_call", None) is False:
+            return True
     return any(_pc16_text_marks_unsent(item) for item in candidates)
 
 

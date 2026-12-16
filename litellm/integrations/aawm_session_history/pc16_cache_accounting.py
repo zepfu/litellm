@@ -978,7 +978,11 @@ PC16_SERVER_VALIDATION_MARKER = "pc16_server_validation_marker"
 _PC16_VALIDATION_TOKEN = object()
 _PC16_MEMORY_TOKEN = object()
 _PC16_SEND_TOKEN = object()
+_PC16_ATTEMPT_TOKEN = object()
 _PC16_PROVIDER_SEND = "pc16_provider_send"
+# Router.log_retry keeps at most this many previous_models. List position is
+# not an attempt ordinal once the oldest entries have been dropped.
+_ROUTER_PREVIOUS_MODEL_CAP = 3
 _PC16_SESSION_RELATIONS = frozenset({"new_session", "idle_gap", "scope_change", "same_session", "unknown"})
 _CALLER_VALIDATION_KEYS = (
     "validation_marker",
@@ -1871,6 +1875,9 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
     for key, entry in attempts.items():
         if not isinstance(entry, Mapping):
             continue
+        # Caller JSON cannot carry this process token. Unsigned bodies are ignored.
+        if entry.get("_pc16_attempt_token") is not _PC16_ATTEMPT_TOKEN:
+            continue
         ordinal = _ordinal_int(entry.get("ordinal", key), 0)
         if ordinal < 1:
             continue
@@ -1916,6 +1923,74 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
     return specs
 
 
+def mark_pc16_server_sealed_attempt(entry: Any) -> None:
+    """Mark an attempt this process sealed. Caller JSON cannot copy the token."""
+
+    if isinstance(entry, dict):
+        entry["_pc16_attempt_token"] = _PC16_ATTEMPT_TOKEN
+
+
+def server_sealed_attempts_are_unsent(attempts: Any) -> bool:
+    """True only when every server-sealed attempt is unsent. Unsigned bodies are not."""
+
+    if not isinstance(attempts, Mapping) or not attempts:
+        return False
+    marks: list[bool] = []
+    for entry in attempts.values():
+        if not isinstance(entry, Mapping) or entry.get("_pc16_attempt_token") is not _PC16_ATTEMPT_TOKEN:
+            continue
+        outcome = entry.get("terminal_outcome") or entry.get("state")
+        marks.append(outcome in {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"})
+    return bool(marks) and all(marks)
+
+
+def _nested_attempt_mappings(item: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    found = [item]
+    for key in ("metadata", "litellm_metadata"):
+        nested = item.get(key)
+        if isinstance(nested, Mapping):
+            found.append(nested)
+    return found
+
+
+def _previous_attempt_ordinal(item: Mapping[str, Any]) -> int | None:
+    """Ordinal carried on the failed call. List position is not an ordinal."""
+
+    for source in _nested_attempt_mappings(item):
+        ordinal = _ordinal_int(source.get("attempt_ordinal"), 0)
+        if ordinal >= 1:
+            return ordinal
+        if "attempted_retries" in source:
+            retries = _int_or_none(source.get("attempted_retries"))
+            if retries is not None and retries >= 0:
+                return retries + 1
+    return None
+
+
+def _provider_shaped_usage(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    candidates: list[Any] = []
+    if isinstance(item.get("usage"), Mapping):
+        candidates.append(item.get("usage"))
+    for key in ("response", "model_response"):
+        nested = item.get(key)
+        if isinstance(nested, Mapping) and isinstance(nested.get("usage"), Mapping):
+            candidates.append(nested.get("usage"))
+    for usage in candidates:
+        if isinstance(usage, Mapping) and any(
+            name in usage for name in ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens")
+        ):
+            return dict(usage)
+    return None
+
+
+def _previous_call_id(item: Mapping[str, Any]) -> str | None:
+    for source in _nested_attempt_mappings(item):
+        call_id = _clean_text(source.get("litellm_call_id"))
+        if call_id is not None:
+            return call_id
+    return None
+
+
 def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
     previous = metadata.get("previous_models")
     if not isinstance(previous, list):
@@ -1925,10 +2000,26 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
             previous = nested.get("previous_models")
     if not isinstance(previous, list):
         return []
+    capped = len(previous) >= _ROUTER_PREVIOUS_MODEL_CAP
+    current_call = _clean_text(kwargs.get("litellm_call_id"))
+    logical = (
+        _clean_text(metadata.get("logical_call_id"))
+        or _clean_text(metadata.get("aawm_logical_call_id"))
+        or current_call
+        or "attempt"
+    )
     specs: list[dict[str, Any]] = []
     for index, item in enumerate(previous, start=1):
         if not isinstance(item, Mapping):
             continue
+        ordinal = _previous_attempt_ordinal(item)
+        if ordinal is None:
+            # A capped tail has already lost older attempts. Do not renumber
+            # the survivors as a new 1..3 series, and do not invent the dropped
+            # rows.
+            if capped:
+                continue
+            ordinal = index
         nested_meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
         litellm_nested = item.get("litellm_metadata") if isinstance(item.get("litellm_metadata"), Mapping) else {}
         fallback = (
@@ -1937,39 +2028,147 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
             or litellm_nested.get("is_fallback") is True
             or bool(item.get("fallback_model_group") or nested_meta.get("fallback_model_group"))
         )
+        call_id = _previous_call_id(item)
+        native_usage = _provider_shaped_usage(item)
         kind = "fallback" if fallback else "retry"
+        if (
+            not fallback
+            and ordinal == 1
+            and native_usage is not None
+            and call_id is not None
+            and call_id == current_call
+        ):
+            kind = "primary"
         outcome = (
             "cancelled"
             if _cancelled_dispatch(item.get("exception_type")) or _cancelled_dispatch(item.get("exception_string"))
             else "failed"
         )
-        logical = (
-            _clean_text(metadata.get("logical_call_id"))
-            or _clean_text(metadata.get("aawm_logical_call_id"))
-            or _clean_text(kwargs.get("litellm_call_id"))
-            or "attempt"
-        )
+        if kind == "primary" and call_id is not None:
+            attempt_id = call_id
+        else:
+            attempt_id = f"{logical}:{kind}:{ordinal}"
         specs.append(
             {
-                "attempt_ordinal": index,
+                "attempt_ordinal": ordinal,
                 "dispatch_kind": kind,
                 "terminal_outcome": outcome,
-                "attempt_id": f"{logical}:{kind}:{index}",
+                "attempt_id": attempt_id,
+                "litellm_call_id": call_id,
                 "wire_model": item.get("model"),
                 "resolved_provider": item.get("custom_llm_provider"),
+                "native_usage": native_usage,
                 "started_at": None,
                 "completed_at": None,
-                "sort": index,
+                "sort": ordinal,
             }
         )
+    specs.sort(key=lambda item: item["sort"])
     return specs
+
+
+def _match_sealed_attempt(
+    spec: Mapping[str, Any],
+    sealed_specs: list[dict[str, Any]],
+    used: set[int],
+) -> dict[str, Any] | None:
+    spec_attempt = _clean_text(spec.get("attempt_id"))
+    for sealed in sealed_specs:
+        if id(sealed) in used:
+            continue
+        if spec_attempt is not None and spec_attempt == _clean_text(sealed.get("attempt_id")):
+            return sealed
+    for sealed in sealed_specs:
+        if id(sealed) in used:
+            continue
+        ordinal = spec.get("attempt_ordinal")
+        if isinstance(ordinal, int) and ordinal == sealed.get("attempt_ordinal"):
+            return sealed
+    spec_call = _clean_text(spec.get("litellm_call_id"))
+    if spec_call is None:
+        return None
+    matches = [
+        sealed
+        for sealed in sealed_specs
+        if id(sealed) not in used and _clean_text(sealed.get("litellm_call_id")) == spec_call
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _bind_sealed_identity(
+    specs: list[dict[str, Any]],
+    sealed_specs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep sealed attempt ids for survivors. Do not add attempts the cap dropped."""
+
+    if not sealed_specs:
+        return specs
+    used: set[int] = set()
+    bound: list[dict[str, Any]] = []
+    for spec in specs:
+        match = _match_sealed_attempt(spec, sealed_specs, used)
+        if match is None:
+            bound.append(spec)
+            continue
+        used.add(id(match))
+        merged = dict(spec)
+        if match.get("attempt_id"):
+            merged["attempt_id"] = match.get("attempt_id")
+        if isinstance(match.get("attempt_ordinal"), int):
+            merged["attempt_ordinal"] = match.get("attempt_ordinal")
+            merged["sort"] = match.get("attempt_ordinal")
+        if match.get("dispatch_kind") in _DISPATCH_KINDS:
+            merged["dispatch_kind"] = match.get("dispatch_kind")
+        if merged.get("native_usage") is None and match.get("native_usage") is not None:
+            merged["native_usage"] = match.get("native_usage")
+        bound.append(merged)
+    return bound
 
 
 def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
     sealed = _codex_attempt_specs(metadata)
-    if sealed:
-        return sealed
-    return _previous_model_specs(metadata, kwargs)
+    previous = _previous_model_specs(metadata, kwargs)
+    if previous:
+        return _bind_sealed_identity(previous, sealed)
+    return sealed
+
+
+def _retarget_same_call_retry(
+    identity: dict[str, Any],
+    specs: list[dict[str, Any]],
+    call: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The successful same-call retry is not a second copy of the failed primary."""
+
+    current_call = _clean_text(call.get("litellm_call_id"))
+    if current_call is None:
+        return identity
+    same = [
+        spec
+        for spec in specs
+        if _clean_text(spec.get("litellm_call_id")) == current_call
+        and spec.get("native_usage") is not None
+        and spec.get("terminal_outcome") in {"failed", "cancelled"}
+    ]
+    if not same:
+        return identity
+    logical = _clean_text(identity.get("logical_call_id")) or current_call
+    taken = {_clean_text(spec.get("attempt_id")) for spec in specs}
+    taken.discard(None)
+    updated = dict(identity)
+    updated["logical_call_id"] = logical
+    if updated.get("attempt_id") not in taken and updated.get("dispatch_kind") == "retry":
+        return updated
+    ordinals = [spec.get("attempt_ordinal") for spec in specs if isinstance(spec.get("attempt_ordinal"), int)]
+    ordinal = max(ordinals) + 1 if ordinals else 2
+    while f"{logical}:retry:{ordinal}" in taken:
+        ordinal += 1
+    updated["dispatch_kind"] = "retry"
+    updated["attempt_ordinal"] = ordinal
+    updated["attempt_id"] = f"{logical}:retry:{ordinal}"
+    return updated
 
 
 def _attempt_snapshot(evidence: Mapping[str, Any]) -> dict[str, Any]:
@@ -2106,6 +2305,7 @@ def attach_pc16_generation_evidence(
             inbound_alias=inbound_alias,
         )
         sealed_specs = _prior_dispatches(metadata, call)
+        identity = _retarget_same_call_retry(identity, sealed_specs, call)
         matched_spec = _matched_sealed_spec(sealed_specs, identity, call)
         if matched_spec is not None and matched_spec.get("terminal_outcome") == "unsent":
             identity["terminal_outcome"] = "unsent"
