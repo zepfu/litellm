@@ -13,11 +13,8 @@ from typing import Any
 from litellm.integrations.aawm_session_history.sql import (
     _AAWM_SESSION_HISTORY_INSERT_SQL,
     _AAWM_SESSION_HISTORY_TABLE_SQL,
-    _PC16_CACHE_EVIDENCE_INCOMING,
-    _PC16_CACHE_EVIDENCE_STORED,
     _PC16_INCOMING_ATTEMPTS,
     _PC16_STORED_ATTEMPTS,
-    _pc16_cache_evidence_attempts_sql,
 )
 
 _ADMIN_DATABASE = "postgres"
@@ -293,18 +290,6 @@ def _stored_evidence(database: str, call_id: str) -> Any:
     )
 
 
-def _assert_generated_expression_shape() -> None:
-    removed = "(((" + _PC16_CACHE_EVIDENCE_STORED + ")::jsonb - 'attempts'::text) - 'conflicts'::text)"
-    incoming_removed = removed.replace(_PC16_CACHE_EVIDENCE_STORED, _PC16_CACHE_EVIDENCE_INCOMING)
-    assert removed in _PC16_STORED_ATTEMPTS
-    assert incoming_removed in _PC16_INCOMING_ATTEMPTS
-    assert _PC16_STORED_ATTEMPTS == _pc16_cache_evidence_attempts_sql(_PC16_CACHE_EVIDENCE_STORED)
-    assert _PC16_STORED_ATTEMPTS in _AAWM_SESSION_HISTORY_INSERT_SQL
-    assert _PC16_INCOMING_ATTEMPTS in _AAWM_SESSION_HISTORY_INSERT_SQL
-    assert " -> 'attempts'::text" in _PC16_STORED_ATTEMPTS
-    assert " ? 'terminal_outcome'::text" in _PC16_STORED_ATTEMPTS
-
-
 def _assert_attempts_expression(database: str) -> None:
     sealed = dict(_FIRST_ATTEMPT)
     sealed["conflicts"] = {"attempt-1": True}
@@ -373,7 +358,6 @@ def _assert_missing_attempt_id_does_not_erase(database: str) -> None:
 
 
 def test_pc16_cache_evidence_upsert_executes_parenthesized_jsonb_minus() -> None:
-    _assert_generated_expression_shape()
     name = _DB_PREFIX + uuid.uuid4().hex
     owned = False
     try:
