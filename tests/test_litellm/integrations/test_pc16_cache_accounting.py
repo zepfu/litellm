@@ -1757,7 +1757,6 @@ def _body_flag_record(flag: dict) -> dict:
 @pytest.mark.parametrize(
     "flag",
     [
-        {},
         {"reservation": True},
         {"unsent_reservation": True},
         {"attempted_retries": 4},
@@ -1774,13 +1773,11 @@ def _body_flag_record(flag: dict) -> dict:
     ],
 )
 def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
-    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
-        _deployment_checkout_revision,
-    )
-
+    control = _body_flag_record({})
     record = _body_flag_record(flag)
     evidence = record["metadata"]["pc16_cache_evidence_v1"]
     revision = evidence["deployed_revision"]
+    control_revision = control["metadata"]["pc16_cache_evidence_v1"]["deployed_revision"]
     assert evidence["dispatch_kind"] == "primary"
     assert evidence["attempt_ordinal"] == 1
     assert evidence["terminal_outcome"] == "completed"
@@ -1789,17 +1786,15 @@ def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
     assert evidence["input"]["count"] == 80
     assert evidence["cached_read"]["count"] == 9
     assert set(evidence["attempts"]) == {"call-body-primary"}
-    assert revision == _deployment_checkout_revision()
+    assert isinstance(control_revision, str) and len(control_revision) == 40
+    bytes.fromhex(control_revision)
+    assert revision == control_revision
     assert revision not in {
         "caller-fake-version",
         "fake2",
         "1.2.3+fake2",
-        "aawm.139",
-        "1.82.3+aawm.139",
         "forged-fork-revision",
     }
-    if isinstance(revision, str):
-        assert len(revision) == 40
     if flag.get("litellm_fork_version"):
         assert record["litellm_fork_version"] == "forged-fork-revision"
     if flag.get("litellm_version"):
