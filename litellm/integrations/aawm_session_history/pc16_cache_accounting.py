@@ -11,6 +11,7 @@ import importlib
 import inspect
 import re
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 PC16_CACHE_EVIDENCE_KEY = "pc16_cache_evidence_v1"
@@ -60,7 +61,17 @@ _SECRET_KEY_RE = re.compile(
     r"raw_account|user_api_key|id_token)",
     re.IGNORECASE,
 )
-_DROPPED_VALUE_KEYS = frozenset({"prompt", "prompts", "messages", "input_text", "content", "tools"})
+_DROPPED_VALUE_KEYS = frozenset(
+    {
+        "prompt",
+        "prompts",
+        "messages",
+        "input_text",
+        "content",
+        "tools",
+        "account_label",
+    }
+)
 _SAFE_DERIVED_KEYS = frozenset({"cache_key_digest"})
 _FIELD_STATUS_VALUES = frozenset({"missing", "new", "equal", "changed"})
 _FINGERPRINT_LIST_KEYS = frozenset(
@@ -339,6 +350,17 @@ def _litellm_default_cache_zero(usage: Any) -> bool:
     return not _provider_set_cached_tokens(details)
 
 
+def _unstamped_nested_cache_dict(usage: Any) -> bool:
+    """A nested dict key alone is not a provider-reported zero."""
+
+    details = _detail_mapping(usage)
+    if not isinstance(details, Mapping):
+        return False
+    if details.get("cached_tokens_field_present") is True:
+        return False
+    return "cached_tokens" in details or "cachedTokens" in details
+
+
 def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     if _grok_timing_side_channel(metadata):
         # Timing side channels are not provider reads, even if a nested
@@ -375,12 +397,23 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
 
     presence = _presence(usage)
     state = presence.get("cached_tokens_state")
+    # An unstamped nested dictionary is stored history, not explicit zero.
+    if state == "explicit_zero" and _unstamped_nested_cache_dict(usage):
+        state = "unknown"
     if state in {"positive", "explicit_zero"}:
         parsed = _exact_int(presence.get("cached_tokens"))
         if parsed is None:
             saw_invalid = True
         else:
             candidates.append(parsed)
+
+    # A reconstructed 0 must not override a stamped missing. An inferred
+    # missing, with no stamp, still leaves an explicit Anthropic zero intact.
+    stamped_state = usage.get("cached_tokens_state") if isinstance(usage, Mapping) else None
+    if stamped_state == "missing":
+        candidates = [item for item in candidates if item > 0]
+        if not candidates:
+            return _missing()
 
     if saw_invalid and not candidates:
         return _invalid(semantic)
@@ -392,6 +425,22 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
     if len(distinct) != 1:
         return _invalid(semantic)
     return _from_int(distinct.pop(), semantic, write=False)
+
+
+def _exclusive_anthropic_input(usage: Any) -> bool:
+    """True only for Anthropic ``input_tokens``, which excludes cache components.
+
+    OpenAI ``prompt_tokens`` and Responses ``input_tokens`` already include
+    cached tokens. A stamped OpenAI details counter keeps that total inclusive.
+    """
+
+    if _first_explicit(usage, ("prompt_tokens",)) is not None:
+        return False
+    if _first_explicit(usage, ("input_tokens",)) is None:
+        return False
+    if _first_explicit(usage, _ANTHROPIC_READ_KEYS + _WRITE_KEYS) is None:
+        return False
+    return _maybe(_details(usage), "cached_tokens_field_present") is not True
 
 
 def _input_count(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -407,7 +456,7 @@ def _input_count(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
     if found is None:
         return _missing()
     base = _interpret_explicit(found[1], semantic)
-    if base.get("count") is None:
+    if base.get("count") is None or found[0] != "input_tokens" or not _exclusive_anthropic_input(usage):
         return base
     # Native Anthropic ``input_tokens`` excludes cache read and cache write.
     # Include each explicit component once. Cache write is not a read.
@@ -575,6 +624,8 @@ def build_pc16_attempt_evidence(
         ),
         "mirrored_observation": safe_identity.get("mirrored_observation") is True,
         "account_scope": _account_scope(safe_identity.get("account_scope")),
+        "started_at": _attempt_epoch(safe_identity.get("started_at")),
+        "completed_at": _attempt_epoch(safe_identity.get("completed_at")),
     }
     evidence.update(
         normalize_pc16_native_counts(
@@ -698,10 +749,61 @@ def _alias_name(metadata: Mapping[str, Any], inbound_alias: Any, wire_model: str
     return None
 
 
+def _hex_digest_text(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.lower().startswith("sha256:"):
+        text = text.split(":", 1)[1]
+    if _HEX_DIGEST_RE.fullmatch(text) is None:
+        return None
+    return text.lower()
+
+
+def _provenance_matches(candidate: Any, producer: Any) -> bool:
+    try:
+        module = importlib.import_module(producer[0])
+        token = getattr(module, producer[1])()
+    except Exception:  # noqa: BLE001 - a missing producer is an absent account
+        return False
+    return candidate is token
+
+
+def _server_verified_account_digest(metadata: Mapping[str, Any]) -> str | None:
+    """Digest this process already produced. Caller hex is not that digest."""
+
+    validated = metadata.get("aawm_validated_xai_oauth_server_account")
+    if isinstance(validated, Mapping) and _provenance_matches(
+        validated.get("aawm_server_provenance"),
+        (
+            "litellm.proxy.pass_through_endpoints.aawm_alias_routing.xai_oauth",
+            "validated_xai_oauth_server_account_provenance",
+        ),
+    ):
+        digest = _hex_digest_text(validated.get("xai_oauth_account_hash"))
+        if digest is not None:
+            return digest
+    try:
+        zen = importlib.import_module(
+            "litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime",
+        )
+    except Exception:  # noqa: BLE001 - zen selection is optional here
+        return None
+    selected = zen._selected_zen_provider_account_hash.get()
+    if not zen._is_opencode_provider_account_digest(selected):
+        return None
+    if metadata.get("provider_account_hash") != selected:
+        return None
+    return _hex_digest_text(selected)
+
+
 def _scope_from_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
-    digest = metadata.get("provider_account_hash") or metadata.get("scope_digest")
-    status = "trustworthy" if isinstance(digest, str) and _HEX_DIGEST_RE.fullmatch(digest) else "unavailable"
-    return _account_scope({"status": status, "scope_digest": digest})
+    # ``account_hash``, ``provider_account_hash``, and ``scope_digest`` stay
+    # unavailable when they are only caller hex. A label is never a digest.
+    digest = _server_verified_account_digest(metadata)
+    if digest is None:
+        return {"status": "unavailable", "scope_digest": None}
+    return _account_scope({"status": "trustworthy", "scope_digest": digest})
 
 
 def build_pc16_attempt_identity(
@@ -922,12 +1024,33 @@ def _attr(obj: Any, key: str) -> Any:
     return getattr(obj, key, None)
 
 
-def _authenticated_principal(kwargs: Any, metadata: Any) -> str | None:
-    """Principal from the proxy auth object only.
+def _raw_proxy_secret(value: str) -> bool:
+    """True for a raw proxy key. ``check_api_key`` already hashes ``sk-`` and JWTs."""
 
-    ``api_key_hash`` and ``user_api_key_hash`` count when they already sit on
-    ``user_api_key_dict``. Caller metadata, arbitrary hex, and client headers
-    are not a verified principal or account scope.
+    stripped = value.strip()
+    lowered = stripped.lower()
+    if not stripped or lowered.startswith("bearer ") or stripped.startswith("sk-"):
+        return True
+    parts = stripped.split(".")
+    return len(parts) == 3 and all(len(part) >= 8 for part in parts)
+
+
+def _hashed_proxy_key(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or _raw_proxy_secret(text):
+        return None
+    return text
+
+
+def _authenticated_principal(kwargs: Any, metadata: Any) -> str | None:
+    """Hashed proxy key from ``user_api_key_dict`` only.
+
+    ``UserAPIKeyAuth`` stores that hash on ``token``. ``api_key`` counts only
+    after the same object has replaced an ``sk-`` or JWT value with the hash.
+    ``user_id``, team, alias, email, metadata, and client headers are not a
+    principal. A raw key is never digested.
     """
 
     del metadata
@@ -940,14 +1063,16 @@ def _authenticated_principal(kwargs: Any, metadata: Any) -> str | None:
     for obj in objects:
         if obj is None:
             continue
+        token = _hashed_proxy_key(_attr(obj, "token"))
+        if token is not None:
+            return token
+        api_key = _hashed_proxy_key(_attr(obj, "api_key"))
+        if api_key is not None:
+            return api_key
         for field in _PC16_PRINCIPAL_FIELDS:
-            candidate = _attr(obj, field)
-            if not isinstance(candidate, str):
-                continue
-            text = candidate.strip()
-            if not text or text.lower().startswith("bearer ") or text.startswith("sk-"):
-                continue
-            return text
+            hashed = _hashed_proxy_key(_attr(obj, field))
+            if hashed is not None:
+                return hashed
     return None
 
 
@@ -1042,35 +1167,52 @@ def _validation_headers(kwargs: Any) -> dict[str, Any] | None:
     return None
 
 
-def _final_outbound_body(kwargs: Any) -> Mapping[str, Any] | None:
-    """Body captured at provider send after transformation.
+def _outbound_watermark(container: Mapping[str, Any]) -> bool:
+    """True when this container's body is the provider send, not ingress."""
 
-    ``additional_args.complete_input_dict`` is that retained send body.
-    ``proxy_server_request.body`` is the original ingress copy taken on
-    entry and is not the outbound serialization. Inbound ``messages`` are
-    not a substitute. Absence is ``final_wire_unavailable``.
+    mark = container.get("outbound_watermark")
+    if mark is True:
+        return True
+    if isinstance(mark, Mapping) and mark.get("upstream_sent") is not None:
+        return True
+    audit = container.get("watermark_input_audit")
+    return isinstance(audit, Mapping) and "upstream_sent" in audit
+
+
+def _watermarked_send_body(container: Any) -> Mapping[str, Any] | None:
+    if not isinstance(container, Mapping) or not _outbound_watermark(container):
+        return None
+    body = container.get("complete_input_dict")
+    if isinstance(body, Mapping) and len(body) > 0:
+        return body
+    return None
+
+
+def _final_outbound_body(kwargs: Any) -> Mapping[str, Any] | None:
+    """Provider-send body. Ingress is not egress.
+
+    ``complete_input_dict`` is final only when the same container carries an
+    outbound watermark. ``proxy_server_request.body`` is the original ingress
+    copy and is never the send body. Absence is ``final_wire_unavailable``.
     """
 
     if not isinstance(kwargs, Mapping):
         return None
-    candidates = []
+    containers: list[Any] = []
     additional = kwargs.get("additional_args")
     if isinstance(additional, Mapping):
-        candidates.append(additional.get("complete_input_dict"))
+        containers.append(additional)
     for logging_key in ("litellm_logging_obj", "logging_obj"):
         details = getattr(kwargs.get(logging_key), "model_call_details", None)
         if isinstance(details, Mapping):
-            nested = details.get("additional_args")
-            if isinstance(nested, Mapping):
-                candidates.append(nested.get("complete_input_dict"))
+            containers.append(details.get("additional_args"))
     details = kwargs.get("model_call_details")
     if isinstance(details, Mapping):
-        nested = details.get("additional_args")
-        if isinstance(nested, Mapping):
-            candidates.append(nested.get("complete_input_dict"))
-    for candidate in candidates:
-        if isinstance(candidate, Mapping) and len(candidate) > 0:
-            return candidate
+        containers.append(details.get("additional_args"))
+    for container in containers:
+        body = _watermarked_send_body(container)
+        if body is not None:
+            return body
     return None
 
 
@@ -1121,7 +1263,7 @@ def _cache_key(body: Mapping[str, Any]) -> Any:
 
 def _retention(body: Mapping[str, Any]) -> dict[str, Any] | None:
     kept = {}
-    for key in ("store", "retention", "expires_at"):
+    for key in ("store", "retention", "expires_at", "prompt_cache_retention"):
         if key in body:
             kept[key] = body.get(key)
     return kept or None
@@ -1188,6 +1330,49 @@ def _server_workload_flags(metadata: Any) -> dict[str, bool]:
     return flags
 
 
+def _attempt_epoch(value: Any) -> float | None:
+    """UTC epoch seconds for one attempt clock.
+
+    Numbers, numeric strings, and datetimes match comparison ``_as_epoch``.
+    RFC3339 seal timestamps are converted here so the stored value is a
+    number. A non-numeric string that is not a zoned timestamp stays null.
+    """
+
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            return float(cleaned)
+        except ValueError:
+            return _rfc3339_epoch(cleaned)
+    timestamp = getattr(value, "timestamp", None)
+    if callable(timestamp):
+        try:
+            return float(timestamp())
+        except (TypeError, ValueError, OSError):
+            return None
+    return None
+
+
+def _rfc3339_epoch(value: str) -> float | None:
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        return float(parsed.timestamp())
+    except (TypeError, ValueError, OSError):
+        return None
+
+
 def _logging_clock(kwargs: Any, name: str) -> Any:
     if not isinstance(kwargs, Mapping):
         return None
@@ -1203,6 +1388,41 @@ def _logging_clock(kwargs: Any, name: str) -> Any:
     return None
 
 
+def _assign_attempt_clocks(
+    identity: dict[str, Any],
+    matched_spec: Mapping[str, Any] | None,
+    call: Mapping[str, Any],
+) -> None:
+    """Put this attempt's own clocks on identity before evidence is built."""
+
+    if matched_spec is not None:
+        identity["started_at"] = matched_spec.get("started_at")
+        identity["completed_at"] = matched_spec.get("completed_at")
+        return
+    identity["started_at"] = _attempt_epoch(_logging_clock(call, "start_time"))
+    identity["completed_at"] = _attempt_epoch(_logging_clock(call, "end_time"))
+    if identity.get("terminal_outcome") == "unsent":
+        identity["started_at"] = None
+        identity["completed_at"] = None
+
+
+def _comparison_clock(
+    identity: Mapping[str, Any],
+    kwargs: Any,
+    field: str,
+    logging_name: str,
+) -> float | None:
+    """Use the attempt clock already chosen for this identity.
+
+    A missing key falls back to this callback's own logging clock. A present
+    null stays null, so a sealed attempt does not borrow the row clock.
+    """
+
+    if field in identity:
+        return _attempt_epoch(identity.get(field))
+    return _attempt_epoch(_logging_clock(kwargs, logging_name))
+
+
 def _side_channel(metadata: Any, count_metadata: Any) -> bool:
     for source in (count_metadata, metadata):
         if not isinstance(source, Mapping):
@@ -1216,7 +1436,9 @@ def _side_channel(metadata: Any, count_metadata: Any) -> bool:
 
 
 def _scope_ready(attempt: Mapping[str, Any]) -> bool:
-    for key in _PC16_SCOPE_TOKENS:
+    # Account is not required. A missing account is not a scope switch.
+    required = tuple(key for key in _PC16_SCOPE_TOKENS if key != "account_scope_digest")
+    for key in required:
         value = attempt.get(key)
         if not isinstance(value, str) or not value.strip():
             return False
@@ -1322,8 +1544,8 @@ def _shipped_comparison(
         "retention": _retention(body),
         "session_headers": session_headers,
         "compaction": _compaction_requested(metadata, identity),
-        "started_at": _logging_clock(kwargs, "start_time"),
-        "completed_at": _logging_clock(kwargs, "end_time"),
+        "started_at": _comparison_clock(identity, kwargs, "started_at", "start_time"),
+        "completed_at": _comparison_clock(identity, kwargs, "completed_at", "end_time"),
         "proxy_response_cache": proxy_response_cache is True,
     }
     if ingress is not None:
@@ -1340,6 +1562,24 @@ def _shipped_comparison(
         bounded["provider_reported_cause"] = cause.strip()
     if not _scope_ready(bounded):
         return _named_unavailable(build, attempt_id, "scope_mismatch"), None, empty_dispatch
+    account_digest = bounded.get("account_scope_digest")
+    if not isinstance(account_digest, str) or not account_digest.strip():
+        # Missing account is not a proven switch, so do not walk predecessors.
+        try:
+            comparison = build(
+                current=bounded,
+                predecessor=None,
+                nearer_rejected_reason=None,
+            )
+        except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
+            return {"availability": "unavailable", "reason": "diagnostic_failure"}, None, empty_dispatch
+        if not isinstance(comparison, dict):
+            return {"availability": "unavailable", "reason": "diagnostic_failure"}, None, empty_dispatch
+        dispatch = _dispatch_marks(bounded)
+        stored = _strip_secrets(bounded)
+        if not isinstance(stored, dict):
+            stored = None
+        return comparison, stored, dispatch
     try:
         predecessor, nearer_reason = lookup(bounded)
         comparison = build(
@@ -1443,8 +1683,9 @@ def _cancelled_dispatch(value: Any) -> bool:
 
 
 def _map_sealed_outcome(outcome: Any) -> str | None:
+    # These calls never reached the provider. They stay unsent, not a send.
     if outcome in {"synthetic", "pre_send_aborted"}:
-        return None
+        return "unsent"
     if outcome in {"dispatch_exception", "error"}:
         return "failed"
     if outcome == "disconnected":
@@ -1452,6 +1693,88 @@ def _map_sealed_outcome(outcome: Any) -> str | None:
     if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
         return outcome
     return "failed"
+
+
+def _sealed_attempt_times(entry: Mapping[str, Any], outcome: str) -> tuple[float | None, float | None]:
+    """Dispatch and completion epochs from this seal only.
+
+    ``followup_started_at_utc`` is not the dispatch start. An unsent attempt
+    has neither clock. A missing seal field stays null.
+    """
+
+    if outcome == "unsent":
+        return None, None
+    return (
+        _attempt_epoch(entry.get("dispatched_at_utc")),
+        _attempt_epoch(entry.get("native_terminal_observed_at_utc")),
+    )
+
+
+def _sealed_component(field: Any) -> Any:
+    """One ``to_attempt_fields`` usage component. Absent stays absent."""
+
+    if not isinstance(field, Mapping):
+        return None
+    state = field.get("state")
+    if state in {None, "absent"}:
+        return None
+    if state == "invalid":
+        return "invalid"
+    if state == "reported":
+        value = field.get("value")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return "invalid"
+        return value
+    return None
+
+
+def _sealed_native_usage(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Native tokens from a sealed attempt. Labels and account hashes are not copied."""
+
+    input_value = _sealed_component(entry.get("input_tokens"))
+    cached_value = _sealed_component(entry.get("cached_tokens"))
+    if input_value is None and cached_value is None:
+        return None
+    usage: dict[str, Any] = {}
+    if input_value is not None:
+        usage["input_tokens"] = input_value
+    if cached_value is not None:
+        # OpenAI Responses input already includes cached tokens. Presence makes
+        # a reported zero explicit and an invalid counter invalid.
+        usage["input_tokens_details"] = {
+            "cached_tokens": cached_value,
+            "cached_tokens_field_present": True,
+        }
+    return usage
+
+
+def _sealed_attempt_id(
+    *,
+    explicit: str | None,
+    call_id: str | None,
+    logical: str | None,
+    primary_call_id: str | None,
+    kind: str,
+    ordinal: int,
+) -> str | None:
+    """Same id the callback uses. Do not mint ``call:primary:1`` beside ``call``.
+
+    The primary dispatch uses its litellm call id. A retry or fallback keeps
+    a distinct id: its own call id when that id is not the primary's, otherwise
+    ``logical:kind:ordinal``.
+    """
+
+    if explicit is not None:
+        return explicit
+    if ordinal == 1 and call_id and kind in {"primary", "reservation"}:
+        return call_id
+    owns_call = call_id is not None and call_id != primary_call_id and (logical is None or call_id != logical)
+    if owns_call and kind in {"retry", "fallback"}:
+        return call_id
+    base = logical or call_id
+    if base is None:
+        return None
+    return f"{base}:{kind}:{ordinal}"
 
 
 def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1462,6 +1785,12 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
     attempts = namespace.get("attempts")
     if not isinstance(attempts, Mapping):
         return []
+    logical = _clean_text(metadata.get("logical_request_id")) or _clean_text(metadata.get("logical_call_id"))
+    primary_call_id = None
+    for entry in attempts.values():
+        if isinstance(entry, Mapping) and _ordinal_int(entry.get("ordinal"), 0) == 1:
+            primary_call_id = _clean_text(entry.get("litellm_call_id"))
+            break
     specs: list[dict[str, Any]] = []
     for key, entry in attempts.items():
         if not isinstance(entry, Mapping):
@@ -1482,15 +1811,28 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
         outcome = _map_sealed_outcome(entry.get("terminal_outcome"))
         if outcome is None:
             continue
-        call_id = _clean_text(entry.get("litellm_call_id")) or _clean_text(entry.get("attempt_id"))
+        if outcome == "unsent":
+            kind = "reservation"
+        call_id = _clean_text(entry.get("litellm_call_id"))
+        started_at, completed_at = _sealed_attempt_times(entry, outcome)
         specs.append(
             {
                 "attempt_ordinal": ordinal,
                 "dispatch_kind": kind,
                 "terminal_outcome": outcome,
-                "attempt_id": _clean_text(entry.get("attempt_id"))
-                or (f"{call_id}:{kind}:{ordinal}" if call_id else None),
+                "started_at": started_at,
+                "completed_at": completed_at,
+                "attempt_id": _sealed_attempt_id(
+                    explicit=_clean_text(entry.get("attempt_id")),
+                    call_id=call_id,
+                    logical=logical,
+                    primary_call_id=primary_call_id,
+                    kind=kind,
+                    ordinal=ordinal,
+                ),
+                "litellm_call_id": call_id,
                 "wire_model": entry.get("model"),
+                "native_usage": _sealed_native_usage(entry),
                 "sort": ordinal,
             }
         )
@@ -1539,6 +1881,8 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
                 "attempt_id": f"{logical}:{kind}:{index}",
                 "wire_model": item.get("model"),
                 "resolved_provider": item.get("custom_llm_provider"),
+                "started_at": None,
+                "completed_at": None,
                 "sort": index,
             }
         )
@@ -1554,6 +1898,35 @@ def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) ->
 
 def _attempt_snapshot(evidence: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in evidence.items() if key not in {"attempts", "conflicts"}}
+
+
+def _same_sealed_dispatch(
+    spec: Mapping[str, Any],
+    identity: Mapping[str, Any],
+    call: Mapping[str, Any],
+) -> bool:
+    """A sealed attempt and this callback are one dispatch."""
+
+    spec_attempt = _clean_text(spec.get("attempt_id"))
+    current_attempt = _clean_text(identity.get("attempt_id"))
+    if spec_attempt is not None and current_attempt is not None and spec_attempt == current_attempt:
+        return True
+    spec_call = _clean_text(spec.get("litellm_call_id"))
+    current_call = _clean_text(call.get("litellm_call_id"))
+    if spec_call is None or current_call is None or spec_call != current_call:
+        return False
+    return spec.get("attempt_ordinal") == identity.get("attempt_ordinal")
+
+
+def _matched_sealed_spec(
+    specs: list[dict[str, Any]],
+    identity: Mapping[str, Any],
+    call: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    for spec in specs:
+        if _same_sealed_dispatch(spec, identity, call):
+            return spec
+    return None
 
 
 def _evidence_for_spec(
@@ -1597,7 +1970,16 @@ def _evidence_for_spec(
     identity["terminal_outcome"] = spec.get("terminal_outcome")
     identity["dispatch_kind"] = spec.get("dispatch_kind")
     identity["attempt_ordinal"] = spec.get("attempt_ordinal")
-    return build_pc16_attempt_evidence(identity=identity, usage=None, metadata=prior_meta)
+    if spec.get("attempt_id"):
+        identity["attempt_id"] = spec.get("attempt_id")
+    identity["started_at"] = spec.get("started_at")
+    identity["completed_at"] = spec.get("completed_at")
+    # Sealed native tokens only. Do not replace them with a missing usage.
+    return build_pc16_attempt_evidence(
+        identity=identity,
+        usage=spec.get("native_usage"),
+        metadata=prior_meta,
+    )
 
 
 def _discard_caller_pc16_metadata(metadata: dict[str, Any]) -> None:
@@ -1635,12 +2017,6 @@ def attach_pc16_generation_evidence(
     try:
         route = metadata.get("passthrough_route_family") or metadata.get("route_family")
         endpoint = metadata.get("user_api_key_request_route") or call_type
-        count_metadata = _count_metadata_for_side_channel(
-            metadata,
-            resolved_provider=resolved_provider,
-            resolved_model=wire_model,
-            usage=usage,
-        )
         identity = build_pc16_attempt_identity(
             metadata=metadata,
             kwargs=call,
@@ -1651,6 +2027,20 @@ def attach_pc16_generation_evidence(
             environment=environment,
             deployed_revision=deployed_revision,
             inbound_alias=inbound_alias,
+        )
+        sealed_specs = _prior_dispatches(metadata, call)
+        matched_spec = _matched_sealed_spec(sealed_specs, identity, call)
+        if matched_spec is not None and matched_spec.get("terminal_outcome") == "unsent":
+            identity["terminal_outcome"] = "unsent"
+            identity["dispatch_kind"] = "reservation"
+        _assign_attempt_clocks(identity, matched_spec, call)
+        if usage is None and isinstance(matched_spec, Mapping) and matched_spec.get("native_usage"):
+            usage = matched_spec.get("native_usage")
+        count_metadata = _count_metadata_for_side_channel(
+            metadata,
+            resolved_provider=resolved_provider,
+            resolved_model=wire_model,
+            usage=usage,
         )
         scope = identity.get("account_scope")
         extension_context = {
@@ -1671,7 +2061,10 @@ def attach_pc16_generation_evidence(
         if not isinstance(evidence, dict):
             return evidence
         attempts: dict[str, Any] = {}
-        for spec in _prior_dispatches(metadata, call):
+        for spec in sealed_specs:
+            if _same_sealed_dispatch(spec, identity, call):
+                # The sealed row and this callback are one dispatch.
+                continue
             prior = _evidence_for_spec(
                 spec,
                 metadata=metadata,

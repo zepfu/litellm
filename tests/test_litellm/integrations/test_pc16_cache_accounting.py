@@ -1,5 +1,6 @@
 """Native PC16 cache-count and attempt-identity tests."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -406,7 +407,8 @@ def test_session_history_record_keeps_allowlisted_evidence() -> None:
     assert evidence["alias"] == "basic"
     assert evidence["endpoint"] == "/openai_passthrough/responses"
     assert evidence["cached_read"]["state"] == "explicit_zero"
-    assert evidence["account_scope"]["status"] == "trustworthy"
+    assert evidence["account_scope"]["status"] == "unavailable"
+    assert evidence["account_scope"]["scope_digest"] is None
     assert evidence["input_normalized"] is True
 
 
@@ -820,3 +822,294 @@ def test_stored_evidence_distinguishes_first_and_later_warm_followups() -> None:
     assert third["metadata"]["pc16_cache_evidence_v1"]["classification"]["phase"] == "warm"
     assert third["metadata"]["pc16_cache_evidence_v1"]["classification"]["first_followup"] is False
     clear_pc16_predecessor_registry()
+
+
+def _send_body() -> dict:
+    return {
+        "messages": [{"role": "user", "content": "hello"}],
+        "prompt_cache_retention": "24h",
+    }
+
+
+def test_openai_responses_input_stays_inclusive_and_stamped_missing_wins() -> None:
+    counted = normalize_pc16_native_counts(
+        {
+            "input_tokens": 100,
+            "input_tokens_details": {
+                "cached_tokens": 80,
+                "cached_tokens_field_present": True,
+            },
+        }
+    )
+    prompt_shape = normalize_pc16_native_counts(
+        {
+            "prompt_tokens": 100,
+            "input_tokens": 100,
+            "prompt_tokens_details": {
+                "cached_tokens": 80,
+                "cached_tokens_field_present": True,
+            },
+        }
+    )
+    unstamped = normalize_pc16_native_counts(
+        {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 0}}
+    )
+    stamped_missing = normalize_pc16_native_counts(
+        {
+            "cached_tokens_state": "missing",
+            "prompt_tokens": 11,
+            "cache_read_input_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 0},
+        }
+    )
+
+    assert counted["input"]["count"] == 100
+    assert counted["cached_read"]["count"] == 80
+    assert prompt_shape["input"]["count"] == 100
+    assert prompt_shape["cached_read"]["count"] == 80
+    assert unstamped["input"]["count"] == 100
+    assert unstamped["cached_read"]["state"] != "explicit_zero"
+    assert unstamped["cached_read"]["state"] == "unknown"
+    assert stamped_missing["cached_read"]["state"] == "missing"
+    assert stamped_missing["cached_read"]["count"] is None
+
+
+def test_overlaid_account_hash_is_unavailable_and_label_is_dropped() -> None:
+    overlaid = "ab" * 32
+    identity = build_pc16_attempt_identity(
+        metadata={
+            "logical_call_id": "logical-overlay",
+            "provider_account_hash": overlaid,
+            "scope_digest": "cd" * 32,
+            "account_hash": "ef" * 32,
+            "account_label": "raw-account-label",
+        },
+        kwargs={"litellm_call_id": "call-overlay"},
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        route="codex_responses",
+    )
+
+    assert identity["account_scope"] == {"status": "unavailable", "scope_digest": None}
+    assert "raw-account-label" not in str(identity)
+    assert overlaid not in str(identity["account_scope"])
+
+
+def test_token_principal_digest_and_user_id_is_not_a_principal() -> None:
+    import json
+
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        _retention,
+    )
+
+    assert _retention({"store": False, "prompt_cache_retention": "24h"}) == {
+        "store": False,
+        "prompt_cache_retention": "24h",
+    }
+    metadata = {"session_id": "principal-session", "logical_call_id": "call-principal"}
+    kwargs = {
+        "litellm_call_id": "call-principal",
+        "user_api_key_dict": SimpleNamespace(token="hashed-proxy-token"),
+        "additional_args": {
+            "complete_input_dict": _send_body(),
+            "outbound_watermark": {"upstream_sent": True},
+        },
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+    }
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        usage={
+            "input_tokens": 100,
+            "input_tokens_details": {
+                "cached_tokens": 80,
+                "cached_tokens_field_present": True,
+            },
+        },
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+        deployed_revision="rev",
+    )
+
+    assert evidence is not None
+    digest = evidence["bounded_attempt"]["principal_digest"]
+    assert isinstance(digest, str) and len(digest) == 64
+    assert digest != "hashed-proxy-token"
+    rendered = json.dumps(evidence)
+    assert "hashed-proxy-token" not in rendered
+    assert evidence["input"]["count"] == 100
+    assert evidence["comparison"]["reason"] != "scope_mismatch"
+
+    bare = attach_pc16_generation_evidence(
+        metadata={"session_id": "principal-session", "logical_call_id": "call-user"},
+        kwargs={
+            "litellm_call_id": "call-user",
+            "user_api_key_dict": SimpleNamespace(user_id="user-only"),
+            "additional_args": {
+                "complete_input_dict": _send_body(),
+                "outbound_watermark": {"upstream_sent": True},
+            },
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+            "litellm_params": {
+                "proxy_server_request": {"body": _send_body(), "headers": {}},
+            },
+        },
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+    assert bare is not None
+    assert bare["comparison"]["reason"] == "identity_unavailable"
+    assert "bounded_attempt" not in bare
+    assert "user-only" not in json.dumps(bare)
+
+    unmarked = attach_pc16_generation_evidence(
+        metadata={"session_id": "principal-session", "logical_call_id": "call-ingress"},
+        kwargs={
+            "litellm_call_id": "call-ingress",
+            "user_api_key_dict": SimpleNamespace(token="hashed-proxy-token"),
+            "additional_args": {"complete_input_dict": _send_body()},
+            "litellm_params": {"proxy_server_request": {"body": _send_body()}},
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+    assert unmarked is not None
+    assert unmarked["comparison"]["reason"] == "final_wire_unavailable"
+    assert "bounded_attempt" not in unmarked
+
+
+def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
+    import json
+
+    metadata = {
+        "session_id": "sealed-session",
+        "logical_call_id": "logical-sealed",
+        "provider_account_hash": "ab" * 32,
+        "codex_prompt_cache_v1": {
+            "attempts": {
+                "1": {
+                    "ordinal": 1,
+                    "litellm_call_id": "call-sealed",
+                    "terminal_outcome": "completed",
+                    "model": "gpt-6-luna",
+                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
+                    "dispatched_at_utc": "2026-12-16T00:00:10Z",
+                    "native_terminal_observed_at_utc": "2026-12-16T00:00:12Z",
+                    "account_label": "raw-account-label",
+                    "account_hash": "ab" * 32,
+                    "input_tokens": {
+                        "state": "reported",
+                        "value": 100,
+                        "source": "response.usage.input_tokens",
+                    },
+                    "cached_tokens": {
+                        "state": "reported",
+                        "value": 80,
+                        "source": "response.usage.input_tokens_details.cached_tokens",
+                    },
+                },
+                "2": {
+                    "ordinal": 2,
+                    "litellm_call_id": "call-sealed-retry",
+                    "terminal_outcome": "failed",
+                    "retry_parent": {"litellm_call_id": "call-sealed", "ordinal": 1},
+                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
+                    "dispatched_at_utc": "2026-12-16T00:01:00Z",
+                    "model": "gpt-6-luna",
+                    "account_label": "raw-account-label",
+                    "input_tokens": {"state": "reported", "value": 40, "source": "response.usage.input_tokens"},
+                    "cached_tokens": {
+                        "state": "reported",
+                        "value": 10,
+                        "source": "response.usage.input_tokens_details.cached_tokens",
+                    },
+                },
+            }
+        },
+    }
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={
+            "litellm_call_id": "call-sealed",
+            "start_time": datetime(2026, 12, 16, 0, 5, tzinfo=UTC),
+            "end_time": datetime(2026, 12, 16, 0, 5, 30, tzinfo=UTC),
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage=None,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+
+    assert evidence is not None
+    attempts = evidence["attempts"]
+    assert evidence["attempt_id"] == "call-sealed"
+    assert evidence["logical_call_id"] == "logical-sealed"
+    assert "call-sealed:primary:1" not in attempts
+    assert set(attempts) == {"call-sealed", "call-sealed-retry"}
+    assert attempts["call-sealed"]["dispatch_kind"] == "primary"
+    assert attempts["call-sealed"]["input"]["count"] == 100
+    assert attempts["call-sealed"]["cached_read"]["count"] == 80
+    assert attempts["call-sealed-retry"]["dispatch_kind"] == "retry"
+    assert attempts["call-sealed-retry"]["logical_call_id"] == "logical-sealed"
+    assert attempts["call-sealed-retry"]["attempt_id"] != evidence["attempt_id"]
+    assert attempts["call-sealed-retry"]["input"]["count"] == 40
+    primary_started = datetime.fromisoformat("2026-12-16T00:00:10+00:00").timestamp()
+    primary_completed = datetime.fromisoformat("2026-12-16T00:00:12+00:00").timestamp()
+    retry_started = datetime.fromisoformat("2026-12-16T00:01:00+00:00").timestamp()
+    row_started = datetime(2026, 12, 16, 0, 5, tzinfo=UTC).timestamp()
+    assert attempts["call-sealed"]["started_at"] == primary_started
+    assert attempts["call-sealed"]["completed_at"] == primary_completed
+    assert attempts["call-sealed-retry"]["started_at"] == retry_started
+    assert attempts["call-sealed-retry"]["completed_at"] is None
+    assert attempts["call-sealed"]["started_at"] != row_started
+    assert attempts["call-sealed-retry"]["started_at"] != attempts["call-sealed"]["started_at"]
+    rendered = json.dumps(evidence)
+    assert "raw-account-label" not in rendered
+    assert evidence["account_scope"]["status"] == "unavailable"
+    assert "response_cost" not in evidence
+
+    aborted = {
+        "session_id": "aborted-session",
+        "logical_call_id": "logical-aborted",
+        "codex_prompt_cache_v1": {
+            "attempts": {
+                "1": {
+                    "ordinal": 1,
+                    "litellm_call_id": "call-aborted",
+                    "terminal_outcome": "pre_send_aborted",
+                    "followup_started_at_utc": "2026-12-16T00:09:00Z",
+                    "model": "gpt-6-luna",
+                    "account_label": "raw-account-label",
+                    "input_tokens": {"state": "absent", "value": None, "source": None},
+                    "cached_tokens": {"state": "absent", "value": None, "source": None},
+                }
+            }
+        },
+    }
+    unsent = attach_pc16_generation_evidence(
+        metadata=aborted,
+        kwargs={
+            "litellm_call_id": "call-aborted",
+            "start_time": datetime(2026, 12, 16, 0, 5, tzinfo=UTC),
+            "end_time": datetime(2026, 12, 16, 0, 5, 30, tzinfo=UTC),
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage={"prompt_tokens": 10, "completion_tokens": 1},
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    assert unsent is not None
+    assert unsent["terminal_outcome"] == "unsent"
+    assert unsent["dispatch_kind"] == "reservation"
+    assert unsent["attempt_id"] == "call-aborted"
+    assert list(unsent["attempts"]) == ["call-aborted"]
+    assert unsent["attempts"]["call-aborted"]["terminal_outcome"] == "unsent"
+    assert unsent["attempts"]["call-aborted"]["started_at"] is None
+    assert unsent["attempts"]["call-aborted"]["completed_at"] is None
+    assert "raw-account-label" not in json.dumps(unsent)
+    assert "response_cost_usd" not in unsent
