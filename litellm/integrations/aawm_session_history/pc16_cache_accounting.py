@@ -1065,6 +1065,15 @@ _PC16_WORKLOAD_TOKENS = {
     "subagent": ("_pc16_subagent_token", _PC16_SUBAGENT_TOKEN),
     "auto_review": ("_pc16_auto_review_token", _PC16_AUTO_REVIEW_TOKEN),
 }
+# Drop these by key. A deep copy is a new object, and safe_json_dumps
+# stringifies that object if the key is still present.
+_PC16_PROCESS_MARKER_KEYS = frozenset(
+    {
+        "_pc16_memory_token",
+        "_pc16_validation_token",
+        *(key for key, _token in _PC16_WORKLOAD_TOKENS.values()),
+    }
+)
 _PC16_AUTO_REVIEW_ALIASES = frozenset(
     {"codex-auto-review", "auto-review", "chatgpt/codex-auto-review"}
 )
@@ -1697,11 +1706,40 @@ def _server_workload_kind(metadata: Mapping[str, Any]) -> str | None:
 
 
 def _pop_matched_workload_tokens(metadata: dict[str, Any]) -> None:
-    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
-        metadata.pop("_pc16_memory_token", None)
-    for _name, (key, token) in _PC16_WORKLOAD_TOKENS.items():
-        if metadata.get(key) is token:
-            metadata.pop(key, None)
+    """Remove process markers by key. Identity is not required."""
+
+    for key in _PC16_PROCESS_MARKER_KEYS:
+        metadata.pop(key, None)
+
+
+def without_pc16_process_markers(value: Any, _seen: set[int] | None = None) -> Any:
+    """Copy for logs and durable JSON. Classified fields stay; markers do not."""
+
+    if _seen is None:
+        _seen = set()
+    if isinstance(value, dict):
+        identity = id(value)
+        if identity in _seen:
+            return {}
+        _seen.add(identity)
+        cleaned = {
+            key: without_pc16_process_markers(item, _seen)
+            for key, item in value.items()
+            if isinstance(key, str) and key not in _PC16_PROCESS_MARKER_KEYS
+        }
+        _seen.discard(identity)
+        return cleaned
+    if isinstance(value, list):
+        identity = id(value)
+        if identity in _seen:
+            return []
+        _seen.add(identity)
+        cleaned = [without_pc16_process_markers(item, _seen) for item in value]
+        _seen.discard(identity)
+        return cleaned
+    if isinstance(value, tuple):
+        return tuple(without_pc16_process_markers(item, _seen) for item in value)
+    return value
 
 
 def _apply_server_workload_kind(metadata: dict[str, Any], kind: str) -> None:
@@ -1749,12 +1787,27 @@ def restamp_pc16_server_workload_body(request: Any, body: Any) -> bool:
 
 
 def _subagent_header_established(subagent_header: Any) -> bool:
+    """True only for a server-established value a caller actually passed."""
+
     if not isinstance(subagent_header, str):
         return False
     cleaned = subagent_header.strip()
     if not cleaned or cleaned.casefold() == "memory_consolidation":
         return False
     return True
+
+
+def _client_subagent_claim(request: Any) -> bool:
+    """A client header is ambiguous context, not a child association."""
+
+    headers = getattr(request, "headers", None)
+    if not isinstance(headers, Mapping):
+        return False
+    for key, value in headers.items():
+        if not isinstance(key, str) or key.lower() != "x-openai-subagent":
+            continue
+        return isinstance(value, str) and bool(value.strip())
+    return False
 
 
 def _validation_header_present(headers: Any) -> bool:
@@ -1779,17 +1832,20 @@ def note_pc16_codex_responses_ingress(
 
     ``responses_api`` and the OpenAI ``/v1/responses`` passthrough call this.
     An empty ``UserAPIKeyAuth`` does not. Caller ``thread_source``, alias
-    strings, and quota exemption are not read. The token is an in-process
-    object; a serialized copy is not this object. ``subagent_header`` is a
-    child the server already established, not a review-policy exemption.
+    strings, and quota exemption are not read. Ordinary requires an
+    established Codex Responses workload and no child, review, or memory
+    ambiguity. ``subagent_header`` is a child a caller already established
+    on the server. A client ``x-openai-subagent`` header, user-agent, or
+    originator is not that association. With none, the request stays
+    unstamped: not ordinary and not subagent. The token is an in-process
+    object; a serialized copy is not this object.
     """
 
     if not isinstance(body, dict):
         return False
     headers = getattr(request, "headers", None)
-    established = server_established or _codex_native_responses_request(request)
-    if _server_auto_review_established(request, resolved_alias):
-        established = True
+    auto_review = _server_auto_review_established(request, resolved_alias)
+    established = server_established or _codex_native_responses_request(request) or auto_review
     needs_workload = _verified_proxy_principal(user_api_key_dict) and established
     metadata = _responses_metadata(
         body,
@@ -1801,10 +1857,14 @@ def note_pc16_codex_responses_ingress(
         stamp_pc16_server_validation_marker(metadata, headers)
     if not needs_workload:
         return False
-    if _subagent_header_established(subagent_header):
+    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
+        kind = "memory"
+    elif _subagent_header_established(subagent_header):
         kind = "subagent"
-    elif _server_auto_review_established(request, resolved_alias):
+    elif auto_review:
         kind = "auto_review"
+    elif _client_subagent_claim(request):
+        return False
     else:
         kind = "ordinary"
     _apply_server_workload_kind(metadata, kind)
@@ -1829,8 +1889,9 @@ def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]
     caller booleans are not ingress. No synthetic server token exists, so
     a client synthetic flag stays false. A server copy may leave the
     canonical token on a nested body; that token is copied onto this
-    metadata dict before it is removed. Matched tokens are removed so
-    persisted JSON does not keep the raw sentinel.
+    metadata dict before it is removed. Marker keys are then removed
+    even when the value is a copied object, so durable JSON does not
+    keep a stringified sentinel. Classified flags are already set.
     """
 
     if isinstance(metadata, dict) and _server_workload_kind(metadata) is None:
@@ -1863,11 +1924,7 @@ def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]
         for name, (value, token) in seen.items():
             if value is token:
                 flags[f"is_{name}"] = True
-    if memory is _PC16_MEMORY_TOKEN:
-        metadata.pop("_pc16_memory_token", None)
-    for name, (value, token) in seen.items():
-        if value is token:
-            metadata.pop(_PC16_WORKLOAD_TOKENS[name][0], None)
+    _pop_matched_workload_tokens(metadata)
     for nested in _workload_metadata_dicts(kwargs):
         _pop_matched_workload_tokens(nested)
     return flags
@@ -2242,6 +2299,16 @@ def _shipped_classification(
     except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return {"workload": "unknown"}
     if isinstance(result, dict):
+        # An empty registry after restart or eviction is not a new session.
+        # Leave phase unset so the report SQL can still tell the session's
+        # first durable row from a missing predecessor.
+        if (
+            relation == "unknown"
+            and not isinstance(comparison.get("predecessor_attempt_id"), str)
+            and result.get("timing_only_side_channel") is not True
+            and result.get("phase") in {"cold", "unknown"}
+        ):
+            result = {**result, "phase": None}
         return result
     return {"workload": "unknown"}
 

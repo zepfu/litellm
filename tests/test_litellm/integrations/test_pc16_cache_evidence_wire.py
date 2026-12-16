@@ -701,21 +701,13 @@ async def test_empty_principal_and_chat_completions_stay_unknown(
     assert chat_evidence["classification"]["workload"] == "unknown"
 
 
-@pytest.mark.asyncio
-async def test_cached_inventory_body_stays_ordinary_when_quota_is_exempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from fastapi import Response
-
+def _install_quota_exempt_inventory(monkeypatch: pytest.MonkeyPatch, route: dict) -> None:
     from litellm.proxy.common_utils.http_parsing_utils import (
-        _safe_get_request_parsed_body,
         _safe_set_request_parsed_body,
     )
     from litellm.proxy.pass_through_endpoints.aawm_request_policy.observability_metadata import (
         _merge_litellm_metadata,
     )
-
-    route = _install_responses_route(monkeypatch)
 
     async def _select(request, request_body=None, **kwargs):
         del kwargs
@@ -736,8 +728,23 @@ async def test_cached_inventory_body_stays_ordinary_when_quota_is_exempt(
         "select_and_bind_direct_codex_oauth_inventory",
         _select,
     )
-    # No Codex-native marker. The inventory bind is the positive ordinary stamp.
-    # Quota exemption plus a caller subagent header must not become subagent.
+
+
+@pytest.mark.asyncio
+async def test_cached_inventory_body_stays_unknown_when_client_claims_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy.common_utils.http_parsing_utils import (
+        _safe_get_request_parsed_body,
+    )
+
+    route = _install_responses_route(monkeypatch)
+    _install_quota_exempt_inventory(monkeypatch, route)
+    # The inventory bind proves the route. A client child header is not
+    # ordinary work and is not a server child association. Quota exemption
+    # still is not a child label.
     request = _http_request(
         "/openai_passthrough/v1/responses",
         _untrusted_ordinary_body(),
@@ -752,20 +759,89 @@ async def test_cached_inventory_body_stays_ordinary_when_quota_is_exempt(
     cached = _safe_get_request_parsed_body(request)
     assert isinstance(cached, dict)
     cached_evidence = _callback_evidence(cached["litellm_metadata"])
-    assert cached_evidence["classification"]["workload"] == "ordinary"
-    assert cached_evidence["classification"]["workload_source"] == "ingress"
+    assert cached_evidence["classification"]["workload"] == "unknown"
+    assert cached_evidence["classification"]["workload"] != "ordinary"
     assert cached_evidence["classification"]["workload"] != "subagent"
     assert "_pc16_" not in json.dumps(cached["litellm_metadata"])
 
-    monkeypatch.setattr(route["routes"], "_should_use_direct_codex_oauth_inventory", lambda *_a, **_k: False)
+
+@pytest.mark.asyncio
+async def test_inventory_bind_without_child_claim_is_ordinary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy.common_utils.http_parsing_utils import (
+        _safe_get_request_parsed_body,
+    )
+
+    route = _install_responses_route(monkeypatch)
+    _install_quota_exempt_inventory(monkeypatch, route)
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        {"content-type": "application/json"},
+    )
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        request,
+        Response(),
+        route["principal"],
+    )
+    cached = _safe_get_request_parsed_body(request)
+    assert isinstance(cached, dict)
+    evidence = _callback_evidence(cached["litellm_metadata"])
+    assert evidence["classification"]["workload"] == "ordinary"
+    assert evidence["classification"]["workload_source"] == "ingress"
+    assert "_pc16_" not in json.dumps(cached["litellm_metadata"])
+
+
+@pytest.mark.asyncio
+async def test_codex_native_client_subagent_header_stays_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    route = _install_responses_route(monkeypatch)
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        {
+            "content-type": "application/json",
+            "originator": "codex_cli",
+            "user-agent": "codex-cli",
+            "x-openai-subagent": "child-agent",
+        },
+    )
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        request,
+        Response(),
+        route["principal"],
+    )
+    metadata = route["parsed"][-1]["litellm_metadata"]
+    evidence = _callback_evidence(metadata)
+    assert evidence["classification"]["workload"] == "unknown"
+    assert evidence["classification"]["workload"] != "ordinary"
+    assert evidence["classification"]["workload"] != "subagent"
+    assert "_pc16_" not in json.dumps(metadata)
+
+
+@pytest.mark.asyncio
+async def test_server_auto_review_survives_a_client_subagent_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
         activate_codex_auto_review_session_identity,
     )
 
+    route = _install_responses_route(monkeypatch)
     review_request = _http_request(
         "/openai_passthrough/v1/responses",
         _untrusted_ordinary_body(),
-        route["headers"],
+        {**route["headers"], "x-openai-subagent": "child-agent"},
     )
     assert activate_codex_auto_review_session_identity(
         request=review_request,
@@ -782,6 +858,98 @@ async def test_cached_inventory_body_stays_ordinary_when_quota_is_exempt(
     assert review_evidence["classification"]["workload"] == "auto_review"
     assert review_evidence["classification"]["workload_source"] == "ingress"
     assert "_pc16_auto_review_token" not in json.dumps(review_metadata)
+
+
+def test_passed_server_subagent_value_is_subagent_at_the_callback() -> None:
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        note_pc16_codex_responses_ingress,
+    )
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    body = _untrusted_ordinary_body()
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        body,
+        {"content-type": "application/json", "x-openai-subagent": "child-agent"},
+    )
+    assert note_pc16_codex_responses_ingress(
+        body,
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="codex-user"),
+        server_established=True,
+        subagent_header="server-child",
+    )
+    metadata = body["litellm_metadata"]
+    evidence = _callback_evidence(metadata)
+    assert evidence["classification"]["workload"] == "subagent"
+    assert evidence["classification"]["workload_source"] == "ingress"
+    assert "_pc16_" not in json.dumps(metadata)
+
+
+@pytest.mark.asyncio
+async def test_deep_copied_marker_is_absent_from_alias_log_and_durable_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from copy import deepcopy
+
+    from fastapi import Response
+
+    from litellm.integrations.aawm_session_history.record import (
+        _build_session_history_db_payload,
+    )
+    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+        audit_persist,
+    )
+
+    route = _install_responses_route(monkeypatch)
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        route["headers"],
+    )
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        request,
+        Response(),
+        route["principal"],
+    )
+    metadata = route["parsed"][-1]["litellm_metadata"]
+    copied_before_callback = deepcopy(metadata)
+    leaked = safe_dumps(copied_before_callback)
+    assert "_pc16_ordinary_token" in leaked
+    assert "object" in leaked
+    evidence = _callback_evidence(metadata)
+    assert evidence["classification"]["workload"] == "ordinary"
+    assert "_pc16_" not in json.dumps(metadata)
+
+    durable_metadata = deepcopy(metadata)
+    durable_metadata["_pc16_ordinary_token"] = object()
+    payload = _build_session_history_db_payload(
+        {"metadata": durable_metadata, "tool_names": [], "litellm_wheel_versions": {}}
+    )
+    rendered = next(item for item in payload if isinstance(item, str) and "ordinary" in item)
+    assert '"workload": "ordinary"' in rendered or '"workload":"ordinary"' in rendered
+    assert "_pc16_" not in rendered
+    assert "object at" not in rendered
+
+    logged: list[str] = []
+    monkeypatch.setattr(audit_persist, "_record_auto_agent_alias_route_status_rollup", lambda _event: None)
+    monkeypatch.setattr(audit_persist, "_aawm_alias_route_verbose_json_enabled", lambda: True)
+    monkeypatch.setattr(audit_persist, "_aawm_alias_route_healthy_json_enabled", lambda: True)
+    monkeypatch.setattr(audit_persist.verbose_aawm_route_logger, "info", logged.append)
+    audit_persist._emit_auto_agent_alias_route_event(
+        {
+            "event_type": "candidate_failed",
+            "alias_model": "codex-auto-agent",
+            "failure_class": "marker",
+            "metadata": durable_metadata,
+        }
+    )
+    assert logged
+    assert '"workload":"ordinary"' in logged[0]
+    assert "_pc16_" not in logged[0]
+    assert "object at" not in logged[0]
 
 
 @pytest.mark.asyncio
@@ -1142,7 +1310,8 @@ def test_session_relation_follows_durable_evidence_not_comparison_reason():
     )
     assert first["comparison"]["reason"] == "missing_baseline"
     assert first["classification"]["session_relation"] == "unknown"
-    assert first["classification"]["phase"] == "cold"
+    assert first["classification"]["session_relation"] != "new_session"
+    assert first["classification"]["phase"] is None
     _accept(first_metadata, start_time=90, end_time=100)
 
     second_metadata, second = _attach(

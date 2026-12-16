@@ -219,7 +219,7 @@ def test_should_distinguish_first_warm_followup_from_later() -> None:
     assert omitted["first_followup"] is None
 
 
-def test_should_classify_idle_gap_new_session_and_scope_change_as_cold() -> None:
+def test_should_classify_idle_gap_and_scope_change_as_cold() -> None:
     idle = _generation(
         has_predecessor=True,
         append_only=True,
@@ -235,7 +235,7 @@ def test_should_classify_idle_gap_new_session_and_scope_change_as_cold() -> None
         first_followup=False,
         attempt_id="attempt-boundary",
     )
-    new_session = _generation(
+    unproven_session = _generation(
         has_predecessor=True,
         append_only=True,
         same_session=False,
@@ -256,8 +256,9 @@ def test_should_classify_idle_gap_new_session_and_scope_change_as_cold() -> None
     assert idle["ten_minute_convention_seconds"] == 600
     assert boundary["session_relation"] == "same_session"
     assert boundary["phase"] == "warm"
-    assert new_session["session_relation"] == "new_session"
-    assert new_session["phase"] == "cold"
+    assert unproven_session["session_relation"] == "unknown"
+    assert unproven_session["session_relation"] != "new_session"
+    assert unproven_session["phase"] == "unknown"
     assert scope_change["session_relation"] == "scope_change"
     assert scope_change["phase"] == "cold"
 

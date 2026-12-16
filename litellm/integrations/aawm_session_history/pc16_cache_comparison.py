@@ -430,7 +430,9 @@ def derive_pc16_session_relation(current: dict, priors: list[dict]) -> tuple[str
     """Relation from durable evidence. Comparison reasons are not proof.
 
     ``missing_baseline`` is not the same session. ``scope_mismatch`` is not
-    a different session. 600 seconds is only this comparison convention.
+    a different session. This does not return ``new_session``. An empty
+    registry after restart or eviction is ``unknown``, not a new session.
+    600 seconds is only this comparison convention.
     """
 
     if not isinstance(current, dict):

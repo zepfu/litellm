@@ -49,26 +49,34 @@ and is not validation. A missing or other header does not select
 `validation`, `synthetic`, or `unknown`. Caller `workload_type`,
 including `agent_memory`, is not a launch label. The shipped
 accounting path ignores caller `is_ordinary`, `is_subagent`,
-`is_auto_review`, `is_memory`, and `is_synthetic`. Ordinary is the
-in-process token `responses_api` and the OpenAI `/v1/responses`
-passthrough stamp for a verified principal on a Codex-native
-request or after the server binds Codex Responses inventory.
+`is_auto_review`, `is_memory`, and `is_synthetic`. Ordinary is
+positive. The server stamps it for a verified principal only after
+it has established a Codex Responses workload and there is no
+child, review, or memory ambiguity. Codex-native auth or a direct
+inventory bind can establish that route. The bind proves the route.
+It does not prove ordinary work when child context is unresolved.
 Source is `ingress`, not `trusted_launch`. An empty
 `UserAPIKeyAuth`, `/v1/chat/completions`, a caller boolean, a
 body alias, or `thread_source` cannot set that token. Auto-review
-uses its own token after the server resolves that alias or sets
-the server-only auto-review session identity. Quota exemption is
-model review policy and does not select `subagent`. A caller
-`x-openai-subagent` header does not either. The memory token wins
-alone, so a memory request does not become ordinary or ambiguous
-when another workload token is also present. Server copies
-re-stamp the process token onto the metadata dict the callback
-reads, including the body a Muse early return actually uses. That
-return does not change the Muse route. A caller string, boolean,
-or copy that the server did not re-stamp stays unknown. Matched
-tokens are removed before persisted JSON. The builder still treats an
-explicit `launch_workload` argument as `trusted_launch` and one
-explicit ingress flag as `ingress`.
+uses its own token only after the server resolves that alias or
+records the auto-review parent session. Subagent uses its token
+only when a caller passes a server-established subagent value into
+the ingress stamp. A client `x-openai-subagent` header, user-agent,
+or originator is not that association. With no server association,
+that client claim stays `unknown`: not ordinary and not subagent.
+Quota exemption is model review policy. It does not select
+`subagent`, and forwarding the exempt-model header does not either.
+The memory token wins alone, so a memory request does not become
+ordinary or ambiguous when another workload token is also present.
+Server copies re-stamp the process token onto the metadata dict the
+callback reads, including the body a Muse early return actually
+uses. That return does not change the Muse route. A caller string,
+boolean, or copy that the server did not re-stamp stays unknown.
+Logging and durable JSON drop process-marker keys even when the
+value is a copied object `safe_json_dumps` would stringify.
+Classified flags remain. The builder still treats an explicit
+`launch_workload` argument as `trusted_launch` and one explicit
+ingress flag as `ingress`.
 
 `workload_source` is `trusted_launch`, `ingress`, `inferred`, or
 `absent`. `workload_confidence` is `high` or `low` for `inferred`
@@ -126,10 +134,11 @@ Phase uses the first match:
    `post_compaction`. That call is not the first tool follow-up,
    so `first_followup` is false.
 4. `overlap`: `overlap`.
-5. Scope change, a different session, or a same-session gap over
-   600 seconds: `cold`.
+5. Scope change, or a same-session gap over 600 seconds: `cold`.
+   `same_session` false is phase `unknown`. It is not a new session.
 6. A predecessor with `append_only` true: `warm`.
-7. No predecessor: `cold`. `first_followup` is null.
+7. No predecessor while the call is still the same session:
+   `cold`. `first_followup` is null.
 8. Otherwise `unknown`. A predecessor that is not append-only is
    not warm.
 
@@ -145,10 +154,18 @@ wire derives it from the trusted principal, session digest, and
 durable predecessor:
 
 - No durable prior attempt for that principal and session digest:
-  `unknown`. An empty in-process registry does not prove a first session.
+  `unknown`. Restart and registry eviction look the same. They are
+  not a new session. `derive_pc16_session_relation` does not return
+  `new_session`. The shipped evidence leaves phase unset so the
+  report SQL can mark the session's earliest durable dispatch as
+  history `new` and phase `cold`, and a missing predecessor that is
+  not that first row as history and phase `unknown`.
 - Same principal, session digest, provider, model, and account,
   with `gap_seconds` strictly greater than 600: `idle_gap`.
   600 seconds is only the comparison convention, not a provider TTL.
+  The report maps stored `idle_gap` to history `idle` and phase
+  `cold`. A gap over the report comparison window is that same pair
+  when this relation was not stored.
 - Same principal and session digest, but provider, model, or
   account digest differs from the durable predecessor:
   `scope_change`. A later return to the old provider does not use
@@ -157,10 +174,12 @@ durable predecessor:
   distinguishes a first attempt from the same session: `unknown`.
 - Otherwise: `same_session`.
 
-`scope_change`, `new_session`, and `idle_gap` still make phase
-`cold` unless an earlier phase rule already matched. Compaction
-stays a phase, not a workload, and the stored evidence object keeps
-the phase enum.
+The report still maps a stored `new_session` to history `new` and
+phase `cold`. This writer does not store that value. Stored
+`idle_gap` is history `idle` and phase `cold` unless an earlier
+phase rule already matched. `scope_change` stays phase `cold` on
+this wire. Compaction stays a phase, not a workload, and the stored
+evidence object keeps the phase enum when phase is set.
 
 ## Attempt identity and provider
 
