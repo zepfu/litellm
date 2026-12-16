@@ -30,6 +30,9 @@ from litellm._logging import (
     clear_aawm_route_access_log_replacements,
     verbose_proxy_logger,
 )
+from litellm.llms.kimi_code.adapters.adapter import (
+    normalize_kimi_code_custom_tool_outputs,
+)
 from litellm.proxy.aawm_route_logging import (
     clear_aawm_route_rollups,
     flush_aawm_route_rollups,
@@ -13383,7 +13386,10 @@ def test_kimi_collaboration_namespace_is_flattened_with_continuation_and_tool_ch
         ],
     }
 
-    adapted_body, adapted_tools = _adapt_codex_namespace_tools_to_functions_from_request_body(request_body)
+    normalized_body = normalize_kimi_code_custom_tool_outputs(request_body)
+    adapted_body, adapted_tools = _adapt_codex_namespace_tools_to_functions_from_request_body(
+        normalized_body
+    )
     patched_body, patch_events = _apply_codex_tool_description_patches_to_request_body(adapted_body)
 
     assert [tool["name"] for tool in adapted_body["tools"][:3]] == [
@@ -13906,7 +13912,7 @@ async def test_openai_passthrough_alias_path_does_not_pre_adapt_kimi_tools(
     ]
 
 
-def test_kimi_custom_tool_output_is_normalized_before_unsupported_input_filter():
+def test_kimi_custom_tool_history_is_normalized_before_unsupported_input_filter():
     request_body = {
         "model": "kimi_code/k3-high",
         "input": [
@@ -13926,8 +13932,14 @@ def test_kimi_custom_tool_output_is_normalized_before_unsupported_input_filter()
 
     filtered_body, removed_items = _drop_unsupported_codex_input_items_from_request_body(request_body)
 
-    assert removed_items == [{"type": "custom_tool_call", "index": 0}]
+    assert removed_items == []
     assert filtered_body["input"] == [
+        {
+            "type": "function_call",
+            "call_id": "call_apply_patch",
+            "name": "apply_patch",
+            "arguments": '{"input":"*** Begin Patch\\n*** End Patch"}',
+        },
         {
             "type": "function_call_output",
             "call_id": "call_apply_patch",

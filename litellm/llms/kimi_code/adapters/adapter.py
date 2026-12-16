@@ -517,6 +517,7 @@ def normalize_kimi_code_custom_tool_outputs(
             and item["call_id"].strip()
             and isinstance(item.get("name"), str)
             and item["name"].strip()
+            and item.get("namespace") is None
             and isinstance(item.get("input"), str)
         ):
             updated_item = dict(item)
