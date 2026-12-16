@@ -2690,3 +2690,37 @@ def test_post_compaction_stays_when_history_is_idle(database: str) -> None:
     historical = _group(report, phase="post_compaction", estimate_quality="historical")
     assert historical["history_kind"] == "idle"
     assert historical["first_followup"] is False
+
+
+def test_measured_miss_details_keep_final_wire_unavailable(database: str) -> None:
+    reasons = ("final_wire_unavailable", "diagnostic_failure", "not-a-closed-reason")
+    _insert(
+        database,
+        [
+            _row(
+                reason,
+                "closed-reasons",
+                f"2026-12-15T18:00:0{index}Z",
+                metadata={
+                    "pc16_cache_evidence_v1": _evidence(
+                        attempt_id=reason,
+                        cached_read=_count("explicit_zero"),
+                        comparison={"availability": "unavailable", "reason": reason},
+                    )
+                },
+            )
+            for index, reason in enumerate(reasons)
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    assert report["summary"]["attempts"] == 3
+    assert report["summary"]["measured"] == 3
+    assert report["summary"]["hits"] == 0
+    assert report["summary"]["misses"] == 3
+    by_call = {item["call_id"]: item["comparison_reason"] for item in report["details"]}
+    assert by_call == {
+        "final_wire_unavailable": "final_wire_unavailable",
+        "diagnostic_failure": "diagnostic_failure",
+        "not-a-closed-reason": "unknown",
+    }

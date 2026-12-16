@@ -749,9 +749,11 @@ predecessor token counts, `first_divergence_index`, `settings_changed` key
 names, route, timing, and `evidence_limits`. Predecessor ids, timing, and
 counters are present only for a trusted link. Each detail also carries
 `comparison_reason`, `observed_difference`, and `attributed_cause`. Those
-three are closed tokens or the literal `unknown`. `removed` is an observed
-difference. Free text is not copied. A detail never includes raw messages,
-tool schemas, cache keys, or credentials.
+three are closed tokens or the literal `unknown`. `comparison_reason` keeps
+`final_wire_unavailable` and every closed reason already recognized.
+Unrecognized reasons remain `unknown`.
+`removed` is an observed difference. Free text is not copied. A detail never
+includes raw messages, tool schemas, cache keys, or credentials.
 
 Every group and every detail carries the same `group_ref` when they share a
 group. `coverage.group_reference` names the algorithm

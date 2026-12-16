@@ -1765,7 +1765,7 @@ SELECT jsonb_build_object(
                             'scope_mismatch', 'compaction_boundary', 'retention_expired',
                             'identity_unavailable', 'retry', 'fallback', 'parallel_branch',
                             'first_request', 'comparison_exceeded_bound', 'missing_baseline',
-                            'diagnostic_failure'
+                            'diagnostic_failure', 'final_wire_unavailable'
                         ) THEN miss_rows.comp_reason
                         ELSE 'unknown'
                     END,
