@@ -11,6 +11,10 @@ from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
 from litellm.integrations.aawm_session_history.writer import (
     _flush_session_history_batch,
 )
+from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
+    _remember_selected_zen_provider_account_hash,
+    _selected_zen_provider_account_hash,
+)
 from tests.test_litellm.integrations.test_pc16_cache_evidence_wire import (
     _attach,
     _body,
@@ -20,9 +24,14 @@ from tests.test_litellm.integrations.test_pc16_cache_evidence_wire import (
 
 @pytest.fixture(autouse=True)
 def _isolated_pc16_registry():
+    previous = _selected_zen_provider_account_hash.get()
+    _remember_selected_zen_provider_account_hash("pc16-failure-account")
     clear_pc16_predecessor_registry()
-    yield
-    clear_pc16_predecessor_registry()
+    try:
+        yield
+    finally:
+        clear_pc16_predecessor_registry()
+        _selected_zen_provider_account_hash.set(previous)
 
 
 def _record(metadata, attempt_id, *, start_time=10, end_time=20):

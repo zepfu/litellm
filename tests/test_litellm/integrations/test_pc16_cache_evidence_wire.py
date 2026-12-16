@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
@@ -144,7 +145,11 @@ def _kwargs(
     if body is not None:
         note_pc16_provider_send(
             logging,
-            SimpleNamespace(content=json.dumps(body).encode("utf-8")),
+            httpx.Request(
+                "POST",
+                "https://pc16.invalid/v1/chat/completions",
+                content=json.dumps(body).encode("utf-8"),
+            ),
         )
     kwargs["litellm_logging_obj"] = logging
     kwargs["additional_args"] = additional
