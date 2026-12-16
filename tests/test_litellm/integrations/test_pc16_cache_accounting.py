@@ -179,7 +179,13 @@ def test_solar_mini_compatibility_adapter_uses_actual_upstream() -> None:
         == "nous"
     )
     assert resolve_pc16_provider("openai", "grok-build", "codex_responses", None) == "xai"
-    assert resolve_pc16_provider("openai", "grok-4.7", "codex_xai_oauth_responses_adapter", "sota-xai") == "xai"
+    assert resolve_pc16_provider("xai", "grok-4.7", "codex_responses", "nous_basic") == "xai"
+    assert resolve_pc16_provider("openai", "grok-4.7", "codex_xai_oauth_responses_adapter", "sota-xai") == "openai"
+    assert resolve_pc16_provider("cohere", "solar-mini", "route-with-nous", "nous_basic") == "cohere"
+    assert (
+        resolve_pc16_provider("openai", "nous-research/hermes", "codex_nous_chat_completions_adapter", "nous_basic")
+        == "openai"
+    )
 
 
 def test_attempt_evidence_keeps_sibling_keys_and_strips_secrets() -> None:
@@ -480,3 +486,206 @@ def test_attach_generation_evidence_swallows_identity_failure(monkeypatch: pytes
         is None
     )
     assert "pc16_cache_evidence_v1" not in metadata
+
+
+def test_default_zero_is_unknown_and_explicit_zero_stays_explicit() -> None:
+    from litellm.types.utils import Usage
+
+    default_usage = normalize_pc16_native_counts(Usage(prompt_tokens=11, completion_tokens=1))
+    reconstructed = normalize_pc16_native_counts(
+        {
+            "prompt_tokens": 11,
+            "cache_read_input_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 0},
+        }
+    )
+    explicit = normalize_pc16_native_counts({"input_tokens": 4, "cache_read_input_tokens": 0})
+    missing = normalize_pc16_native_counts(None)
+
+    assert default_usage["cached_read"]["state"] == "unknown"
+    assert default_usage["cached_read"]["count"] is None
+    assert reconstructed["cached_read"]["state"] == "unknown"
+    assert reconstructed["cached_read"]["presence"] == "missing"
+    assert explicit["cached_read"]["state"] == "explicit_zero"
+    assert explicit["cached_read"]["count"] == 0
+    assert missing["cached_read"]["state"] == "missing"
+    assert missing["input"]["state"] == "missing"
+
+
+def test_anthropic_cache_tokens_are_included_in_input_once() -> None:
+    native = normalize_pc16_native_counts(
+        {
+            "input_tokens": 20,
+            "cache_read_input_tokens": 5,
+            "cache_creation_input_tokens": 6,
+        }
+    )
+    already_normalized = normalize_pc16_native_counts(
+        {
+            "prompt_tokens": 31,
+            "input_tokens": 20,
+            "cache_read_input_tokens": 5,
+            "cache_creation_input_tokens": 6,
+        }
+    )
+
+    assert native["input"]["count"] == 31
+    assert native["cached_read"]["count"] == 5
+    assert native["cache_write"]["count"] == 6
+    assert native["cached_read"]["state"] == "positive"
+    assert native["cache_write"]["state"] == "cache_creation"
+    assert already_normalized["input"]["count"] == 31
+    assert already_normalized["cached_read"]["count"] == 5
+    assert already_normalized["cache_write"]["count"] == 6
+
+
+def test_generation_route_inventory_includes_local_and_direct_openrouter() -> None:
+    notes = {row["note"] for row in generation_route_inventory()}
+    local = [row for row in generation_route_inventory() if row["provider_family"] == "local"]
+    openrouter = [row for row in generation_route_inventory() if row["provider_family"] == "openrouter"]
+
+    assert {row["cache_usage"] for row in local} == {"unsupported"}
+    assert any("qwen3-heretic-gguf" in row["note"] for row in local)
+    assert any("ministral3-3b-adjudicator-q4-k-m" in row["note"] for row in local)
+    assert {row["cache_usage"] for row in openrouter} == {"unobserved"}
+    assert not any(row["cache_usage"] == "supported" for row in openrouter)
+    for model_name in (
+        "openrouter/qwen/qwen3.5-flash-02-23",
+        "openrouter/qwen/qwen3.6-flash",
+        "openrouter/deepseek/deepseek-v4-flash:free",
+        "openrouter/inclusionai/ling-2.6-flash",
+        "openrouter/*",
+    ):
+        assert any(model_name in note for note in notes)
+
+
+def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None:
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+    from litellm.integrations.aawm_session_history.sql import (
+        _AAWM_SESSION_HISTORY_INSERT_SQL,
+        merge_pc16_cache_evidence,
+    )
+
+    kwargs = {
+        "litellm_call_id": "call-final",
+        "custom_llm_provider": "openai",
+        "call_type": "responses",
+        "model": "gpt-6-luna",
+        "litellm_params": {
+            "metadata": {
+                "session_id": "pc16-multi-attempt",
+                "logical_call_id": "logical-multi",
+                "previous_models": [
+                    {
+                        "model": "gpt-6-luna",
+                        "custom_llm_provider": "openai",
+                        "exception_type": "InternalServerError",
+                    },
+                    {
+                        "model": "gpt-6-luna-fallback",
+                        "custom_llm_provider": "cohere",
+                        "is_fallback": True,
+                        "exception_string": "CancelledError",
+                    },
+                ],
+            }
+        },
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+        "passthrough_logging_payload": {"request_body": {}},
+    }
+    record = _build_session_history_record(
+        kwargs=kwargs,
+        result={"id": "resp-final", "model": "gpt-6-luna", "usage": {"prompt_tokens": 4, "completion_tokens": 1}},
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+
+    assert record is not None
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    attempts = evidence["attempts"]
+    assert evidence["attempt_id"] == "call-final"
+    assert evidence["terminal_outcome"] == "completed"
+    failed = attempts["logical-multi:retry:1"]
+    cancelled = attempts["logical-multi:fallback:2"]
+    assert failed["dispatch_kind"] == "retry"
+    assert failed["terminal_outcome"] == "failed"
+    assert cancelled["dispatch_kind"] == "fallback"
+    assert cancelled["terminal_outcome"] == "cancelled"
+    assert attempts[evidence["attempt_id"]]["terminal_outcome"] == "completed"
+    assert len(attempts) == 3
+
+    replay = merge_pc16_cache_evidence(evidence, dict(evidence))
+    assert replay["attempts"]["logical-multi:retry:1"]["terminal_outcome"] == "failed"
+    partial = merge_pc16_cache_evidence(evidence, {"schema_version": 1, "cached_read": {"count": 0}})
+    assert partial == evidence
+    other = merge_pc16_cache_evidence(
+        evidence,
+        {
+            "schema_version": 1,
+            "attempt_id": "logical-multi:retry:3",
+            "terminal_outcome": "failed",
+            "dispatch_kind": "retry",
+        },
+    )
+    assert "logical-multi:retry:1" in other["attempts"]
+    assert other["attempts"]["logical-multi:retry:3"]["terminal_outcome"] == "failed"
+    contradiction = merge_pc16_cache_evidence(
+        evidence,
+        {
+            "schema_version": 1,
+            "attempt_id": "logical-multi:retry:1",
+            "terminal_outcome": "completed",
+            "dispatch_kind": "retry",
+        },
+    )
+    assert contradiction["attempts"]["logical-multi:retry:1"]["terminal_outcome"] == "failed"
+    assert contradiction["conflicts"]["logical-multi:retry:1"] is True
+    assert "- 'pc16_cache_evidence_v1'" in _AAWM_SESSION_HISTORY_INSERT_SQL
+    assert "__PC16_" not in _AAWM_SESSION_HISTORY_INSERT_SQL
+    assert "__STORED_ATTEMPTS__" not in _AAWM_SESSION_HISTORY_INSERT_SQL
+
+
+def test_failure_handler_keeps_a_cancelled_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.aawm_agent_identity import _handle_session_history_failure_event
+
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._build_failure_observation_only_record",
+        lambda *_args, **_kwargs: {
+            "_skip_session_history": True,
+            "provider_error_observations": [{"error_class": "cancelled"}],
+        },
+    )
+
+    class CancelledError(Exception):
+        pass
+
+    kwargs = {
+        "litellm_call_id": "call-cancelled",
+        "custom_llm_provider": "openai",
+        "call_type": "responses",
+        "model": "gpt-6-luna",
+        "exception": CancelledError("stopped"),
+        "litellm_params": {"metadata": {"session_id": "pc16-cancelled", "logical_call_id": "logical-cancelled"}},
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+        "passthrough_logging_payload": {"request_body": {}},
+    }
+    _handle_session_history_failure_event(
+        kwargs,
+        None,
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+        log_label="test",
+    )
+
+    assert len(queued) == 1
+    record = queued[0]
+    assert record.get("_skip_session_history") is not True
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "cancelled"
+    assert evidence["attempt_id"] == "call-cancelled"
+    assert record["provider_error_observations"][0]["error_class"] == "cancelled"

@@ -2894,6 +2894,69 @@ def _handle_session_history_success_event(
             exc,
         )
 
+_PC16_EXPLICIT_OUTCOMES = frozenset(
+    {"completed", "failed", "cancelled", "incomplete", "error", "unsent"}
+)
+
+
+def _pc16_failure_outcome(kwargs: Any, response_obj: Any) -> str:
+    """Keep a dispatched failure failed, or cancelled when the call was cancelled."""
+    names = []
+    if isinstance(kwargs, dict):
+        names.extend(
+            (
+                kwargs.get("exception"),
+                kwargs.get("original_exception"),
+            )
+        )
+    names.append(response_obj)
+    for item in names:
+        if item is None:
+            continue
+        label = item if isinstance(item, str) else type(item).__name__
+        if "cancel" in str(label).lower():
+            return "cancelled"
+    metadata = {}
+    if isinstance(kwargs, dict):
+        params = kwargs.get("litellm_params")
+        if isinstance(params, dict) and isinstance(params.get("metadata"), dict):
+            metadata = params["metadata"]
+    if metadata.get("cancelled") is True:
+        return "cancelled"
+    return "failed"
+
+
+def _pc16_failure_generation_record(
+    kwargs: Any,
+    response_obj: Any,
+    start_time: Any,
+    end_time: Any,
+) -> dict[str, Any] | None:
+    """Build the real attempt row for a failure. Never replaces a sealed outcome."""
+    if not isinstance(kwargs, dict):
+        return None
+    metadata = _ensure_mutable_metadata(kwargs)
+    if isinstance(metadata, dict):
+        explicit = metadata.get("terminal_outcome") or metadata.get("pc16_terminal_outcome")
+        if explicit not in _PC16_EXPLICIT_OUTCOMES:
+            metadata["pc16_terminal_outcome"] = _pc16_failure_outcome(kwargs, response_obj)
+    if (
+        kwargs.get("exception") is None
+        and kwargs.get("original_exception") is None
+        and response_obj is not None
+    ):
+        kwargs["exception"] = response_obj
+    try:
+        return _build_session_history_record(
+            kwargs=kwargs,
+            result=response_obj if response_obj is not None else kwargs.get("exception"),
+            start_time=start_time,
+            end_time=end_time,
+        )
+    except RecursionError:
+        return None
+
+
 # --- _handle_session_history_failure_event ---
 def _handle_session_history_failure_event(
     kwargs: Any,
@@ -2910,6 +2973,25 @@ def _handle_session_history_failure_event(
             start_time,
             end_time,
         )
+        # An observation-only row skips session_history and would drop the
+        # dispatched attempt. A missing observation drops it outright.
+        # Keep the real attempt, including its failed or cancelled outcome.
+        if record is None or record.get("_skip_session_history") is True:
+            generation = _pc16_failure_generation_record(
+                kwargs,
+                response_obj,
+                start_time,
+                end_time,
+            )
+            if generation is not None:
+                if isinstance(record, dict):
+                    for key in (
+                        "provider_error_observations",
+                        "rate_limit_observations",
+                    ):
+                        if record.get(key):
+                            generation[key] = record[key]
+                record = generation
         if record is None:
             return
         _enqueue_session_history_record(record)
@@ -3033,8 +3115,14 @@ def _install_record_functions() -> None:
     # verbose_logger is imported on this module; ensure host can see the same
     # object if not already present (tests often patch host.verbose_logger).
     host_globals.setdefault("verbose_logger", verbose_logger)
+    host_globals["_PC16_EXPLICIT_OUTCOMES"] = _PC16_EXPLICIT_OUTCOMES
     mod_globals = sys.modules[__name__].__dict__
-    for name in ("_publish_alias_routing_quota_observations", *_RECORD_API_NAMES):
+    for name in (
+        "_publish_alias_routing_quota_observations",
+        "_pc16_failure_outcome",
+        "_pc16_failure_generation_record",
+        *_RECORD_API_NAMES,
+    ):
         original = mod_globals.get(name)
         if original is None:
             raise RuntimeError(f"session_history.record missing API definition: {name}")
