@@ -283,6 +283,8 @@ def _assert_contract(report: dict[str, Any]) -> None:
         "retry",
         "fallback",
         "failed",
+        "incomplete",
+        "unconfirmed",
         "proxy",
         "timing_only",
         "non_generation",
@@ -306,13 +308,31 @@ def _assert_contract(report: dict[str, Any]) -> None:
             assert unexplained <= prefix
         assert "history_reason" in group
         if group["estimate_quality"] == "historical":
-            assert group["history_reason"] == "missing_producer_evidence"
+            assert group["history_reason"] in {"missing_producer_evidence", "inferred_session_order"}
             assert group["history_confidence"] == "low"
         if group["baseline"]:
             assert group["workload"] == "ordinary"
             assert group["attempt_class"] == "sent"
             assert group["workload_source"] in {"trusted_launch", "ingress"}
+    group_refs = [group["group_ref"] for group in report["groups"]]
+    assert len(group_refs) == len(set(group_refs))
+    reference = coverage["group_reference"]
+    assert reference["algorithm"] == "md5-postgresql-jsonb-text-v1"
+    assert reference["join"] == "group_ref"
+    assert "provider" in reference["fields"]
+    assert "alias" in reference["fields"]
+    assert "account_scope" in reference["fields"]
+    assert "revision" in reference["fields"]
+    for group_ref in group_refs:
+        assert re.fullmatch(r"[0-9a-f]{32}", group_ref)
+    if not coverage["truncation"]["groups"]:
+        for detail in report["details"]:
+            assert detail["group_ref"] in group_refs
+    else:
+        for detail in report["details"]:
+            assert re.fullmatch(r"[0-9a-f]{32}", detail["group_ref"])
     summary = report["summary"]
+    assert summary["conflict_attempts"] >= 0
     assert summary["groups_total"] >= len(report["groups"])
     assert summary["groups_returned"] == len(report["groups"])
     assert summary["attempts"] >= sum(group["attempts"] for group in report["groups"])
@@ -431,6 +451,8 @@ def test_cli_rejects_bad_bounds_without_querying() -> None:
         )
     with pytest.raises(SystemExit, match="cannot be combined"):
         build_report_parameters(since=SINCE, until=UNTIL, environment=ENV, preset="1h")
+    with pytest.raises(SystemExit, match="--group-limit"):
+        build_report_parameters(since=SINCE, until=UNTIL, environment=ENV, group_limit=2001)
     with pytest.raises(SystemExit, match="aawm_tristore"):
         main(
             [
@@ -711,14 +733,21 @@ def test_phase_history_separates_new_idle_and_unknown(database: str) -> None:
     first = _group(report, history_kind="continuing", phase="warm", first_followup=True)
     second = _group(report, history_kind="continuing", phase="warm", first_followup=False)
     assert first["attempts"] == 1
+    assert first["history_reason"] == "inferred_session_order"
     assert second["attempts"] == 1
+    assert second["history_reason"] == "inferred_session_order"
     idle = _group(report, history_kind="idle")
     assert idle["phase"] == "cold"
     assert idle["scope_break"] is False
     unknown = _group(report, history_kind="unknown", provider="anthropic")
     assert unknown["phase"] == "unknown"
     assert unknown["scope_break"] is True
-    assert any(group["history_kind"] == "new" and group["phase"] == "cold" for group in report["groups"])
+    assert any(
+        group["history_kind"] == "new"
+        and group["phase"] == "cold"
+        and group["history_reason"] == "missing_producer_evidence"
+        for group in report["groups"]
+    )
     later = _group(report, history_kind="unknown", phase="unknown", provider="openai")
     assert later["attempts"] == 1
     assert later["scope_break"] is False
@@ -1008,12 +1037,17 @@ def test_truncation_wins_over_a_complete_scan(database: str) -> None:
             _row("c", "c", "2026-12-15T10:00:00Z", provider="c"),
         ],
     )
-    report = _report(database, limit=1)
+    report = _report(database, group_limit=1)
     _assert_contract(report)
     assert report["coverage"]["completeness"] == "truncated"
     assert report["coverage"]["truncation"] == {"groups": True, "details": False}
     assert len(report["groups"]) == 1
+    assert report["summary"]["groups_total"] == 3
     assert report["coverage"]["counted_sends"] == 3
+    complete_groups = _report(database, limit=1)
+    assert complete_groups["coverage"]["truncation"] == {"groups": False, "details": False}
+    assert len(complete_groups["groups"]) == 3
+    assert complete_groups["summary"]["groups_total"] == 3
 
 
 def test_top_level_evidence_fields_establish_an_ordinary_baseline(database: str) -> None:
@@ -1290,3 +1324,330 @@ def test_partial_cache_hit_with_positive_reads_is_a_hit(database: str) -> None:
     assert group["hits"] == 1
     assert group["misses"] == 0
     assert group["unknown"] == 0
+
+
+def test_upsert_attempt_object_counts_each_dispatch_once(database: str) -> None:
+    primary = _evidence(
+        attempt_id="logical-merged:primary:1",
+        cached_read=_count("positive", 8),
+        input_count=_count("positive", 20),
+    )
+    primary["logical_call_id"] = "logical-merged"
+    primary["attempt_ordinal"] = 1
+    retry = _evidence(
+        attempt_id="logical-merged:retry:2",
+        cached_read=_count("explicit_zero"),
+        input_count=_count("positive", 20),
+        comparison={
+            "availability": "available",
+            "reason": None,
+            "predecessor_attempt_id": "logical-merged:primary:1",
+            "append_only": True,
+            "first_changed_position": None,
+            "fields": {"tools": "equal"},
+            "provider_reported_cause": None,
+        },
+    )
+    retry["logical_call_id"] = "logical-merged"
+    retry["attempt_ordinal"] = 2
+    retry["dispatch_kind"] = "retry"
+    primary_snapshot = {key: value for key, value in primary.items() if key not in {"attempts", "conflicts"}}
+    retry_snapshot = {key: value for key, value in retry.items() if key not in {"attempts", "conflicts"}}
+    stored = {
+        **primary,
+        "attempts": {
+            "logical-merged:primary:1": primary_snapshot,
+            "logical-merged:retry:2": retry_snapshot,
+        },
+        "conflicts": {"logical-merged:retry:2": True},
+    }
+    _insert(
+        database,
+        [
+            _row(
+                "one-history-row",
+                "merged",
+                "2026-12-15T15:00:00Z",
+                input_tokens=20,
+                cache_read_input_tokens=8,
+                metadata={"pc16_cache_evidence_v1": stored},
+            )
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    assert report["summary"]["attempts"] == 2, {
+        "groups": [
+            (group["attempt_class"], group["attempts"], group.get("history_kind")) for group in report["groups"]
+        ],
+        "details": [item.get("call_id") for item in report["details"]],
+    }
+    assert report["summary"]["conflict_attempts"] == 1
+    sent = _group(report, attempt_class="sent")
+    assert sent["attempts"] == 1
+    assert sent["hits"] == 1
+    retry_group = _group(report, attempt_class="retry")
+    assert retry_group["attempts"] == 1
+    assert retry_group["measured"] == 0
+    assert report["coverage"]["counted_sends"] == 2
+
+
+def test_non_sends_stay_out_of_counted_sends_and_predecessor_chains(database: str) -> None:
+    _insert(
+        database,
+        [
+            _row(
+                "send-1",
+                "chain",
+                "2026-12-15T16:00:00Z",
+                end_time="2026-12-15T16:00:01Z",
+                input_tokens=10,
+                cache_read_input_tokens=1,
+            ),
+            _row(
+                "side",
+                "chain",
+                "2026-12-15T16:00:02Z",
+                end_time="2026-12-15T16:00:03Z",
+                input_tokens=10,
+                cache_read_input_tokens=0,
+                metadata={"grok_side_channel": True},
+            ),
+            _row(
+                "send-2",
+                "chain",
+                "2026-12-15T16:00:04Z",
+                end_time="2026-12-15T16:00:05Z",
+                input_tokens=10,
+                cache_read_input_tokens=0,
+                provider_cache_status="miss",
+                provider_cache_miss=True,
+                provider_cache_miss_reason="ttl_expired",
+            ),
+            _row(
+                "embed",
+                "other",
+                "2026-12-15T16:01:00Z",
+                call_type="embedding",
+                input_tokens=4,
+                cache_read_input_tokens=0,
+            ),
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    assert report["coverage"]["counted_sends"] == 2
+    assert _group(report, attempt_class="timing_only")["attempts"] == 1
+    assert _group(report, attempt_class="non_generation")["attempts"] == 1
+    assert report["summary"]["attempts"] == 4
+    detail = next(item for item in report["details"] if item["call_id"] == "send-2")
+    assert detail["predecessor_call_id"] == "send-1"
+
+
+def test_identity_unavailable_is_a_gap_not_a_scope_break(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="no-identity",
+        cached_read=_count("explicit_zero"),
+        phase=None,
+        comparison={
+            "availability": "unavailable",
+            "reason": "identity_unavailable",
+            "predecessor_attempt_id": None,
+            "fields": {},
+        },
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "no-identity",
+                "ident",
+                "2026-12-15T16:10:00Z",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            )
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    group = _group(report, attempt_class="sent")
+    assert group["scope_break"] is False
+    assert group["history_kind"] == "unknown"
+    assert group["phase"] == "unknown"
+    assert report["coverage"]["completeness"] == "gapped"
+    assert report["coverage"]["gaps"] == [{"kind": "identity_unavailable", "count": 1}]
+    assert "call_id" not in report["coverage"]["gaps"][0]
+
+
+def test_lookbehind_does_not_drop_the_in_window_attempt(database: str) -> None:
+    shared = _evidence(
+        attempt_id="same-attempt",
+        cached_read=_count("positive", 5),
+        input_count=_count("positive", 10),
+    )
+    earlier = _evidence(
+        attempt_id="same-attempt",
+        cached_read=_count("positive", 1),
+        input_count=_count("positive", 1),
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "lookbehind-copy",
+                "keep",
+                "2026-12-14T23:40:00Z",
+                input_tokens=1,
+                cache_read_input_tokens=1,
+                metadata={"pc16_cache_evidence_v1": earlier},
+            ),
+            _row(
+                "window-copy",
+                "keep",
+                "2026-12-15T01:00:00Z",
+                input_tokens=10,
+                cache_read_input_tokens=5,
+                metadata={"pc16_cache_evidence_v1": shared},
+            ),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert report["coverage"]["counted_sends"] == 1
+    assert report["summary"]["attempts"] == 1
+    assert report["summary"]["hits"] == 1
+
+
+def test_removed_tool_field_is_a_prefix_change(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="removed-tools",
+        cached_read=_count("explicit_zero"),
+        comparison={
+            "availability": "available",
+            "reason": "first_request",
+            "predecessor_attempt_id": None,
+            "append_only": True,
+            "first_changed_position": None,
+            "fields": {"tools": "removed"},
+            "provider_reported_cause": None,
+        },
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "removed-tools",
+                "tools",
+                "2026-12-15T16:20:00Z",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            )
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    group = _group(report, attempt_class="sent")
+    assert group["prefix_change_measured"] == 1
+    assert group["unexplained_prefix_changes"] == 1
+    assert report["details"][0]["settings_changed"] == ["tools"]
+    assert report["details"][0]["group_ref"] == group["group_ref"]
+
+
+def test_group_ref_associates_a_miss_without_using_nullable_dimensions(database: str) -> None:
+    _insert(
+        database,
+        [
+            _row(
+                "miss-plain",
+                "refs",
+                "2026-12-15T19:00:00Z",
+                provider_cache_status="miss",
+                provider_cache_miss=True,
+                provider_cache_miss_reason="explicit_zero",
+                input_tokens=10,
+                cache_read_input_tokens=0,
+            ),
+            _row(
+                "miss-aliased",
+                "refs",
+                "2026-12-15T19:01:00Z",
+                inbound_model_alias="alias-a",
+                provider_cache_status="miss",
+                provider_cache_miss=True,
+                provider_cache_miss_reason="explicit_zero",
+                input_tokens=10,
+                cache_read_input_tokens=0,
+            ),
+            _row(
+                "hit-other",
+                "refs",
+                "2026-12-15T19:02:00Z",
+                provider="anthropic",
+                input_tokens=10,
+                cache_read_input_tokens=4,
+            ),
+        ],
+    )
+    report = _report(database, details=True, limit=1)
+    _assert_contract(report)
+    assert report["coverage"]["truncation"] == {"groups": False, "details": True}
+    assert report["summary"]["groups_total"] == 3
+    assert len(report["groups"]) == 3
+    assert report["summary"]["details_total"] == 2
+    assert len(report["details"]) == 1
+    plain = _group(report, alias=None, provider="openai")
+    aliased = _group(report, alias="alias-a")
+    hit = _group(report, provider="anthropic")
+    assert plain["group_ref"] != aliased["group_ref"]
+    assert hit["group_ref"] not in {plain["group_ref"], aliased["group_ref"]}
+    assert report["details"][0]["group_ref"] in {plain["group_ref"], aliased["group_ref"]}
+    assert "session_id" not in report["details"][0]["group_ref"]
+
+
+def test_missing_end_time_is_unconfirmed_or_incomplete_not_a_send(database: str) -> None:
+    _insert(
+        database,
+        [
+            _row(
+                "bare-open",
+                "open-end",
+                "2026-12-15T20:00:00Z",
+                end_time=None,
+                call_type=None,
+                provider=None,
+            ),
+            _row(
+                "known-open",
+                "open-end",
+                "2026-12-15T20:01:00Z",
+                end_time=None,
+                call_type="responses",
+            ),
+            _row(
+                "failed-open",
+                "open-end",
+                "2026-12-15T20:02:00Z",
+                end_time=None,
+                call_type="responses",
+                metadata={"terminal_outcome": "failed"},
+            ),
+            _row(
+                "later-miss",
+                "open-end",
+                "2026-12-15T20:03:00Z",
+                provider_cache_status="miss",
+                provider_cache_miss=True,
+                provider_cache_miss_reason="explicit_zero",
+                input_tokens=12,
+                cache_read_input_tokens=0,
+            ),
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    assert _group(report, attempt_class="unconfirmed")["attempts"] == 1
+    assert _group(report, attempt_class="incomplete")["attempts"] == 1
+    assert _group(report, attempt_class="failed")["attempts"] == 1
+    assert _group(report, attempt_class="sent")["attempts"] == 1
+    assert report["coverage"]["counted_sends"] == 2
+    detail = next(item for item in report["details"] if item["call_id"] == "later-miss")
+    assert detail["predecessor_call_id"] == "failed-open"
+    assert detail["group_ref"] == _group(report, attempt_class="sent")["group_ref"]

@@ -38,7 +38,11 @@ parsed AS (
         LEAST(
             GREATEST(COALESCE(NULLIF(raw->>'limit', '')::integer, 50), 1),
             200
-        ) AS report_limit,
+        ) AS detail_limit,
+        LEAST(
+            GREATEST(COALESCE(NULLIF(raw->>'group_limit', '')::integer, 1000), 1),
+            2000
+        ) AS group_limit,
         COALESCE(NULLIF(raw->>'lookbehind_seconds', '')::numeric, 1800) AS lookbehind_seconds,
         COALESCE(NULLIF(raw->>'comparison_gap_seconds', '')::numeric, 600) AS comparison_gap_seconds
     FROM params
@@ -54,8 +58,31 @@ bounds AS (
         ) AS ok
     FROM parsed
 ),
-window_rows AS (
-    SELECT sh.*, 'window'::text AS scan_role
+window_rows AS MATERIALIZED (
+    SELECT
+        sh.id,
+        sh.litellm_call_id,
+        sh.session_id,
+        sh.provider,
+        sh.model,
+        sh.inbound_model_alias,
+        sh.call_type,
+        sh.start_time,
+        sh.end_time,
+        sh.input_tokens,
+        sh.cache_read_input_tokens,
+        sh.provider_cache_status,
+        sh.provider_cache_miss,
+        sh.provider_cache_miss_reason,
+        sh.response_cost_usd,
+        sh.litellm_fork_version,
+        sh.client_name,
+        sh.client_user_agent,
+        sh.metadata,
+        sh.llm_upstream_elapsed_ms,
+        sh.empty_completion_failure,
+        sh.is_compact_summary,
+        'window'::text AS scan_role
     FROM public.session_history AS sh
     CROSS JOIN bounds AS b
     WHERE b.ok
@@ -76,7 +103,9 @@ null_start_count AS (
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
 ),
 session_floor AS (
-    SELECT seeds.session_id, floor_row.first_start
+    SELECT
+        seeds.session_id,
+        COALESCE(older.has_older, FALSE) AS has_older
     FROM (
         SELECT DISTINCT window_rows.session_id
         FROM window_rows
@@ -84,17 +113,40 @@ session_floor AS (
     ) AS seeds
     CROSS JOIN bounds AS b
     LEFT JOIN LATERAL (
-        SELECT sh.start_time AS first_start
+        SELECT TRUE AS has_older
         FROM public.session_history AS sh
         WHERE sh.session_id = seeds.session_id
           AND sh.litellm_environment = b.environment
           AND sh.start_time IS NOT NULL
-        ORDER BY sh.start_time ASC
+          AND sh.start_time <= b.since_ts - make_interval(secs => b.lookbehind_seconds::double precision)
         LIMIT 1
-    ) AS floor_row ON TRUE
+    ) AS older ON TRUE
 ),
 lookbehind_rows AS (
-    SELECT sh.*, 'lookbehind'::text AS scan_role
+    SELECT
+        sh.id,
+        sh.litellm_call_id,
+        sh.session_id,
+        sh.provider,
+        sh.model,
+        sh.inbound_model_alias,
+        sh.call_type,
+        sh.start_time,
+        sh.end_time,
+        sh.input_tokens,
+        sh.cache_read_input_tokens,
+        sh.provider_cache_status,
+        sh.provider_cache_miss,
+        sh.provider_cache_miss_reason,
+        sh.response_cost_usd,
+        sh.litellm_fork_version,
+        sh.client_name,
+        sh.client_user_agent,
+        sh.metadata,
+        sh.llm_upstream_elapsed_ms,
+        sh.empty_completion_failure,
+        sh.is_compact_summary,
+        'lookbehind'::text AS scan_role
     FROM public.session_history AS sh
     CROSS JOIN bounds AS b
     WHERE b.ok
@@ -113,7 +165,14 @@ combined AS (
     UNION ALL
     SELECT * FROM lookbehind_rows
 ),
-annotated AS (
+scanned_floor AS (
+    SELECT combined.session_id, MIN(combined.start_time) AS first_start
+    FROM combined
+    WHERE combined.session_id IS NOT NULL
+      AND combined.start_time IS NOT NULL
+    GROUP BY combined.session_id
+),
+evidence_root AS (
     SELECT
         combined.*,
         CASE
@@ -126,7 +185,7 @@ annotated AS (
              AND btrim(evidence_raw.raw_object->>'schema_version')::numeric = 1
             THEN evidence_raw.raw_object
             ELSE NULL
-        END AS evidence
+        END AS evidence_root
     FROM combined
     CROSS JOIN LATERAL (
         SELECT CASE
@@ -135,6 +194,46 @@ annotated AS (
             ELSE NULL
         END AS raw_object
     ) AS evidence_raw
+),
+annotated AS (
+    SELECT
+        evidence_root.*,
+        expanded.evidence,
+        expanded.attempt_conflict
+    FROM evidence_root
+    CROSS JOIN LATERAL (
+        SELECT
+            attempt.evidence,
+            COALESCE(
+                evidence_root.evidence_root->'conflicts'->attempt.attempt_key = 'true'::jsonb,
+                FALSE
+            ) AS attempt_conflict
+        FROM (
+            SELECT
+                attempt.key AS attempt_key,
+                CASE
+                    WHEN NULLIF(attempt.value->>'attempt_id', '') IS NULL
+                     AND NULLIF(attempt.key, '') IS NOT NULL
+                    THEN attempt.value || jsonb_build_object('attempt_id', attempt.key)
+                    ELSE attempt.value
+                END AS evidence
+            FROM jsonb_each(
+                CASE
+                    WHEN jsonb_typeof(evidence_root.evidence_root->'attempts') = 'object'
+                    THEN evidence_root.evidence_root->'attempts'
+                    ELSE '{}'::jsonb
+                END
+            ) AS attempt(key, value)
+            WHERE jsonb_typeof(evidence_root.evidence_root->'attempts') = 'object'
+              AND jsonb_typeof(attempt.value) = 'object'
+            UNION ALL
+            SELECT
+                COALESCE(evidence_root.evidence_root->>'attempt_id', '') AS attempt_key,
+                evidence_root.evidence_root AS evidence
+            WHERE evidence_root.evidence_root IS NULL
+               OR jsonb_typeof(evidence_root.evidence_root->'attempts') IS DISTINCT FROM 'object'
+        ) AS attempt
+    ) AS expanded
 ),
 keyed AS (
     SELECT
@@ -184,7 +283,11 @@ deduped AS (
         keyed.*
     FROM keyed
     WHERE NOT keyed.mirrored
-    ORDER BY keyed.dedup_key, keyed.start_time ASC NULLS LAST, keyed.id ASC
+    ORDER BY
+        keyed.dedup_key,
+        CASE WHEN keyed.scan_role = 'window' THEN 0 ELSE 1 END,
+        keyed.start_time ASC NULLS LAST,
+        keyed.id ASC
 ),
 features AS (
     SELECT
@@ -419,16 +522,31 @@ classed AS (
                 NULLIF(features.metadata->>'terminal_outcome', '')
             ) IN ('failed', 'cancelled', 'error')
               OR features.empty_completion_failure IS TRUE
-              OR features.end_time IS NULL
             THEN 'failed'
+            WHEN features.end_time IS NULL
+             AND (
+                NULLIF(features.call_type, '') IS NOT NULL
+                OR NULLIF(features.evidence->>'attempt_id', '') IS NOT NULL
+                OR NULLIF(features.evidence->>'dispatch_kind', '') IS NOT NULL
+                OR NULLIF(features.metadata->>'dispatch_kind', '') IS NOT NULL
+                OR NULLIF(features.evidence->>'terminal_outcome', '') IS NOT NULL
+                OR NULLIF(features.metadata->>'terminal_outcome', '') IS NOT NULL
+                OR NULLIF(features.provider_cache_status, '') IS NOT NULL
+                OR features.evidence IS NOT NULL
+             )
+            THEN 'incomplete'
+            WHEN features.end_time IS NULL THEN 'unconfirmed'
             ELSE 'sent'
         END AS attempt_class
     FROM features
 ),
-measured AS (
+measured AS MATERIALIZED (
     SELECT
         classed.*,
-        (classed.attempt_class <> 'unsent' AND classed.start_time IS NOT NULL) AS is_send,
+        (
+            classed.attempt_class IN ('sent', 'retry', 'fallback', 'failed')
+            AND classed.start_time IS NOT NULL
+        ) AS is_send,
         (classed.alias_name IS NULL AND NOT classed.codex_via_grok) AS direct_route,
         (classed.alias_name IS NOT NULL) AS aliased_route,
         (
@@ -517,7 +635,7 @@ measured AS (
                             ELSE '{}'::jsonb
                         END
                     ) AS field(key, value)
-                    WHERE field.value IN ('changed', 'new')
+                    WHERE field.value IN ('changed', 'new', 'removed')
                 )
             )
         ) AS prefix_changed
@@ -526,24 +644,65 @@ measured AS (
 send_lag AS (
     SELECT
         measured.id,
+        measured.attempt_id,
         CASE
             WHEN measured.session_id IS NULL THEN NULL
-            ELSE LAG(measured.id) OVER (
-                PARTITION BY measured.session_id
-                ORDER BY measured.start_time, measured.id
-            )
-        END AS prior_send_id
+            ELSE LAG(measured.id) OVER attempt_order
+        END AS prior_send_id,
+        CASE
+            WHEN measured.session_id IS NULL THEN NULL
+            ELSE LAG(measured.attempt_id) OVER attempt_order
+        END AS prior_attempt_id
     FROM measured
     WHERE measured.is_send
+    WINDOW attempt_order AS (
+        PARTITION BY measured.session_id
+        ORDER BY
+            measured.start_time,
+            CASE
+                WHEN COALESCE(measured.evidence->>'attempt_ordinal', '') ~ '^[0-9]+$'
+                THEN (measured.evidence->>'attempt_ordinal')::integer
+                ELSE NULL
+            END ASC NULLS LAST,
+            measured.id,
+            measured.attempt_id
+    )
 ),
 with_lag AS (
-    SELECT measured.*, send_lag.prior_send_id
-    FROM measured
-    LEFT JOIN send_lag ON send_lag.id = measured.id
-),
-linked AS (
     SELECT
-        current_row.*,
+        measured.*,
+        send_lag.prior_send_id,
+        send_lag.prior_attempt_id
+    FROM measured
+    LEFT JOIN send_lag
+      ON send_lag.id = measured.id
+     AND send_lag.attempt_id IS NOT DISTINCT FROM measured.attempt_id
+),
+pred_keys AS (
+    SELECT
+        measured.id,
+        measured.session_id,
+        measured.attempt_id,
+        measured.start_time,
+        measured.end_time,
+        measured.is_compact_summary,
+        measured.provider_name,
+        measured.model_name,
+        measured.endpoint_name,
+        measured.account_scope,
+        measured.input_count,
+        measured.input_present,
+        measured.read_count,
+        measured.read_present,
+        measured.write_count,
+        measured.write_present,
+        measured.call_id
+    FROM measured
+),
+producer_ranked AS (
+    SELECT
+        current_row.id AS current_id,
+        current_row.attempt_id AS current_attempt_id,
         pred.id AS pred_row_id,
         pred.end_time AS pred_end,
         COALESCE(pred.is_compact_summary, FALSE) AS pred_compact,
@@ -558,27 +717,92 @@ linked AS (
         pred.write_count AS pred_write_count,
         pred.write_present AS pred_write_present,
         pred.call_id AS pred_call_id,
-        session_floor.first_start AS session_first_start
+        ROW_NUMBER() OVER (
+            PARTITION BY current_row.id, current_row.attempt_id
+            ORDER BY pred.start_time, pred.id
+        ) AS pred_rank
+    FROM with_lag AS current_row
+    JOIN pred_keys AS pred
+      ON current_row.link_mode = 'producer'
+     AND current_row.session_id IS NOT NULL
+     AND current_row.wanted_pred IS NOT NULL
+     AND pred.session_id = current_row.session_id
+     AND pred.attempt_id = current_row.wanted_pred
+     AND pred.attempt_id IS DISTINCT FROM current_row.attempt_id
+),
+linked AS (
+    SELECT
+        current_row.*,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_row_id
+            ELSE hist.id
+        END AS pred_row_id,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_end
+            ELSE hist.end_time
+        END AS pred_end,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN COALESCE(producer_ranked.pred_compact, FALSE)
+            ELSE COALESCE(hist.is_compact_summary, FALSE)
+        END AS pred_compact,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_provider
+            ELSE hist.provider_name
+        END AS pred_provider,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_model
+            ELSE hist.model_name
+        END AS pred_model,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_endpoint
+            ELSE hist.endpoint_name
+        END AS pred_endpoint,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_account
+            ELSE hist.account_scope
+        END AS pred_account,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_input_count
+            ELSE hist.input_count
+        END AS pred_input_count,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_input_present
+            ELSE hist.input_present
+        END AS pred_input_present,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_read_count
+            ELSE hist.read_count
+        END AS pred_read_count,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_read_present
+            ELSE hist.read_present
+        END AS pred_read_present,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_write_count
+            ELSE hist.write_count
+        END AS pred_write_count,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_write_present
+            ELSE hist.write_present
+        END AS pred_write_present,
+        CASE
+            WHEN current_row.link_mode = 'producer' THEN producer_ranked.pred_call_id
+            ELSE hist.call_id
+        END AS pred_call_id,
+        scanned_floor.first_start AS session_first_start,
+        COALESCE(session_floor.has_older, FALSE) AS session_has_older
     FROM with_lag AS current_row
     LEFT JOIN session_floor ON session_floor.session_id = current_row.session_id
-    LEFT JOIN LATERAL (
-        SELECT candidate.*
-        FROM measured AS candidate
-        WHERE (
-            current_row.link_mode = 'producer'
-            AND current_row.session_id IS NOT NULL
-            AND candidate.session_id = current_row.session_id
-            AND candidate.attempt_id = current_row.wanted_pred
-            AND current_row.wanted_pred IS NOT NULL
-            AND candidate.id <> current_row.id
-        ) OR (
-            current_row.link_mode = 'historical'
-            AND current_row.prior_send_id IS NOT NULL
-            AND candidate.id = current_row.prior_send_id
-        )
-        ORDER BY candidate.start_time, candidate.id
-        LIMIT 1
-    ) AS pred ON TRUE
+    LEFT JOIN scanned_floor ON scanned_floor.session_id = current_row.session_id
+    LEFT JOIN producer_ranked
+      ON producer_ranked.current_id = current_row.id
+     AND producer_ranked.current_attempt_id IS NOT DISTINCT FROM current_row.attempt_id
+     AND producer_ranked.pred_rank = 1
+    LEFT JOIN pred_keys AS hist
+      ON current_row.link_mode = 'historical'
+     AND current_row.prior_send_id IS NOT NULL
+     AND hist.id = current_row.prior_send_id
+     AND hist.attempt_id IS NOT DISTINCT FROM current_row.prior_attempt_id
 ),
 evaluated AS (
     SELECT
@@ -601,7 +825,7 @@ phased AS (
     SELECT
         evaluated.*,
         (
-            evaluated.comp_reason IN ('scope_mismatch', 'identity_unavailable')
+            evaluated.comp_reason = 'scope_mismatch'
             OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
         ) IS TRUE AS scope_break,
         CASE
@@ -610,7 +834,8 @@ phased AS (
              AND (evaluated.pred_end IS NULL OR evaluated.pred_end > evaluated.start_time)
             THEN 'overlap'
             WHEN evaluated.pred_compact IS TRUE THEN 'post_compaction'
-            WHEN evaluated.comp_reason IN ('scope_mismatch', 'identity_unavailable')
+            WHEN evaluated.comp_reason = 'identity_unavailable' THEN 'unknown'
+            WHEN evaluated.comp_reason = 'scope_mismatch'
               OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
             THEN 'unknown'
             WHEN evaluated.producer_phase IS NOT NULL THEN evaluated.producer_phase
@@ -619,6 +844,7 @@ phased AS (
                   evaluated.pred_row_id IS NULL
                   AND evaluated.session_first_start IS NOT NULL
                   AND evaluated.start_time = evaluated.session_first_start
+                  AND NOT evaluated.session_has_older
               )
             THEN 'cold'
             WHEN evaluated.pred_row_id IS NULL THEN 'unknown'
@@ -630,7 +856,8 @@ phased AS (
             ELSE 'unknown'
         END AS phase,
         CASE
-            WHEN evaluated.comp_reason IN ('scope_mismatch', 'identity_unavailable')
+            WHEN evaluated.comp_reason = 'identity_unavailable' THEN 'unknown'
+            WHEN evaluated.comp_reason = 'scope_mismatch'
               OR (evaluated.pred_row_id IS NOT NULL AND NOT evaluated.identity_match)
             THEN 'unknown'
             WHEN evaluated.comp_reason = 'first_request'
@@ -638,6 +865,7 @@ phased AS (
                   evaluated.pred_row_id IS NULL
                   AND evaluated.session_first_start IS NOT NULL
                   AND evaluated.start_time = evaluated.session_first_start
+                  AND NOT evaluated.session_has_older
               )
             THEN 'new'
             WHEN evaluated.pred_row_id IS NULL THEN 'unknown'
@@ -698,92 +926,134 @@ population AS (
           OR sequenced.id::text = sequenced.attempt_filter
       )
 ),
+labeled AS (
+    SELECT
+        population.*,
+        CASE
+            WHEN population.evidence IS NULL AND population.pred_row_id IS NOT NULL
+            THEN 'inferred_session_order'
+            WHEN population.evidence IS NULL THEN 'missing_producer_evidence'
+            ELSE population.history_reason
+        END AS group_history_reason
+    FROM population
+),
+referenced AS (
+    SELECT
+        labeled.*,
+        md5(jsonb_build_object(
+            'account_scope', labeled.account_scope,
+            'alias', labeled.alias_name,
+            'aliased', labeled.aliased_route,
+            'attempt_class', labeled.attempt_class,
+            'baseline', labeled.baseline,
+            'codex_via_grok', labeled.codex_via_grok,
+            'direct', labeled.direct_route,
+            'endpoint', labeled.endpoint_name,
+            'estimate_quality', labeled.row_estimate_quality,
+            'first_followup', labeled.first_followup,
+            'free', labeled.free_route,
+            'history_confidence', labeled.history_confidence,
+            'history_kind', labeled.history_kind,
+            'history_reason', labeled.group_history_reason,
+            'model', labeled.model_name,
+            'paid', labeled.paid_state,
+            'phase', labeled.phase,
+            'provider', labeled.provider_name,
+            'revision', labeled.revision_name,
+            'scope_break', labeled.scope_break,
+            'workload', labeled.workload_name,
+            'workload_source', labeled.workload_source_name
+        )::text) AS group_ref
+    FROM labeled
+),
 grouped AS (
     SELECT
-        population.provider_name,
-        population.model_name,
-        population.endpoint_name,
-        population.workload_name,
-        population.workload_source_name,
-        population.phase,
-        population.first_followup,
-        population.history_kind,
-        population.history_confidence,
-        population.history_reason,
-        population.attempt_class,
-        population.baseline,
-        population.scope_break,
-        population.paid_state,
-        population.free_route,
-        population.direct_route,
-        population.aliased_route,
-        population.codex_via_grok,
-        population.alias_name,
-        population.account_scope,
-        population.revision_name,
-        population.row_estimate_quality,
+        referenced.group_ref,
+        referenced.provider_name,
+        referenced.model_name,
+        referenced.endpoint_name,
+        referenced.workload_name,
+        referenced.workload_source_name,
+        referenced.phase,
+        referenced.first_followup,
+        referenced.history_kind,
+        referenced.history_confidence,
+        referenced.group_history_reason AS history_reason,
+        referenced.attempt_class,
+        referenced.baseline,
+        referenced.scope_break,
+        referenced.paid_state,
+        referenced.free_route,
+        referenced.direct_route,
+        referenced.aliased_route,
+        referenced.codex_via_grok,
+        referenced.alias_name,
+        referenced.account_scope,
+        referenced.revision_name,
+        referenced.row_estimate_quality,
         COUNT(*) AS attempts,
-        COUNT(*) FILTER (WHERE population.outcome IN ('hit', 'miss')) AS measured,
-        COUNT(*) FILTER (WHERE population.outcome = 'hit') AS hits,
-        COUNT(*) FILTER (WHERE population.outcome = 'miss') AS misses,
-        COUNT(*) FILTER (WHERE population.outcome = 'unknown') AS unknown_count,
-        COUNT(*) FILTER (WHERE population.outcome = 'ineligible') AS ineligible_count,
-        COUNT(*) FILTER (WHERE population.outcome IN ('hit', 'miss') AND population.prefix_known) AS prefix_change_measured,
+        COUNT(*) FILTER (WHERE referenced.outcome IN ('hit', 'miss')) AS measured,
+        COUNT(*) FILTER (WHERE referenced.outcome = 'hit') AS hits,
+        COUNT(*) FILTER (WHERE referenced.outcome = 'miss') AS misses,
+        COUNT(*) FILTER (WHERE referenced.outcome = 'unknown') AS unknown_count,
+        COUNT(*) FILTER (WHERE referenced.outcome = 'ineligible') AS ineligible_count,
+        COUNT(*) FILTER (WHERE referenced.outcome IN ('hit', 'miss') AND referenced.prefix_known) AS prefix_change_measured,
         COUNT(*) FILTER (
-            WHERE population.outcome IN ('hit', 'miss')
-              AND population.prefix_known
-              AND population.prefix_changed
-              AND NULLIF(population.comparison->>'provider_reported_cause', '') IS NULL
+            WHERE referenced.outcome IN ('hit', 'miss')
+              AND referenced.prefix_known
+              AND referenced.prefix_changed
+              AND NULLIF(referenced.comparison->>'provider_reported_cause', '') IS NULL
         ) AS unexplained_prefix_changes,
-        BOOL_AND(population.input_present AND population.read_present) FILTER (
-            WHERE population.outcome IN ('hit', 'miss')
+        BOOL_AND(referenced.input_present AND referenced.read_present) FILTER (
+            WHERE referenced.outcome IN ('hit', 'miss')
         ) AS tokens_complete,
-        SUM(population.input_count) FILTER (WHERE population.outcome IN ('hit', 'miss')) AS input_sum,
-        SUM(population.read_count) FILTER (WHERE population.outcome IN ('hit', 'miss')) AS cached_sum,
-        SUM(population.write_count) FILTER (
-            WHERE population.attempt_class = 'sent' AND population.write_present
+        SUM(referenced.input_count) FILTER (WHERE referenced.outcome IN ('hit', 'miss')) AS input_sum,
+        SUM(referenced.read_count) FILTER (WHERE referenced.outcome IN ('hit', 'miss')) AS cached_sum,
+        SUM(referenced.write_count) FILTER (
+            WHERE referenced.attempt_class = 'sent' AND referenced.write_present
         ) AS write_sum,
         COUNT(*) FILTER (
-            WHERE population.attempt_class = 'sent' AND population.write_present
+            WHERE referenced.attempt_class = 'sent' AND referenced.write_present
         ) AS write_n,
-        SUM(population.llm_upstream_elapsed_ms::numeric) FILTER (
-            WHERE population.outcome IN ('hit', 'miss')
-              AND population.llm_upstream_elapsed_ms IS NOT NULL
+        SUM(referenced.llm_upstream_elapsed_ms::numeric) FILTER (
+            WHERE referenced.outcome IN ('hit', 'miss')
+              AND referenced.llm_upstream_elapsed_ms IS NOT NULL
         ) AS latency_sum,
         COUNT(*) FILTER (
-            WHERE population.outcome IN ('hit', 'miss')
-              AND population.llm_upstream_elapsed_ms IS NOT NULL
+            WHERE referenced.outcome IN ('hit', 'miss')
+              AND referenced.llm_upstream_elapsed_ms IS NOT NULL
         ) AS latency_n,
-        BOOL_AND(population.response_cost_usd IS NOT NULL) FILTER (
-            WHERE population.outcome IN ('hit', 'miss')
+        BOOL_AND(referenced.response_cost_usd IS NOT NULL) FILTER (
+            WHERE referenced.outcome IN ('hit', 'miss')
         ) AS cost_complete,
-        SUM(population.response_cost_usd::numeric) FILTER (
-            WHERE population.outcome IN ('hit', 'miss')
+        SUM(referenced.response_cost_usd::numeric) FILTER (
+            WHERE referenced.outcome IN ('hit', 'miss')
         ) AS cost_sum
-    FROM population
+    FROM referenced
     GROUP BY
-        population.provider_name,
-        population.model_name,
-        population.endpoint_name,
-        population.workload_name,
-        population.workload_source_name,
-        population.phase,
-        population.first_followup,
-        population.history_kind,
-        population.history_confidence,
-        population.history_reason,
-        population.attempt_class,
-        population.baseline,
-        population.scope_break,
-        population.paid_state,
-        population.free_route,
-        population.direct_route,
-        population.aliased_route,
-        population.codex_via_grok,
-        population.alias_name,
-        population.account_scope,
-        population.revision_name,
-        population.row_estimate_quality
+        referenced.group_ref,
+        referenced.provider_name,
+        referenced.model_name,
+        referenced.endpoint_name,
+        referenced.workload_name,
+        referenced.workload_source_name,
+        referenced.phase,
+        referenced.first_followup,
+        referenced.history_kind,
+        referenced.history_confidence,
+        referenced.group_history_reason,
+        referenced.attempt_class,
+        referenced.baseline,
+        referenced.scope_break,
+        referenced.paid_state,
+        referenced.free_route,
+        referenced.direct_route,
+        referenced.aliased_route,
+        referenced.codex_via_grok,
+        referenced.alias_name,
+        referenced.account_scope,
+        referenced.revision_name,
+        referenced.row_estimate_quality
 ),
 numbered_groups AS (
     SELECT
@@ -818,21 +1088,23 @@ numbered_groups AS (
 ),
 miss_rows AS (
     SELECT
-        population.*,
-        ROW_NUMBER() OVER (ORDER BY population.start_time, population.id) AS ord,
+        referenced.*,
+        ROW_NUMBER() OVER (
+            ORDER BY referenced.start_time, referenced.id, referenced.attempt_id
+        ) AS ord,
         COUNT(*) OVER () AS miss_count
-    FROM population
-    WHERE population.outcome = 'miss'
+    FROM referenced
+    WHERE referenced.outcome = 'miss'
 ),
 coverage_stats AS (
     SELECT
-        COUNT(*) FILTER (WHERE population.attempt_class <> 'unsent') AS counted_sends,
+        COUNT(*) FILTER (WHERE population.is_send) AS counted_sends,
         COUNT(*) FILTER (
-            WHERE population.attempt_class <> 'unsent'
+            WHERE population.is_send
               AND population.row_estimate_quality = 'producer'
         ) AS producer_sends,
         COUNT(*) FILTER (
-            WHERE population.attempt_class <> 'unsent'
+            WHERE population.is_send
               AND population.row_estimate_quality = 'historical'
         ) AS historical_sends
     FROM population
@@ -858,6 +1130,7 @@ SELECT jsonb_build_object(
     'groups', COALESCE((
         SELECT jsonb_agg(
             jsonb_build_object(
+                'group_ref', numbered_groups.group_ref,
                 'provider', numbered_groups.provider_name,
                 'model', numbered_groups.model_name,
                 'endpoint', numbered_groups.endpoint_name,
@@ -970,7 +1243,7 @@ SELECT jsonb_build_object(
             ORDER BY numbered_groups.ord
         )
         FROM numbered_groups
-        WHERE numbered_groups.ord <= bounds.report_limit
+        WHERE numbered_groups.ord <= bounds.group_limit
     ), '[]'::jsonb),
     'summary', (
         SELECT jsonb_build_object(
@@ -981,7 +1254,7 @@ SELECT jsonb_build_object(
             'unknown', summary_stats.unknown_count,
             'ineligible', summary_stats.ineligible_count,
             'groups_total', summary_stats.groups_total,
-            'groups_returned', LEAST(summary_stats.groups_total, bounds.report_limit),
+            'groups_returned', LEAST(summary_stats.groups_total, bounds.group_limit),
             'details_total', CASE
                 WHEN bounds.details_requested
                 THEN COALESCE((SELECT MAX(miss_rows.miss_count) FROM miss_rows), 0)
@@ -991,7 +1264,7 @@ SELECT jsonb_build_object(
                 WHEN bounds.details_requested
                 THEN LEAST(
                     COALESCE((SELECT MAX(miss_rows.miss_count) FROM miss_rows), 0),
-                    bounds.report_limit
+                    bounds.detail_limit
                 )
                 ELSE 0
             END,
@@ -1002,7 +1275,10 @@ SELECT jsonb_build_object(
             'unexplained_prefix_changes', CASE
                 WHEN summary_stats.prefix_change_measured = 0 THEN 'null'::jsonb
                 ELSE to_jsonb(summary_stats.unexplained_prefix_changes)
-            END
+            END,
+            'conflict_attempts', COALESCE((
+                SELECT COUNT(*) FROM population WHERE population.attempt_conflict
+            ), 0)
         )
         FROM summary_stats
     ),
@@ -1011,6 +1287,7 @@ SELECT jsonb_build_object(
         ELSE COALESCE((
             SELECT jsonb_agg(
                 jsonb_build_object(
+                    'group_ref', miss_rows.group_ref,
                     'call_id', miss_rows.call_id,
                     'attempt_id', NULLIF(miss_rows.attempt_id, ''),
                     'predecessor_call_id', miss_rows.pred_call_id,
@@ -1070,7 +1347,7 @@ SELECT jsonb_build_object(
                                 ELSE '{}'::jsonb
                             END
                         ) AS field(key, value)
-                        WHERE field.value IN ('changed', 'new')
+                        WHERE field.value IN ('changed', 'new', 'removed')
                     ), '[]'::jsonb),
                     'route', jsonb_build_object(
                         'paid', CASE miss_rows.paid_state
@@ -1099,36 +1376,56 @@ SELECT jsonb_build_object(
                 ORDER BY miss_rows.ord
             )
             FROM miss_rows
-            WHERE miss_rows.ord <= bounds.report_limit
+            WHERE miss_rows.ord <= bounds.detail_limit
         ), '[]'::jsonb)
     END,
     'coverage', jsonb_build_object(
         'completeness', CASE
             WHEN NOT bounds.ok THEN 'gapped'
-            WHEN COALESCE((SELECT MAX(numbered_groups.group_count) > bounds.report_limit FROM numbered_groups), FALSE)
+            WHEN COALESCE((SELECT MAX(numbered_groups.group_count) > bounds.group_limit FROM numbered_groups), FALSE)
               OR (
                   bounds.details_requested
-                  AND COALESCE((SELECT MAX(miss_rows.miss_count) > bounds.report_limit FROM miss_rows), FALSE)
+                  AND COALESCE((SELECT MAX(miss_rows.miss_count) > bounds.detail_limit FROM miss_rows), FALSE)
               )
             THEN 'truncated'
-            WHEN COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0) > 0 THEN 'gapped'
+            WHEN COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0) > 0
+              OR COALESCE((
+                  SELECT COUNT(*) FROM population WHERE population.comp_reason = 'identity_unavailable'
+              ), 0) > 0
+            THEN 'gapped'
             ELSE 'complete'
         END,
         'truncation', jsonb_build_object(
-            'groups', COALESCE((SELECT MAX(numbered_groups.group_count) > bounds.report_limit FROM numbered_groups), FALSE),
+            'groups', COALESCE((SELECT MAX(numbered_groups.group_count) > bounds.group_limit FROM numbered_groups), FALSE),
             'details', bounds.details_requested AND COALESCE(
-                (SELECT MAX(miss_rows.miss_count) > bounds.report_limit FROM miss_rows),
+                (SELECT MAX(miss_rows.miss_count) > bounds.detail_limit FROM miss_rows),
                 FALSE
             )
         ),
         'gaps', CASE
             WHEN NOT bounds.ok THEN jsonb_build_array(jsonb_build_object('kind', 'missing_bounds'))
-            WHEN COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0) > 0
-            THEN jsonb_build_array(jsonb_build_object(
-                'kind', 'null_start_time',
-                'count', (SELECT null_start_count.gap_count FROM null_start_count)
-            ))
-            ELSE '[]'::jsonb
+            ELSE (
+                SELECT COALESCE(jsonb_agg(gap.item), '[]'::jsonb)
+                FROM (
+                    SELECT jsonb_build_object(
+                        'kind', 'null_start_time',
+                        'count', null_start_count.gap_count
+                    ) AS item
+                    FROM null_start_count
+                    WHERE null_start_count.gap_count > 0
+                    UNION ALL
+                    SELECT jsonb_build_object(
+                        'kind', 'identity_unavailable',
+                        'count', identity_gaps.gap_count
+                    ) AS item
+                    FROM (
+                        SELECT COUNT(*) AS gap_count
+                        FROM population
+                        WHERE population.comp_reason = 'identity_unavailable'
+                    ) AS identity_gaps
+                    WHERE identity_gaps.gap_count > 0
+                ) AS gap
+            )
         END,
         'comparison_gap_seconds', bounds.comparison_gap_seconds,
         'comparison_gap_is_provider_ttl', FALSE,
@@ -1144,6 +1441,34 @@ SELECT jsonb_build_object(
             ELSE 'mixed'
         END,
         'producer_field_source', 'metadata.pc16_cache_evidence_v1',
+        'group_reference', jsonb_build_object(
+            'algorithm', 'md5-postgresql-jsonb-text-v1',
+            'join', 'group_ref',
+            'fields', jsonb_build_array(
+                'account_scope',
+                'alias',
+                'aliased',
+                'attempt_class',
+                'baseline',
+                'codex_via_grok',
+                'direct',
+                'endpoint',
+                'estimate_quality',
+                'first_followup',
+                'free',
+                'history_confidence',
+                'history_kind',
+                'history_reason',
+                'model',
+                'paid',
+                'phase',
+                'provider',
+                'revision',
+                'scope_break',
+                'workload',
+                'workload_source'
+            )
+        ),
         'scanned_in_window',
             COALESCE((SELECT COUNT(*) FROM window_rows), 0)
             + COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0),
@@ -1160,6 +1485,8 @@ SELECT jsonb_build_object(
             'retry',
             'fallback',
             'failed',
+            'incomplete',
+            'unconfirmed',
             'proxy',
             'timing_only',
             'non_generation',

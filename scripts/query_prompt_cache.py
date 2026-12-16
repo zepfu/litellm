@@ -27,6 +27,8 @@ _DEFAULT_TIMEOUT_SECONDS = 15
 _MAX_TIMEOUT_SECONDS = 60
 _DEFAULT_LIMIT = 50
 _MAX_LIMIT = 200
+_DEFAULT_GROUP_LIMIT = 1000
+_MAX_GROUP_LIMIT = 2000
 
 
 def _parse_utc_instant(value: str, *, field: str) -> datetime:
@@ -100,6 +102,7 @@ def build_report_parameters(
     attempt_id: str | None = None,
     details: bool = False,
     limit: int = _DEFAULT_LIMIT,
+    group_limit: int = _DEFAULT_GROUP_LIMIT,
     preset: str | None = None,
     statement_timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
@@ -110,6 +113,13 @@ def build_report_parameters(
         raise SystemExit("--preset cannot be combined with --since")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > _MAX_LIMIT:
         raise SystemExit(f"--limit must be an integer from 1 to {_MAX_LIMIT}")
+    if (
+        isinstance(group_limit, bool)
+        or not isinstance(group_limit, int)
+        or group_limit < 1
+        or group_limit > _MAX_GROUP_LIMIT
+    ):
+        raise SystemExit(f"--group-limit must be an integer from 1 to {_MAX_GROUP_LIMIT}")
     if (
         isinstance(statement_timeout_seconds, bool)
         or not isinstance(statement_timeout_seconds, int)
@@ -155,6 +165,7 @@ def build_report_parameters(
         "attempt_id": _optional_text(attempt_id),
         "details": bool(details),
         "limit": limit,
+        "group_limit": group_limit,
         "statement_timeout_seconds": statement_timeout_seconds,
     }
 
@@ -211,6 +222,7 @@ def fetch_prompt_cache_report_text(
             "attempt_id",
             "details",
             "limit",
+            "group_limit",
         )
     }
     payload = json.dumps(payload_values, sort_keys=True, separators=(",", ":"))
@@ -285,6 +297,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--attempt-id")
     parser.add_argument("--details", action="store_true")
     parser.add_argument("--limit", type=int, default=_DEFAULT_LIMIT)
+    parser.add_argument("--group-limit", type=int, default=_DEFAULT_GROUP_LIMIT)
     parser.add_argument("--preset", choices=tuple(_PRESETS))
     parser.add_argument("--via-docker", required=True, help="Postgres container name, for example aawm-dev-postgresql.")
     parser.add_argument("--fixture-database", help="Throwaway database named pc16_report_fixture_*.")
@@ -311,6 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         attempt_id=args.attempt_id,
         details=bool(args.details),
         limit=args.limit,
+        group_limit=args.group_limit,
         preset=args.preset,
         statement_timeout_seconds=args.statement_timeout_seconds,
     )

@@ -536,6 +536,170 @@ than `aawm_tristore`, and issues no DDL. Raw bodies, fingerprints, credentials,
 turn-state values, promotion tickets, and arbitrary metadata never appear in
 the output.
 
+## Prompt-Cache Report (D1-826)
+
+`scripts/prompt_cache_report.sql` is the only classification and rate
+implementation. It is one read-only `SELECT` over
+`aawm_tristore.public.session_history`: `$1::jsonb` in, and one `jsonb`
+column named `report`. The statement does not rewrite rows.
+`scripts/query_prompt_cache.py` validates bounds, binds that JSON, and prints
+`report`. It is not a second rate implementation. It imports no writer,
+spool, or adapter, and it puts no credentials in arguments, output, or
+artifacts.
+
+Required `$1` fields are `since`, `until`, and `environment`. The window is
+`(since, until]` on `start_time`. An omitted or null optional filter applies
+no filter: `provider`, `model`, `endpoint`, `alias`, `account_scope`,
+`revision`, `workload`, `phase`, `session_id`, and `attempt_id`. Also
+optional are `details` (default false), `limit` (default 50, maximum 200),
+`group_limit` (default 1000, maximum 2000), `lookbehind_seconds` (default
+1800), and `comparison_gap_seconds` (default 600).
+`comparison_gap_seconds` is not a provider TTL. `limit` bounds details.
+`group_limit` bounds the `groups` array. `summary` still counts every group.
+
+CLI flags are `--since`, `--until`, `--environment`, `--format json`,
+`--provider`, `--model`, `--endpoint`, `--alias`, `--account-scope`,
+`--revision`, `--workload`, `--phase`, `--session-id`, `--attempt-id`,
+`--details`, `--limit`, `--group-limit`, `--preset` (`1h`, `24h`, `48h`,
+or `7d`),
+`--via-docker`, and `--fixture-database`. A preset is relative to `--until`,
+or to UTC now when `--until` is omitted, and is rejected together with
+`--since`. The script rejects naive times, a `since` greater than or equal
+to `until`, and a window longer than 31 days. The statement timeout defaults
+to 15 seconds, is at most 60 seconds, and is set on a `READ ONLY`
+transaction. Missing required bounds match no rows and set
+`coverage.completeness` to `gapped`.
+
+The verified Thoth command carries no credentials:
+
+```bash
+./.venv/bin/python scripts/query_prompt_cache.py --since <UTC> --until <UTC> --environment litellm-alpha --format json --via-docker aawm-dev-postgresql
+```
+
+`--via-docker` runs that container as the current user and refuses every
+database except `aawm_tristore`. In-cluster hostnames do not resolve on this
+host; `--via-docker` is the supported path. Tests may pass
+`--fixture-database` only when the name matches
+`pc16_report_fixture_[a-z0-9_]+`. Dashboard Shell may mount only
+`scripts/prompt_cache_report.sql` read-only from the persistent checkout.
+There is no worktree bind and no arbitrary SQL endpoint.
+
+`schema_version` 1 carries `since`, `until`, `environment`, `groups`,
+`details`, and `coverage`. The producer object is
+`metadata.pc16_cache_evidence_v1`. An absent object is a historical row.
+Column defaults are not native evidence. `coverage.completeness` is
+`complete`, `truncated`, or `gapped`. `truncated` wins when a limit binds.
+Otherwise the report is `gapped` when bounds are missing or a `start_time`
+is null, and `complete` otherwise. `comparison_gap_is_provider_ttl` is
+false. `ordinary_baseline_workloads` is `["ordinary"]` only. Missing
+producer tags are not ordinary activity. A historical row without the
+producer object gets `workload` `unknown`, `workload_source` null,
+`history_confidence` `low`, and `history_reason`
+`missing_producer_evidence`. A group has `baseline` true only when
+`workload` is `ordinary`, `attempt_class` is `sent`, and `workload_source`
+is `trusted_launch` or `ingress`. Validation, synthetic, unknown, inferred,
+retries, failures, proxy, timing-only, non-generation, and unsent rows are
+not baselines.
+
+An explicit zero is a miss: presence `present` and count `0` is a confirmed
+miss. A positive native cached-read count, or a positive
+`cache_read_input_tokens` column, is a hit. That includes
+`provider_cache_status` `partial_cache_hit` when the read count is positive,
+even if `provider_cache_miss` is true. Cache creation and a proxy response
+cache are not provider reads. `unsupported` or `ineligible` is ineligible. A
+default `0` without native evidence is `unknown`, not a miss. So is
+`missing`, `invalid`, `unknown`, `error`, or a historical `0` without a miss
+reason. A historical miss also requires `provider_cache_status` `miss`,
+`provider_cache_miss` true, a non-empty miss reason, and
+`cache_read_input_tokens` `0`.
+
+`hit_rate` and `token_reuse` are fractions in `0..1`, or null. Both are
+taken from totals over the measured population, where measured is hits plus
+misses. They are never averages of per-row rates. `hit_rate` is hits divided
+by measured. `token_reuse` is the sum of cached-read tokens divided by the
+sum of input tokens over that same population. Either ratio is null when its
+denominator is `0` or any measured row lacks a present count.
+
+`history_kind` is separate from phase. It is `new`, `idle`, `continuing`, or
+`unknown`. The report uses `comparison.predecessor_attempt_id` only when
+availability is `available` and the reason is not `scope_mismatch`,
+`identity_unavailable`, `retry`, `fallback`, or `parallel_branch`. Otherwise
+it does not invent a cross-session link. A historical row may use only the
+prior deduplicated send in the same `session_id`. `history_kind` `new` and
+phase `cold` apply when `comparison.reason` is `first_request`, or when this
+row's `start_time` is the earliest non-null `start_time` for that session and
+environment. A missing lookbehind predecessor is `unknown`, not `new`.
+`history_kind` `idle` and phase `cold` apply when the gap is greater than
+`comparison_gap_seconds`. Phase `warm` and `history_kind` `continuing` apply
+when the gap is in `[0, comparison_gap_seconds]` and provider, model,
+endpoint, and the trustworthy account digest match. A provider, model,
+endpoint, or account change is phase `unknown`, `history_kind` `unknown`,
+and `scope_break` true. A producer `phase` still wins over the computed
+phase.
+
+Dedup keeps each dispatched attempt. The key is `attempt_id` when present.
+Otherwise it is `logical_call_id`, `attempt_ordinal`, and `dispatch_kind`
+when the logical call and ordinal are both present. It falls back to
+`litellm_call_id`, then the row id. Rows are not collapsed on
+`logical_call_id` alone. `mirrored_observation` true is dropped. `retry` and
+`fallback` stay their own `attempt_class` and stay outside the ordinary
+baseline.
+
+`prefix_change_measured` counts measured rows whose comparison availability
+is `available`, including unchanged prefixes. `unexplained_prefix_changes`
+counts changes inside that population that have no
+`provider_reported_cause`. When that population is empty, both fields are
+null. Zero unexplained changes with a positive measured count means the
+known comparisons were observed and none were unexplained. A historical row
+with no comparison is unobserved, not zero changes.
+
+`summary` is the full population: `attempts`, `measured`, `hits`, `misses`,
+`unknown`, `ineligible`, `groups_total`, `groups_returned`, `details_total`,
+`details_returned`, and the same prefix fields. `groups` and `details` are
+still limited. A null `start_time` inside the `created_at` window is a gap
+count only: `{"kind":"null_start_time","count":N}`. Gap objects do not carry
+call or session identifiers. The count respects `environment` and
+`session_id`. Other filters do not attach identifiers from rows outside the
+filter.
+
+Details appear only when requested, include misses only, and stay within
+`limit`. They are privacy-safe and omit raw content. A detail may carry
+`group_ref`, `call_id`, `attempt_id`, `predecessor_call_id`, `session_id`,
+`gap_seconds`, `outcome`, `miss_reason`, current and predecessor token
+counts, `first_divergence_index`, `settings_changed` key names, route,
+timing, and `evidence_limits`. It never includes raw messages, tool schemas,
+cache keys, or credentials.
+
+Every group and every detail carries the same `group_ref` when they share a
+group. `coverage.group_reference` names the algorithm
+`md5-postgresql-jsonb-text-v1` and the field list. The value is the MD5 hex
+digest of that object's PostgreSQL `jsonb` text. Nullable alias, account
+scope, and revision are inside the digest, so a detail joins its group by
+`group_ref` when those values are null and when the arrays are paged
+separately. The digest has no session id, prompt, or credential. Match the
+emitted value. Another JSON encoder is not the same digest.
+
+`incomplete` is a known dispatch with a null `end_time`. `unconfirmed` is a
+null `end_time` without a call type, attempt id, dispatch kind, terminal
+outcome, cache status, or producer object. Neither is a counted send or a
+predecessor. `failed` is `terminal_outcome` `failed`, `cancelled`, or
+`error`, or `empty_completion_failure`. A missing `end_time` alone is not a
+failure. Counted sends are `sent`, `retry`, `fallback`, and `failed` with a
+non-null `start_time`. `proxy`, `timing_only`, `non_generation`, `unsent`,
+`incomplete`, and `unconfirmed` stay visible in their own groups and stay
+out of `counted_sends` and predecessor chains. A normal 24h or 48h group
+page is intended to fit in the default `group_limit`. A 7d page may
+truncate; `summary` and `groups_total` remain the coverage figures.
+`completeness` is `truncated` when either the group page or the detail page
+is short of its total.
+
+The following object is a synthetic example. It is not live data. Its
+`group_ref` is a 32-hex shape placeholder, not the MD5 of that object.
+
+```json
+{"schema_version":1,"since":"2026-12-15T00:00:00Z","until":"2026-12-16T00:00:00Z","environment":"litellm-alpha","groups":[{"group_ref":"00000000000000000000000000000000","provider":"openai","model":"gpt-5.4","endpoint":"responses","workload":"ordinary","workload_source":"trusted_launch","phase":"warm","first_followup":true,"history_kind":"continuing","history_confidence":"high","history_reason":null,"attempt_class":"sent","baseline":true,"scope_break":false,"route":{"paid":null,"free":false,"direct":true,"aliased":false,"codex_via_grok":false},"alias":null,"account_scope":"digest_example","revision":"05cb8c45d7561ad1b4ce1490b371310b55bed0f8","estimate_quality":"producer","attempts":4,"measured":3,"hits":2,"misses":1,"unknown":1,"ineligible":0,"input_tokens":3000,"cached_tokens":1800,"write_tokens":0,"uncached_input_tokens":1200,"hit_rate":0.666667,"hit_rate_numerator":2,"hit_rate_denominator":3,"token_reuse":0.6,"token_reuse_numerator":1800,"token_reuse_denominator":3000,"prefix_change_measured":2,"unexplained_prefix_changes":1,"latency_ms":null,"latency_samples":null,"estimated_cost_usd":null,"observed_cost_usd":null,"price_basis":null}],"summary":{"attempts":4,"measured":3,"hits":2,"misses":1,"unknown":1,"ineligible":0,"groups_total":1,"groups_returned":1,"details_total":1,"details_returned":1,"prefix_change_measured":2,"unexplained_prefix_changes":1},"details":[{"group_ref":"00000000000000000000000000000000","call_id":"attempt-2","attempt_id":"attempt-2","predecessor_call_id":"attempt-1","session_id":"sess-1","gap_seconds":4.2,"outcome":"miss","miss_reason":"explicit_zero","current":{"input_tokens":1000,"cached_tokens":0,"write_tokens":0},"predecessor":{"input_tokens":900,"cached_tokens":800,"write_tokens":0},"first_divergence_index":12,"settings_changed":["tools"],"route":{"paid":null,"free":false,"direct":true,"aliased":false,"codex_via_grok":false},"timing":{"start_time":"2026-12-15T12:00:04Z","predecessor_end_time":"2026-12-15T12:00:00Z"},"evidence_limits":["no_raw_content","no_credentials","no_arbitrary_sql"]}],"coverage":{"completeness":"complete","truncation":{"groups":false,"details":false},"gaps":[],"comparison_gap_seconds":600,"comparison_gap_is_provider_ttl":false,"lookbehind_seconds":1800,"estimate_quality":"producer","producer_field_source":"metadata.pc16_cache_evidence_v1","group_reference":{"algorithm":"md5-postgresql-jsonb-text-v1","join":"group_ref","fields":["account_scope","alias","aliased","attempt_class","baseline","codex_via_grok","direct","endpoint","estimate_quality","first_followup","free","history_confidence","history_kind","history_reason","model","paid","phase","provider","revision","scope_break","workload","workload_source"]},"scanned_in_window":4,"counted_sends":4,"predecessor_context_rows":1,"ordinary_baseline_workloads":["ordinary"],"excluded_from_ordinary_baseline":["validation","synthetic","unknown","inferred","retry","fallback","failed","incomplete","unconfirmed","proxy","timing_only","non_generation","unsent"]}}
+```
+
 ## Runtime / Client Identity Backfill
 
 `scripts/backfill_session_history_runtime_identity.py` fills missing
