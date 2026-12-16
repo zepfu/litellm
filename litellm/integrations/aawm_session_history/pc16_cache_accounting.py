@@ -7,6 +7,7 @@ does not route, bill, or rewrite historical rows.
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import inspect
 import json
@@ -1419,6 +1420,35 @@ def _receipt_from_posted_body(body: Mapping[str, Any], headers: Any = None) -> d
     if session_headers_digest is not None:
         receipt["session_headers_digest"] = session_headers_digest
     return receipt
+
+
+_pc16_openai_send_logging: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "pc16_openai_send_logging",
+    default=None,
+)
+
+
+def bind_pc16_openai_send_logging(logging_obj: Any) -> contextvars.Token[Any]:
+    """Bind the logging object for the OpenAI SDK httpx hook on this task."""
+
+    return _pc16_openai_send_logging.set(logging_obj)
+
+
+def reset_pc16_openai_send_logging(token: contextvars.Token[Any]) -> None:
+    _pc16_openai_send_logging.reset(token)
+
+
+def note_pc16_openai_sdk_request(prepared_request: Any) -> None:
+    """Stamp the request the OpenAI SDK httpx client has already built.
+
+    A caller-supplied client that this process did not create has no hook.
+    No logging binding means this request is not a chat-completion send.
+    """
+
+    logging_obj = _pc16_openai_send_logging.get()
+    if logging_obj is None:
+        return
+    note_pc16_provider_send(logging_obj, prepared_request)
 
 
 def note_pc16_provider_send(logging_obj: Any, prepared_request: Any) -> None:

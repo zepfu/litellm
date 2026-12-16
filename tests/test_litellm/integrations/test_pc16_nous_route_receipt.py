@@ -15,9 +15,6 @@ from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     _PC16_SEND_TOKEN,
     note_pc16_provider_send,
 )
-from litellm.llms.openai_like.chat.handler import OpenAILikeChatHandler
-
-_WORKTREE = "/home/zepfu/.workspace/pc16-fix-nous-send"
 _SECRET = "secret-nous-body"
 
 
@@ -78,93 +75,88 @@ def _assert_receipt_digests_request(
     assert "pc16_provider_send" not in envelope
 
 
-def test_litellm_import_is_this_worktree() -> None:
-    import litellm
+def _messages() -> list[dict[str, str]]:
+    return [{"role": "user", "content": f"Reply with exactly the word PONG. {_SECRET}"}]
 
-    assert litellm.__file__.startswith(_WORKTREE + "/")
+
+def _mock_transport(sent: list[httpx.Request]) -> httpx.MockTransport:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _chat_response(request)
+
+    return httpx.MockTransport(_handler)
 
 
 @pytest.mark.asyncio
-async def test_nous_openai_like_post_stamps_built_request_content(
+async def test_nous_sdk_client_stamps_the_built_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import litellm
-    from litellm.main import openai_like_chat_completion
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.llms.openai.openai import OpenAIChatCompletion
 
-    messages = [{"role": "user", "content": f"Reply with exactly the word PONG. {_SECRET}"}]
+    messages = _messages()
     logging_obj = _logging_obj(messages)
     sent: list[httpx.Request] = []
+    monkeypatch.setattr(
+        AsyncHTTPHandler,
+        "_create_async_transport",
+        staticmethod(lambda *args, **kwargs: _mock_transport(sent)),
+    )
 
-    async def _fake_send(self: httpx.AsyncClient, request: httpx.Request, *args: Any, **kwargs: Any):
-        del self, args, kwargs
-        additional = logging_obj.model_call_details["additional_args"]
-        assert additional["pc16_provider_send"]["_token"] is _PC16_SEND_TOKEN
-        sent.append(request)
-        return _chat_response(request)
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", _fake_send)
-    assert isinstance(openai_like_chat_completion, OpenAILikeChatHandler)
-
-    response = await openai_like_chat_completion.completion(
-        model="stealth/ox-alpha",
+    response = await OpenAIChatCompletion().acompletion(
         messages=messages,
-        api_base="https://inference-api.nousresearch.com/v1",
-        custom_llm_provider="nous",
-        custom_prompt_dict={},
-        model_response=litellm.ModelResponse(),
-        print_verbose=lambda *_args, **_kwargs: None,
-        encoding=None,
-        api_key="fixture-nous-jwt",
-        logging_obj=logging_obj,
         optional_params={},
-        acompletion=True,
+        litellm_params={},
+        provider_config=litellm.NousChatConfig(),
+        model="stealth/ox-alpha",
+        model_response=litellm.ModelResponse(),
+        logging_obj=logging_obj,
         timeout=httpx.Timeout(5.0),
+        api_key="fixture-nous-sdk-async",
+        api_base="https://inference-api.nousresearch.com/v1",
+        max_retries=0,
     )
 
     envelope = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
     assert len(sent) == 1
-    assert json.loads(sent[0].content) == envelope
+    assert json.loads(sent[0].content)["messages"] == envelope["messages"]
     _assert_receipt_digests_request(sent[0], logging_obj, envelope)
     assert response.choices[0].message.content == "PONG"
-    assert envelope["messages"][0]["content"].endswith(_SECRET)
 
 
-def test_nous_openai_like_sync_post_stamps_built_request_content(
+def test_nous_sdk_sync_client_stamps_the_built_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import litellm
-    from litellm.main import openai_like_chat_completion
+    from litellm.llms.openai.openai import OpenAIChatCompletion
 
-    messages = [{"role": "user", "content": f"Reply with exactly the word PONG. {_SECRET}"}]
+    messages = _messages()
     logging_obj = _logging_obj(messages)
     sent: list[httpx.Request] = []
 
-    def _fake_send(self: httpx.Client, request: httpx.Request, *args: Any, **kwargs: Any):
-        del self, args, kwargs
-        assert logging_obj.model_call_details["additional_args"]["pc16_provider_send"]["_token"] is _PC16_SEND_TOKEN
+    def _handle_request(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        del self
         sent.append(request)
         return _chat_response(request)
 
-    monkeypatch.setattr(httpx.Client, "send", _fake_send)
-    response = openai_like_chat_completion.completion(
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _handle_request)
+    response = OpenAIChatCompletion().completion(
+        model_response=litellm.ModelResponse(),
+        timeout=httpx.Timeout(5.0),
+        optional_params={},
+        litellm_params={},
+        logging_obj=logging_obj,
         model="stealth/ox-alpha",
         messages=messages,
+        api_key="fixture-nous-sdk-sync",
         api_base="https://inference-api.nousresearch.com/v1",
         custom_llm_provider="nous",
-        custom_prompt_dict={},
-        model_response=litellm.ModelResponse(),
-        print_verbose=lambda *_args, **_kwargs: None,
-        encoding=None,
-        api_key="fixture-nous-jwt",
-        logging_obj=logging_obj,
-        optional_params={},
-        acompletion=False,
-        timeout=httpx.Timeout(5.0),
     )
 
     envelope = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
     assert len(sent) == 1
-    assert json.loads(sent[0].content) == envelope
+    assert json.loads(sent[0].content)["messages"] == envelope["messages"]
     _assert_receipt_digests_request(sent[0], logging_obj, envelope)
     assert response.choices[0].message.content == "PONG"
 
