@@ -74,7 +74,7 @@ _DROPPED_VALUE_KEYS = frozenset(
     }
 )
 _SAFE_DERIVED_KEYS = frozenset({"cache_key_digest"})
-_FIELD_STATUS_VALUES = frozenset({"missing", "new", "equal", "changed"})
+_FIELD_STATUS_VALUES = frozenset({"missing", "new", "equal", "changed", "removed"})
 _FINGERPRINT_LIST_KEYS = frozenset(
     {
         "message_fingerprint",
