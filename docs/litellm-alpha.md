@@ -167,14 +167,14 @@ wait for both health endpoints before testing.
 The current alpha alias YAML exposes these test paths:
 
 - `basic` references `basic-other`, then low-effort `gpt-6-luna`. The helper
-  orders Z.AI, Cohere, Nous, scheduled Alibaba DeepSeek V4.1 Flash, then
-  OpenRouter.
+  orders Cohere, Nous, OpenRouter, scheduled Alibaba DeepSeek V4.1 Flash,
+  then Z.AI Flash.
 - `work` references `work-other`, then medium-effort `gpt-6.2-sol`. The helper
   orders scheduled `sota-zai`, scheduled Alibaba DeepSeek V4.1 Flash at max
   effort, scheduled `sota-deepseek`, then `sota-moonshot` and `sota-xai`.
 - `expert` references `expert-other` before high-effort OpenAI `gpt-6.3-astra`;
-  `expert-other` orders nightly Alibaba Qwen4 Max at max effort, discounted
-  Qwen3.8 Max, then native xAI.
+  `expert-other` orders nightly discounted Alibaba Qwen3.8 Max, stable Qwen4
+  Max at max effort, then native xAI.
 - `auto-review` references `auto-review-other`, then low-effort
   `gpt-6-luna`. The helper orders scheduled Z.AI GLM 5.3 Flash and Alibaba
   DeepSeek V4.1 Flash, both at low effort.
@@ -390,7 +390,10 @@ Leave that variable unset on `litellm-dev` and production. When unset,
 - Rollup effort is the request `reasoning.effort` token as sent (or
   top-level `reasoning_effort`). Catalog rows stay `:none`. Muse TUI
   default `high` renders `:high`. Muse TUI `max` is `ultra` on the
-  wire and renders `:ultra`, not `:none`.
+  wire and renders `:ultra`. A GPT Astra model (for example
+  `gpt-6-astra` or `gpt-6.3-astra`) sent with an explicit `disabled`
+  effort renders `:persistent`. Grouping and history metadata keep
+  `disabled`.
 - OpenAI account attribution renders the full login email for each
   account hash the server validated on an actual attempt. The mapping
   is a local JSON object at

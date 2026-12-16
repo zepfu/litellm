@@ -100,15 +100,20 @@ def test_should_prioritize_qwen4_only_in_alpha_overrides(tmp_path: Path) -> None
     original_expert = canonical.aliases["expert-other"].candidates
     expert_candidates = alpha.aliases["expert-other"].candidates
     assert isinstance(expert_candidates[0], RoutingCandidate)
-    assert expert_candidates[0].model == "alibaba_token_plan/qwen4-max"
-    assert expert_candidates[0].reasoning_effort == "max"
+    assert expert_candidates[0].model == "alibaba_token_plan/qwen3.8-max"
+    assert expert_candidates[0].reasoning_effort is None
     assert expert_candidates[0].priority == 110
-    assert expert_candidates[0].schedule is not None
-    assert expert_candidates[0].schedule.kind == "daily"
-    assert expert_candidates[0].schedule.start_time == dt.time(22, 0)
-    assert expert_candidates[0].schedule.end_time == dt.time(8, 0)
-    assert expert_candidates[0].schedule.utc_offset == dt.timedelta(hours=8)
-    assert expert_candidates[1:] == original_expert
+    assert isinstance(expert_candidates[1], RoutingCandidate)
+    assert expert_candidates[1].model == "alibaba_token_plan/qwen4-max"
+    assert expert_candidates[1].reasoning_effort == "max"
+    assert expert_candidates[1].priority == 100
+    for candidate in expert_candidates[:2]:
+        assert candidate.schedule is not None
+        assert candidate.schedule.kind == "daily"
+        assert candidate.schedule.start_time == dt.time(22, 0)
+        assert candidate.schedule.end_time == dt.time(8, 0)
+        assert candidate.schedule.utc_offset == dt.timedelta(hours=8)
+    assert expert_candidates[2:] == original_expert[1:]
 
     assert alpha.aliases["expert"].candidates == canonical.aliases["expert"].candidates
     assert alpha.aliases["sota"].dispatch == canonical.aliases["sota"].dispatch
@@ -137,9 +142,9 @@ def test_should_expire_alpha_qwen4_preview_at_provider_cutoff(tmp_path: Path) ->
         assert selected_models(name, preview_expiry) == before[1:]
 
     expert = "expert-other"
-    ordinary_night = ["alibaba_token_plan/qwen3.8-max", "xai/grok-4.7"]
     last_night_end = dt.datetime(2026, 11, 25, tzinfo=dt.timezone.utc)
-    stable_night = [stable, *ordinary_night]
+    discounted = "alibaba_token_plan/qwen3.8-max"
+    stable_night = [discounted, stable, "xai/grok-4.7"]
     window_start = dt.datetime(2026, 11, 11, 14, tzinfo=dt.timezone.utc)
     assert selected_models(expert, window_start) == stable_night
     assert selected_models(

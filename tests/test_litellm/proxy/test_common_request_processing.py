@@ -3762,6 +3762,47 @@ class TestAawmRouteRollup:
             " - gpt-5.5:high - Turns: 2",
         ]
 
+    def test_route_rollup_astra_disabled_effort_renders_persistent(self):
+        from datetime import datetime
+
+        from litellm.proxy import aawm_route_logging
+
+        now = datetime(2026, 6, 23, 1, 7, 17)
+        accumulator = aawm_route_logging.AawmRouteRollupAccumulator(
+            interval_seconds=60
+        )
+        common = {
+            "group_header_label": "litellm#Codex[0.144.6]",
+            "incoming_endpoint": "/openai_passthrough/responses",
+            "outgoing_target": "chatgpt.com/backend-api/codex/responses",
+        }
+        for model_label, effort, turns in (
+            ("gpt-6.3-astra(expert)", "disabled", 6),
+            ("gpt-6.3-astra(expert)", "high", 2),
+            ("gpt-5.6-sol", "disabled", 1),
+        ):
+            accumulator.record(
+                **common,
+                model_label=model_label,
+                effort=effort,
+                turns=turns,
+                origin_identity=(
+                    aawm_route_logging._AawmRouteRollupOriginIdentity(
+                        litellm_call_id=f"call-{effort}-{turns}",
+                        account_identity="0123456789ab",
+                        account_display="user@example.com",
+                    )
+                ),
+                now=now,
+            )
+
+        assert accumulator.flush(force=True, now=now) == [
+            "20260623 01:07:17 litellm#Codex[0.144.6] /openai_passthrough/responses",
+            " - gpt-6.3-astra(expert) (user@example.com):persistent - Turns: 6",
+            " - gpt-6.3-astra(expert) (user@example.com):high - Turns: 2",
+            " - gpt-5.6-sol (user@example.com):disabled - Turns: 1",
+        ]
+
     def test_route_rollup_omits_untagged_zero_turn_sibling_keeps_tagged_409(
         self,
     ):

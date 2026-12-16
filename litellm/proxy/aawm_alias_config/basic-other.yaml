@@ -4,25 +4,19 @@ defaults: {}
 aliases:
   - name: basic-other
     candidates:
-      - provider: zai_coding_plan
-        model: zai_coding_plan/glm-5.3-flash
-        route_family: codex_zai_coding_plan_chat_completions_adapter
-        priority: 170
-        schedule:
-          start_time: "14:00:00"
-          end_time: "18:00:00"
-          utc_offset: "+08:00"
-          weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
-          exclude: true
-
       - provider: cohere
         model: cohere/north-mini-code-1-0
         route_family: codex_cohere_chat_completions_adapter
-        priority: 160
+        priority: 170
 
       - provider: nous
         model: nous/upstage/solar-mini-4-5:free
         route_family: codex_nous_chat_completions_adapter
+        priority: 160
+
+      - provider: openrouter
+        model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+        route_family: codex_openrouter_completion_adapter
         priority: 150
 
       - provider: alibaba_token_plan
@@ -34,7 +28,13 @@ aliases:
           end_time: "08:00:00"
           utc_offset: "+08:00"
 
-      - provider: openrouter
-        model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
-        route_family: codex_openrouter_completion_adapter
+      - provider: zai_coding_plan
+        model: zai_coding_plan/glm-5.3-flash
+        route_family: codex_zai_coding_plan_chat_completions_adapter
         priority: 130
+        schedule:
+          start_time: "14:00:00"
+          end_time: "18:00:00"
+          utc_offset: "+08:00"
+          weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
+          exclude: true

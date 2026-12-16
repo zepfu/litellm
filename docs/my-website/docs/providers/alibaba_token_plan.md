@@ -138,11 +138,10 @@ The alpha `sota-alibaba` and `provider-alibaba` aliases select stable
 `qwen4-max` after the preview and before `qwen3.8-max`. When the preview
 expires, stable becomes their first candidate.
 
-The alpha `expert-other` override selects stable `qwen4-max` with effort `max`
-at priority 110 during `22:00-08:00 UTC+8`, ahead of discounted
-`qwen3.8-max` (priority 100) and native xAI `grok-4.7` (priority 0). It does
-not use the preview. Only `docker-compose.alpha.yml` mounts these Qwen
-overrides.
+The alpha `expert-other` override selects discounted `qwen3.8-max` at priority
+110, then stable `qwen4-max` with effort `max` at priority 100, during
+`22:00-08:00 UTC+8`, ahead of native xAI `grok-4.7` (priority 0). It does not
+use the preview. Only `docker-compose.alpha.yml` mounts these Qwen overrides.
 
 The preview supports a 1M-token context and up to 393,216 output tokens.
 Its `max_tokens` budget includes both thinking and the final answer. Alibaba

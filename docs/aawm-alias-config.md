@@ -220,11 +220,11 @@ thirteen mixed `orchestration_children`. Provider coverage is selected with
 The `basic` alias references `basic-other` (priority 110), then falls back to
 OpenAI `gpt-6-luna` (priority 0, `reasoning_effort: low`).
 
-`basic-other` orders Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash`
-(priority 170, excluded Monday–Friday `14:00-18:00 UTC+8` and otherwise
-eligible all day), Cohere (160), Nous Solar Mini 4.5 (150), Alibaba Token
-Plan `alibaba_token_plan/deepseek-v4.1-flash-1214` (140,
-`22:00-08:00 UTC+8`), then OpenRouter (130).
+`basic-other` orders Cohere (170), Nous Solar Mini 4.5 (160), OpenRouter
+Nemotron (150), Alibaba Token Plan `alibaba_token_plan/deepseek-v4.1-flash-1214`
+(140, `22:00-08:00 UTC+8`), then Z.AI Coding Plan
+`zai_coding_plan/glm-5.3-flash` (130, excluded Monday–Friday
+`14:00-18:00 UTC+8` and otherwise eligible all day).
 These candidates have no configured reasoning-effort override.
 
 Alibaba candidates in `basic-other`, `expert-other`, and
@@ -507,8 +507,9 @@ The `expert` alias first references `expert-other` (priority 110), then falls
 back to OpenAI/Codex `gpt-6.3-astra` (`codex_responses`, priority 0,
 `reasoning_effort: high`). `expert-other` orders Alibaba Token Plan
 `alibaba_token_plan/qwen3.8-max` (priority 100, `22:00-08:00 UTC+8`) and
-native xAI/OIDC `xai/grok-4.7` (priority 0). The alpha override places stable
-`alibaba_token_plan/qwen4-max` (`reasoning_effort: max`) first at priority 110
+native xAI/OIDC `xai/grok-4.7` (priority 0). The alpha override moves
+discounted `qwen3.8-max` to priority 110 and places stable
+`alibaba_token_plan/qwen4-max` (`reasoning_effort: max`) at priority 100, both
 for the same `22:00-08:00 UTC+8` window. `expert-other` does not include
 managed xAI/OAuth, Cursor Grok, or Anthropic candidates.
 

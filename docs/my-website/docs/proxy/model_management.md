@@ -103,10 +103,9 @@ Config-driven alias routing uses:
   `gpt-6.1-terra` (priority 90) → `gpt-6.1-sol` (priority 80) → `gpt-6-astra`
   (priority 0), all with `reasoning_effort: low`
 - `basic` uses `basic-other` (110), then low-effort `gpt-6-luna` (0).
-- `basic-other`: Z.AI `glm-5.3-flash` (170, excluded Monday–Friday
-  `14:00-18:00 UTC+8`), Cohere (160), Nous (150), Alibaba
-  `deepseek-v4.1-flash-1214` (140, `22:00-08:00 UTC+8`), then OpenRouter
-  (130).
+- `basic-other`: Cohere (170), Nous (160), OpenRouter (150), Alibaba
+  `deepseek-v4.1-flash-1214` (140, `22:00-08:00 UTC+8`), then Z.AI
+  `glm-5.3-flash` (130, excluded Monday–Friday `14:00-18:00 UTC+8`).
 - `work` uses `work-other` (110), then medium-effort `gpt-6.2-sol` (0).
 - `work-other`: `sota-zai` (120, excluded Monday–Friday `14:00-18:00 UTC+8`,
   with an `alibaba_token_plan` provider schedule of `23:00-09:00 UTC+8`),
@@ -116,7 +115,11 @@ Config-driven alias routing uses:
   stays always selectable.
 - `expert`: `expert-other` (priority 110) → OpenAI/Codex `gpt-6.3-astra`
   (`codex_responses`, priority 0) with authoritative `reasoning_effort: high`
-- `expert-other`: during `22:00-08:00 UTC+8`, Alibaba `alibaba_token_plan/qwen3.8-max` (100) is admitted before native xAI `xai/grok-4.7` (0)
+- `expert-other`: during `22:00-08:00 UTC+8`, Alibaba
+  `alibaba_token_plan/qwen3.8-max` (100) is admitted before native xAI
+  `xai/grok-4.7` (0). The alpha override moves discounted `qwen3.8-max` to
+  110 and adds stable `alibaba_token_plan/qwen4-max` (100, max effort) in
+  the same window.
 - `auto-review` uses `auto-review-other` (100), then low-effort
   `gpt-6-luna` (90).
 - `auto-review-other` uses Z.AI `glm-5.3-flash` (110, excluded Monday–Friday

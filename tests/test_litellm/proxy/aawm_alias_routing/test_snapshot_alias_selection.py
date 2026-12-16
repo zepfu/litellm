@@ -159,6 +159,15 @@ def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
         assert "zai_coding_plan/glm-5.3-flash" in models("basic-other", weekend)
         assert "alibaba_token_plan/deepseek-v4.1-flash-1214" in models("basic-other", alibaba_open)
         assert "alibaba_token_plan/deepseek-v4.1-flash-1214" not in models("basic-other", alibaba_closed)
+        assert models("basic-other", weekday_peak) == [
+            "cohere/north-mini-code-1-0",
+            "nous/upstage/solar-mini-4-5:free",
+            "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+        ]
+        assert models("basic-other", alibaba_open)[-2:] == [
+            "alibaba_token_plan/deepseek-v4.1-flash-1214",
+            "zai_coding_plan/glm-5.3-flash",
+        ]
 
         assert "zai_coding_plan/glm-5.3-flash" not in models("auto-review-other", weekday_peak)
         assert "zai_coding_plan/glm-5.3-flash" in models("auto-review-other", weekday_end)
@@ -770,8 +779,8 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
         window_end = dt.datetime(2026, 8, 19, 0, 0, tzinfo=dt.timezone.utc)
         promoted_models = {
             "work-other": (
-                    ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
-                    ("alibaba_token_plan/deepseek-v4-pro", 2),
+                ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
+                ("alibaba_token_plan/deepseek-v4-pro", 2),
             ),
             "basic-other": (("alibaba_token_plan/deepseek-v4.1-flash-1214", 3),),
             "expert-other": (("alibaba_token_plan/qwen3.8-max", 0),),
@@ -802,16 +811,24 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
                     candidate["model"] for candidate in preserved
                 }
 
-
         basic_open = snapshot_select._select_snapshot_candidates(
             "basic-other", ingress="codex", now_utc=window_start
         )
-        flash, openrouter = basic_open[3], basic_open[4]
-        assert (flash["selection_priority"], openrouter["selection_priority"]) == (
-            140,
-            130,
+        openrouter, alibaba_flash, zai_flash = basic_open[2:5]
+        assert (
+            openrouter["selection_priority"],
+            alibaba_flash["selection_priority"],
+            zai_flash["selection_priority"],
+        ) == (150, 140, 130)
+        assert (
+            openrouter["provider"],
+            alibaba_flash["model"],
+            zai_flash["model"],
+        ) == (
+            "openrouter",
+            "alibaba_token_plan/deepseek-v4.1-flash-1214",
+            "zai_coding_plan/glm-5.3-flash",
         )
-        assert openrouter["provider"] == "openrouter"
     finally:
         snapshot_select.set_active_routing_snapshot(previous)
 
