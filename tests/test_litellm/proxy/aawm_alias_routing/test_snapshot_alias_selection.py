@@ -177,9 +177,10 @@ def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
         assert models("work-other", weekend)[0] == "zai_coding_plan/glm-5.4"
         assert "alibaba_token_plan/glm-5.4" not in models("work-other", weekend)
         work_open = models("work-other", glm_open)
-        assert work_open[:3] == [
+        assert work_open[:4] == [
             "zai_coding_plan/glm-5.4",
             "alibaba_token_plan/glm-5.4",
+            "alibaba_token_plan/deepseek-v4.1-flash-1214",
             "alibaba_token_plan/deepseek-v4-pro",
         ]
         assert "alibaba_token_plan/glm-5.4" in models("work-other", just_before_alibaba_end)
@@ -197,9 +198,11 @@ def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
             now_utc=glm_closed,
             include_out_of_schedule=True,
         )
-        assert [candidate["model"] for candidate in preserved[:2]] == [
+        assert [candidate["model"] for candidate in preserved[:4]] == [
             "zai_coding_plan/glm-5.4",
             "alibaba_token_plan/glm-5.4",
+            "alibaba_token_plan/deepseek-v4.1-flash-1214",
+            "alibaba_token_plan/deepseek-v4-pro",
         ]
         assert all(
             candidate["resolved_alias"] == "sota-zai"
@@ -627,7 +630,7 @@ aliases:
 
 
 def test_canonical_work_other_inherits_sota_xai_order_after_daily_deepseek() -> None:
-    """CFG-041: Inside schedule: DeepSeek, Z.AI Flash, Moonshot, XAI. Outside: Z.AI Flash, Moonshot, XAI."""
+    """CFG-041: Inside schedule: Z.AI GLM, Flash 1214, DeepSeek, Moonshot, XAI. Outside: Z.AI GLM, Moonshot, XAI."""
     import datetime as dt
 
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
@@ -650,18 +653,31 @@ def test_canonical_work_other_inherits_sota_xai_order_after_daily_deepseek() -> 
             now_utc=dt.datetime(2026, 8, 18, 1, 0, tzinfo=dt.timezone.utc),
         )
         assert [candidate["model"] for candidate in inside] == [
+            "zai_coding_plan/glm-5.4",
+            "alibaba_token_plan/glm-5.4",
+            "alibaba_token_plan/deepseek-v4.1-flash-1214",
             "alibaba_token_plan/deepseek-v4-pro",
-            "zai_coding_plan/glm-5.3-flash",
-            "kimi_code/k3",
+            "kimi_code/k3.1-pro",
             "xai/grok-4.7",
             "oa_xai/grok-4.7",
         ]
         assert [candidate["model"] for candidate in outside] == [
-            "zai_coding_plan/glm-5.3-flash",
-            "kimi_code/k3",
+            "zai_coding_plan/glm-5.4",
+            "kimi_code/k3.1-pro",
             "xai/grok-4.7",
             "oa_xai/grok-4.7",
         ]
+        assert [
+            (candidate["model"], candidate["selection_priority"])
+            for candidate in inside[:4]
+        ] == [
+            ("zai_coding_plan/glm-5.4", 120),
+            ("alibaba_token_plan/glm-5.4", 120),
+            ("alibaba_token_plan/deepseek-v4.1-flash-1214", 115),
+            ("alibaba_token_plan/deepseek-v4-pro", 110),
+        ]
+        assert inside[2]["reasoning_effort"] == "max"
+        assert inside[2]["cooldown_identity_tag"].startswith("alias:work-other:")
         inherited_grok = [
             candidate
             for candidate in outside
@@ -704,20 +720,21 @@ def test_canonical_work_other_inherits_sota_xai_order_after_daily_deepseek() -> 
             ingress="anthropic",
             now_utc=dt.datetime(2026, 8, 18, 1, 0, tzinfo=dt.timezone.utc),
         )
-        # Z.AI lacks anthropic_route_family; filtered on Anthropic ingress.
         assert [candidate["model"] for candidate in inside_anthropic] == [
+            "alibaba_token_plan/glm-5.4",
+            "alibaba_token_plan/deepseek-v4.1-flash-1214",
             "alibaba_token_plan/deepseek-v4-pro",
-            "kimi_code/k3",
+            "kimi_code/k3.1-pro",
             "xai/grok-4.7",
             "oa_xai/grok-4.7",
         ]
         assert [candidate["model"] for candidate in outside_anthropic] == [
-            "kimi_code/k3",
+            "kimi_code/k3.1-pro",
             "xai/grok-4.7",
             "oa_xai/grok-4.7",
         ]
         assert (
-            inside_anthropic[0]["route_family"]
+            inside_anthropic[1]["route_family"]
             == "anthropic_alibaba_token_plan_chat_completions_adapter"
         )
         preserved = snapshot_select._select_snapshot_candidates(
@@ -727,9 +744,11 @@ def test_canonical_work_other_inherits_sota_xai_order_after_daily_deepseek() -> 
             include_out_of_schedule=True,
         )
         assert [candidate["model"] for candidate in preserved] == [
+            "zai_coding_plan/glm-5.4",
+            "alibaba_token_plan/glm-5.4",
+            "alibaba_token_plan/deepseek-v4.1-flash-1214",
             "alibaba_token_plan/deepseek-v4-pro",
-            "zai_coding_plan/glm-5.3-flash",
-            "kimi_code/k3",
+            "kimi_code/k3.1-pro",
             "xai/grok-4.7",
             "oa_xai/grok-4.7",
         ]
@@ -750,10 +769,10 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
         window_start = dt.datetime(2026, 8, 18, 14, 0, tzinfo=dt.timezone.utc)
         window_end = dt.datetime(2026, 8, 19, 0, 0, tzinfo=dt.timezone.utc)
         promoted_models = {
-            "work-other": "alibaba_token_plan/deepseek-v4-pro",
-            "basic-other": "alibaba_token_plan/deepseek-v4-flash-0731",
+            "work-other": "alibaba_token_plan/deepseek-v4.1-flash-1214",
+            "basic-other": "alibaba_token_plan/deepseek-v4.1-flash-1214",
             "expert-other": "alibaba_token_plan/qwen3.8-max",
-            "auto-review-other": "alibaba_token_plan/deepseek-v4-flash-0731",
+            "auto-review-other": "alibaba_token_plan/deepseek-v4.1-flash-1214",
         }
 
         for alias_name, promoted_model in promoted_models.items():
@@ -774,11 +793,13 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
                 include_out_of_schedule=True,
             )
 
-            assert at_start[0]["model"] == promoted_model
+            assert promoted_model in {candidate["model"] for candidate in at_start}
             assert promoted_model not in {
                 candidate["model"] for candidate in at_end
             }
-            assert preserved[0]["model"] == promoted_model
+            assert promoted_model in {
+                candidate["model"] for candidate in preserved
+            }
     finally:
         snapshot_select.set_active_routing_snapshot(previous)
 
@@ -944,20 +965,32 @@ def test_canonical_work_selects_effective_codex_order() -> None:
             for candidate in selected
         ] == [
             (
+                "zai_coding_plan",
+                "zai_coding_plan/glm-5.4",
+                "codex_zai_coding_plan_chat_completions_adapter",
+                110,
+            ),
+            (
+                "alibaba_token_plan",
+                "alibaba_token_plan/glm-5.4",
+                "codex_alibaba_token_plan_chat_completions_adapter",
+                110,
+            ),
+            (
+                "alibaba_token_plan",
+                "alibaba_token_plan/deepseek-v4.1-flash-1214",
+                "codex_alibaba_token_plan_chat_completions_adapter",
+                110,
+            ),
+            (
                 "alibaba_token_plan",
                 "alibaba_token_plan/deepseek-v4-pro",
                 "codex_alibaba_token_plan_chat_completions_adapter",
                 110,
             ),
             (
-                "zai_coding_plan",
-                "zai_coding_plan/glm-5.3-flash",
-                "codex_zai_coding_plan_chat_completions_adapter",
-                110,
-            ),
-            (
                 "kimi_code",
-                "kimi_code/k3",
+                "kimi_code/k3.1-pro",
                 "codex_kimi_chat_completions_adapter",
                 110,
             ),
@@ -975,12 +1008,14 @@ def test_canonical_work_selects_effective_codex_order() -> None:
             ),
             (
                 "openai",
-                "gpt-5.6-luna",
+                "gpt-6.2-sol",
                 "codex_responses",
                 0,
             ),
         ]
         assert [candidate.get("alias_reference") for candidate in selected] == [
+            "work-other",
+            "work-other",
             "work-other",
             "work-other",
             "work-other",
@@ -1010,5 +1045,6 @@ def test_canonical_work_selects_effective_codex_order() -> None:
             for model in grok_models
         )
         assert selected[-1]["last_resort"] is True
+        assert selected[-1]["reasoning_effort"] == "medium"
     finally:
         snapshot_select.set_active_routing_snapshot(previous)

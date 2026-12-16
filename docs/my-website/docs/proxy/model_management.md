@@ -104,11 +104,13 @@ Config-driven alias routing uses:
   (priority 0), all with `reasoning_effort: low`
 - `basic` uses `basic-other` (110), then low-effort `gpt-6-luna` (0).
 - `basic-other`: Z.AI `glm-5.3-flash` (170, excluded Monday–Friday
-  `14:00-18:00 UTC+8`), Cohere (160), Nous (150), OpenRouter (130), then
-  Alibaba `deepseek-v4.1-flash-1214` (100, `22:00-08:00 UTC+8`).
-- `work` uses `work-other` (110), then high-effort `gpt-6-luna` (0).
+  `14:00-18:00 UTC+8`), Cohere (160), Nous (150), Alibaba
+  `deepseek-v4.1-flash-1214` (140, `22:00-08:00 UTC+8`), then OpenRouter
+  (130).
+- `work` uses `work-other` (110), then medium-effort `gpt-6.2-sol` (0).
 - `work-other`: `sota-zai` (120, excluded Monday–Friday `14:00-18:00 UTC+8`,
   with an `alibaba_token_plan` provider schedule of `23:00-09:00 UTC+8`),
+  Alibaba `deepseek-v4.1-flash-1214` (115, max effort, `22:00-08:00 UTC+8`),
   `sota-deepseek` (110, `22:00-08:00 UTC+8`), `sota-moonshot` (90), then
   `sota-xai` (80). GLM leaves stay owned by `sota-zai`. Direct `sota-zai`
   stays always selectable.
