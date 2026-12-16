@@ -2081,14 +2081,16 @@ last-resort leaf on the same alias.
 eligible during `22:00-08:00 UTC+8`.
 
 `work` first references `work-other`, then falls back to high-effort
-`gpt-6-luna`. The helper orders `sota-zai` (`23:00-09:00 UTC+8`),
+`gpt-6-luna`. The helper orders direct Z.AI GLM-5.4 (excluded Monday–Friday
+`14:00-18:00 UTC+8`), direct Alibaba GLM-5.4 (`23:00-09:00 UTC+8`),
 `sota-deepseek` (`22:00-08:00 UTC+8`), `sota-moonshot`, and `sota-xai`. `expert` references `expert-other` before the final
 OpenAI/Codex `gpt-6.1-terra` fallback. `expert-other` admits Alibaba Qwen Max
 during the same window, then uses Cursor Grok and native xAI.
 
 `auto-review` references `auto-review-other`, then falls back to low-effort
-`gpt-6-luna`. The helper uses Z.AI GLM 5.3 Flash (`23:00-09:00 UTC+8`) and
-Alibaba DeepSeek V4.1 Flash (`22:00-08:00 UTC+8`) at low reasoning effort.
+`gpt-6-luna`. The helper uses Z.AI GLM 5.3 Flash (excluded Monday–Friday
+`14:00-18:00 UTC+8`) and Alibaba DeepSeek V4.1 Flash (`22:00-08:00 UTC+8`)
+at low reasoning effort.
 
 OpenAI GPT-6.1 Sol and Terra pricing in `model_prices_and_context_window.json`
 follows the official API list: Sol is $2/$0.10/$2.50/$5/$10 and Terra is

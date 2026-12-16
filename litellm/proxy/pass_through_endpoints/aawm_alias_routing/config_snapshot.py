@@ -33,6 +33,7 @@ class ScheduleWindow:
     utc_offset: Optional[timedelta] = None
     timezone: Optional[str] = None
     weekdays: Optional[tuple[int, ...]] = None
+    exclude: bool = False
 
 
 @dataclass(frozen=True, slots=True)

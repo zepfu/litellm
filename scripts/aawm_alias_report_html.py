@@ -178,7 +178,10 @@ def _schedule_label(schedule: ScheduleWindow) -> str:
 
     if schedule.start_time is None or schedule.end_time is None:
         weekday_label = "all days" if schedule.weekdays is None else _weekday_label(schedule.weekdays)
-        return "; ".join([f"daily all day ({timezone_label})", weekday_label, *date_parts])
+        label = "; ".join([f"daily all day ({timezone_label})", weekday_label, *date_parts])
+        if schedule.exclude:
+            return f"excluded during {label}"
+        return label
 
     start = schedule.start_time.isoformat()
     end = schedule.end_time.isoformat()
@@ -191,7 +194,11 @@ def _schedule_label(schedule: ScheduleWindow) -> str:
     else:
         semantics = "start inclusive, end exclusive"
     weekday_label = "all days" if schedule.weekdays is None else _weekday_label(schedule.weekdays)
-    return "; ".join([f"daily {start} to {end} ({timezone_label})", semantics, weekday_label, *date_parts])
+    parts = [f"daily {start} to {end} ({timezone_label})", semantics, weekday_label, *date_parts]
+    label = "; ".join(parts)
+    if schedule.exclude:
+        return f"excluded during {label}"
+    return label
 
 
 def _clock_seconds(value: time) -> int:

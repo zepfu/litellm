@@ -10,9 +10,11 @@ aliases:
         priority: 110
         reasoning_effort: low
         schedule:
-          start_time: "23:00:00"
-          end_time: "09:00:00"
+          start_time: "14:00:00"
+          end_time: "18:00:00"
           utc_offset: "+08:00"
+          weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
+          exclude: true
 
       - provider: alibaba_token_plan
         model: alibaba_token_plan/deepseek-v4.1-flash

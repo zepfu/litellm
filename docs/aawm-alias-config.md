@@ -221,7 +221,7 @@ The `basic` alias references `basic-other` (priority 110), then falls back to
 OpenAI `gpt-6-luna` (priority 0, `reasoning_effort: low`).
 
 `basic-other` orders Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash`
-(priority 170, admitted only from `23:00-09:00 UTC+8`), Cohere (160),
+(priority 170, excluded Monday–Friday `14:00-18:00 UTC+8` and otherwise eligible all day), Cohere (160),
 Nous Solar Mini 4.5 (150), OpenRouter (130), then Alibaba Token Plan
 `alibaba_token_plan/deepseek-v4.1-flash` (100, `22:00-08:00 UTC+8`).
 These candidates have no configured reasoning-effort override.
@@ -230,9 +230,12 @@ Alibaba candidates in `basic-other`, `work-other`, `expert-other`, and
 `auto-review-other` are gated
 by `start_time: "22:00:00"`, `end_time: "08:00:00"`,
 `utc_offset: "+08:00"`. The Z.AI Flash candidates in `basic-other` and
-`auto-review-other` and the `sota-zai` reference in `work-other` use
-`start_time: "23:00:00"`, `end_time: "09:00:00"`, `utc_offset: "+08:00"`.
-Both windows recur daily, include the start, and exclude the end. Direct
+`auto-review-other`, and the direct Z.AI GLM-5.4 candidate in `work-other`,
+use `start_time: "14:00:00"`, `end_time: "18:00:00"`,
+`utc_offset: "+08:00"`, Monday through Friday, with `exclude: true`.
+That window is the weekday peak that is not eligible. Weekends and all other
+times remain eligible. The positive window includes `14:00` and excludes
+`18:00`. The Alibaba window includes `22:00` and excludes `08:00`. Direct
 `sota-zai` and `sota-deepseek` requests are eligible all day.
 
 `sota-xai` follows native xAI/OIDC (`xai/grok-4.7`, priority 100), then
@@ -465,12 +468,17 @@ The `work` alias is compiled from `work.yaml`. Candidate order is:
 It is a valid exact-name route, a valid `alias_reference` target, and an
 Ohmypi orchestration child.
 
-Its candidates are `alias_reference: sota-zai`
-(priority 120, admitted only from `23:00-09:00 UTC+8`),
-`alias_reference: sota-deepseek` (priority 110, scheduled
-for the daily half-open window `22:00-08:00 UTC+8`),
-`alias_reference: sota-moonshot` (priority 90), and
-`alias_reference: sota-xai` (priority 80).
+Its candidates are direct Z.AI Coding Plan `zai_coding_plan/glm-5.4`
+(priority 120, `reasoning_effort: max`, excluded Monday–Friday
+`14:00-18:00 UTC+8`), direct Alibaba Token Plan `alibaba_token_plan/glm-5.4`
+(priority 115, `reasoning_effort: max`, scheduled for the prior effective
+daily half-open window `23:00-09:00 UTC+8`), `alias_reference: sota-deepseek`
+(priority 110, scheduled for the daily half-open window `22:00-08:00 UTC+8`),
+`alias_reference: sota-moonshot`
+(priority 90), and `alias_reference: sota-xai` (priority 80).
+The split keeps the nested Alibaba GLM-5.4 leaf available on its prior
+schedule when the Z.AI leaf is excluded. Direct `sota-zai` remains always
+selectable and is unchanged.
 `sota-xai` currently expands in this order: native xAI/OIDC `xai/grok-4.7`,
 then managed xAI/OAuth `oa_xai/grok-4.7`. Cursor Grok remains on
 `sota-cursor`. Closing a schedule window prevents new affinity. Existing
@@ -503,7 +511,7 @@ xAI/OAuth, Cursor Grok, or Anthropic candidates.
 OpenAI `gpt-6-luna` (priority 90, `reasoning_effort: low`).
 
 `auto-review-other` orders Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash`
-(priority 110, `23:00-09:00 UTC+8`),
+(priority 110, excluded Monday–Friday `14:00-18:00 UTC+8`),
 then Alibaba Token Plan `alibaba_token_plan/deepseek-v4.1-flash`
 (priority 100, `22:00-08:00 UTC+8`). Both use low reasoning effort.
 
@@ -583,8 +591,12 @@ bounded example above, September 1 owns the interval through September 2 at
 08:59:59 UTC, and October 20 owns its interval through October 21 at 08:59:59
 UTC. `weekdays` accepts unabbreviated English names or `0` through `6`, where
 Monday is `0` and Sunday is `6`; the schedule timezone's day that owns the
-occurrence must match. Existing schedules without
-`start_date`, `end_date`, or `weekdays` remain unrestricted by these gates.
+occurrence must match. `exclude: true` inverts a daily window, including its weekday match and
+overnight anchor. The candidate is eligible when that positive window does
+not contain the current time. Absolute windows cannot set `exclude`. The
+default is false and is omitted from the canonical hash. Existing schedules
+without `start_date`, `end_date`, `weekdays`, or `exclude` remain
+unrestricted by these gates.
 
 The schedule gate applies only to new affinity. Existing session owners are
 still found through `include_out_of_schedule` membership.

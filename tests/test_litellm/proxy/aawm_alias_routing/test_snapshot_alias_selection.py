@@ -128,7 +128,8 @@ def test_canonical_sota_zai_prefers_coding_plan_on_codex_ingress() -> None:
         snapshot_select.set_active_routing_snapshot(previous)
 
 
-def test_zai_coding_plan_candidates_are_off_peak_only_except_public_sota() -> None:
+def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
+    """Weekday 14:00-18:00 UTC+8 excludes only the configured Z.AI candidates."""
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
         DEFAULT_CONFIG_DIR,
         compile_directory,
@@ -137,103 +138,61 @@ def test_zai_coding_plan_candidates_are_off_peak_only_except_public_sota() -> No
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
     previous = snapshot_select.get_active_routing_snapshot()
     snapshot_select.set_active_routing_snapshot(snapshot)
-    peak = dt.datetime(2026, 7, 1, 6, 0, tzinfo=dt.timezone.utc)
-    off_peak = dt.datetime(2026, 7, 1, 10, 0, tzinfo=dt.timezone.utc)
-    restricted_aliases = (
-        "provider-zai_coding_plan",
-        "basic-other",
-        "work-other",
-        "auto-review-other",
-    )
+    weekday_peak = dt.datetime(2026, 8, 19, 7, 0, tzinfo=dt.timezone.utc)
+    weekday_end = dt.datetime(2026, 8, 19, 10, 0, tzinfo=dt.timezone.utc)
+    weekend = dt.datetime(2026, 8, 22, 7, 0, tzinfo=dt.timezone.utc)
+    alibaba_open = dt.datetime(2026, 8, 19, 15, 0, tzinfo=dt.timezone.utc)
+    alibaba_closed = dt.datetime(2026, 8, 19, 1, 0, tzinfo=dt.timezone.utc)
     try:
-        for alias_name in restricted_aliases:
-            peak_models = [
+        def models(alias_name: str, now_utc: dt.datetime) -> list[str]:
+            return [
                 candidate["model"]
                 for candidate in snapshot_select._select_snapshot_candidates(
                     alias_name,
-                    ingress="codex",
-                    now_utc=peak,
-                )
-            ]
-            off_peak_models = [
-                candidate["model"]
-                for candidate in snapshot_select._select_snapshot_candidates(
-                    alias_name,
-                    ingress="codex",
-                    now_utc=off_peak,
-                )
-            ]
-            assert "zai_coding_plan/glm-5.3-flash" not in peak_models
-            assert "zai_coding_plan/glm-5.3-flash" in off_peak_models
-
-        for now_utc in (peak, off_peak):
-            sota_models = [
-                candidate["model"]
-                for candidate in snapshot_select._select_snapshot_candidates(
-                    "sota-zai",
                     ingress="codex",
                     now_utc=now_utc,
                 )
             ]
-            assert sota_models[0] == "zai_coding_plan/glm-5.4"
-    finally:
-        snapshot_select.set_active_routing_snapshot(previous)
 
+        assert "zai_coding_plan/glm-5.3-flash" not in models("basic-other", weekday_peak)
+        assert "zai_coding_plan/glm-5.3-flash" in models("basic-other", weekday_end)
+        assert "zai_coding_plan/glm-5.3-flash" in models("basic-other", weekend)
+        assert "alibaba_token_plan/deepseek-v4.1-flash" in models("basic-other", alibaba_open)
+        assert "alibaba_token_plan/deepseek-v4.1-flash" not in models("basic-other", alibaba_closed)
 
-@pytest.mark.parametrize(
-    ("now_utc", "expected_eligible"),
-    [
-        (
-            dt.datetime(2026, 7, 1, 5, 59, 59, tzinfo=dt.timezone.utc),
-            True,
-        ),
-        (dt.datetime(2026, 7, 1, 6, 0, tzinfo=dt.timezone.utc), False),
-        (
-            dt.datetime(2026, 7, 1, 9, 59, 59, tzinfo=dt.timezone.utc),
-            False,
-        ),
-        (dt.datetime(2026, 7, 1, 10, 0, tzinfo=dt.timezone.utc), True),
-        (
-            dt.datetime(2026, 1, 1, 6, 59, 59, tzinfo=dt.timezone.utc),
-            True,
-        ),
-        (dt.datetime(2026, 1, 1, 7, 0, tzinfo=dt.timezone.utc), False),
-        (
-            dt.datetime(2026, 1, 1, 10, 59, 59, tzinfo=dt.timezone.utc),
-            False,
-        ),
-        (dt.datetime(2026, 1, 1, 11, 0, tzinfo=dt.timezone.utc), True),
-    ],
-    ids=[
-        "pdt-before-peak",
-        "pdt-peak-start",
-        "pdt-before-off-peak",
-        "pdt-off-peak-start",
-        "pst-before-peak",
-        "pst-peak-start",
-        "pst-before-off-peak",
-        "pst-off-peak-start",
-    ],
-)
-def test_zai_off_peak_schedule_uses_dst_aware_pacific_boundaries(
-    now_utc: dt.datetime,
-    expected_eligible: bool,
-) -> None:
-    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
-        DEFAULT_CONFIG_DIR,
-        compile_directory,
-    )
+        assert "zai_coding_plan/glm-5.3-flash" not in models("auto-review-other", weekday_peak)
+        assert "zai_coding_plan/glm-5.3-flash" in models("auto-review-other", weekday_end)
+        assert "alibaba_token_plan/deepseek-v4.1-flash" in models("auto-review-other", alibaba_open)
+        assert "alibaba_token_plan/deepseek-v4.1-flash" not in models("auto-review-other", weekday_peak)
 
-    snapshot = compile_directory(DEFAULT_CONFIG_DIR)
-    previous = snapshot_select.get_active_routing_snapshot()
-    snapshot_select.set_active_routing_snapshot(snapshot)
-    try:
-        selected = snapshot_select._select_snapshot_candidates(
-            "provider-zai_coding_plan",
-            ingress="codex",
-            now_utc=now_utc,
-        )
-        assert bool(selected) is expected_eligible
+        glm_open = dt.datetime(2026, 8, 19, 16, 0, tzinfo=dt.timezone.utc)
+        glm_closed = dt.datetime(2026, 8, 19, 2, 0, tzinfo=dt.timezone.utc)
+        glm_tail = dt.datetime(2026, 8, 19, 0, 30, tzinfo=dt.timezone.utc)
+        assert "zai_coding_plan/glm-5.4" not in models("work-other", weekday_peak)
+        assert "alibaba_token_plan/glm-5.4" not in models("work-other", weekday_peak)
+        assert models("work-other", weekend)[0] == "zai_coding_plan/glm-5.4"
+        assert "alibaba_token_plan/glm-5.4" not in models("work-other", weekend)
+        work_open = models("work-other", glm_open)
+        assert work_open[:3] == [
+            "zai_coding_plan/glm-5.4",
+            "alibaba_token_plan/glm-5.4",
+            "alibaba_token_plan/deepseek-v4-pro",
+        ]
+        glm_only = models("work-other", glm_tail)
+        assert glm_only[0] == "zai_coding_plan/glm-5.4"
+        assert "alibaba_token_plan/glm-5.4" in glm_only
+        assert "alibaba_token_plan/deepseek-v4-pro" not in glm_only
+        after_glm = models("work-other", glm_closed)
+        assert "alibaba_token_plan/glm-5.4" not in after_glm
+        assert "alibaba_token_plan/deepseek-v4-pro" not in after_glm
+        assert "zai_coding_plan/glm-5.4" in after_glm
+
+        for now_utc in (weekday_peak, weekend, alibaba_open):
+            sota_models = models("sota-zai", now_utc)
+            assert sota_models == [
+                "zai_coding_plan/glm-5.4",
+                "alibaba_token_plan/glm-5.4",
+            ]
     finally:
         snapshot_select.set_active_routing_snapshot(previous)
 

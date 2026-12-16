@@ -433,18 +433,12 @@ def _schedule_anchor_date(
     return local_date - timedelta(days=1) if anchor_is_previous_day else local_date
 
 
-def _is_schedule_window_active(
-    schedule: Optional[_ScheduleWindow],
+def _is_daily_window_admitted(
+    schedule: _ScheduleWindow,
     *,
     now_utc: datetime,
 ) -> bool:
-    """Return True when *schedule* admits new affinity at *now_utc*."""
-    if schedule is None:
-        return True
-    if schedule.kind == "absolute":
-        if schedule.start is None or schedule.end is None:
-            return False
-        return schedule.start <= now_utc <= schedule.end
+    """Return True when the positive daily window contains *now_utc*."""
     local_timezone: tzinfo
     if schedule.timezone is not None:
         try:
@@ -486,6 +480,22 @@ def _is_schedule_window_active(
             return start_seconds <= now_seconds < end_seconds
         return now_seconds >= start_seconds or now_seconds < end_seconds
     return True
+
+
+def _is_schedule_window_active(
+    schedule: Optional[_ScheduleWindow],
+    *,
+    now_utc: datetime,
+) -> bool:
+    """Return True when *schedule* admits new affinity at *now_utc*."""
+    if schedule is None:
+        return True
+    if schedule.kind == "absolute":
+        if schedule.start is None or schedule.end is None:
+            return False
+        return schedule.start <= now_utc <= schedule.end
+    admitted = _is_daily_window_admitted(schedule, now_utc=now_utc)
+    return (not admitted) if schedule.exclude else admitted
 
 
 def _is_snapshot_candidate_in_schedule_window(

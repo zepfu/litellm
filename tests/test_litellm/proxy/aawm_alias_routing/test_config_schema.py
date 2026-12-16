@@ -335,6 +335,31 @@ def test_daily_schedule_requires_offset_and_rejects_mixed_forms() -> None:
                 }
             )
         )
+    with pytest.raises(ValidationError, match="exclusion applies only to daily"):
+        schema.CandidateConfig.model_validate(
+            _base_candidate(
+                schedule={
+                    "start": "2026-07-01T00:00:00Z",
+                    "end": "2026-07-15T00:00:00Z",
+                    "exclude": True,
+                }
+            )
+        )
+
+    excluded = schema.CandidateConfig.model_validate(
+        _base_candidate(
+            schedule={
+                "start_time": "14:00:00",
+                "end_time": "18:00:00",
+                "utc_offset": "+08:00",
+                "weekdays": ["monday", "friday"],
+                "exclude": True,
+            }
+        )
+    )
+    assert excluded.schedule is not None
+    assert excluded.schedule.exclude is True
+    assert excluded.schedule.weekdays == (0, 4)
 
 
 def test_inheritance_resolves() -> None:

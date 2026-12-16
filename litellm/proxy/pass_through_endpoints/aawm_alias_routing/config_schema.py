@@ -290,6 +290,7 @@ class ScheduleWindowConfig(BaseModel):
     utc_offset: Optional[timedelta] = None
     timezone: Optional[str] = None
     weekdays: Optional[tuple[int, ...]] = None
+    exclude: bool = False
 
     @field_validator("start", "end")
     @classmethod
@@ -345,6 +346,8 @@ class ScheduleWindowConfig(BaseModel):
             or self.timezone is not None
             or self.weekdays is not None
         )
+        if has_absolute and self.exclude:
+            raise ValueError("schedule exclusion applies only to daily windows")
         if has_absolute and has_daily:
             raise ValueError(
                 "schedule cannot mix absolute start/end with daily " "start_time/end_time/utc_offset/timezone"

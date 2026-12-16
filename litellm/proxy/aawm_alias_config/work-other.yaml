@@ -4,8 +4,23 @@ defaults: {}
 aliases:
   - name: work-other
     candidates:
-      - alias_reference: sota-zai
+      - provider: zai_coding_plan
+        model: zai_coding_plan/glm-5.4
+        route_family: codex_zai_coding_plan_chat_completions_adapter
         priority: 120
+        reasoning_effort: max
+        schedule:
+          start_time: "14:00:00"
+          end_time: "18:00:00"
+          utc_offset: "+08:00"
+          weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
+          exclude: true
+
+      - provider: alibaba_token_plan
+        model: alibaba_token_plan/glm-5.4
+        route_family: codex_alibaba_token_plan_chat_completions_adapter
+        priority: 115
+        reasoning_effort: max
         schedule:
           start_time: "23:00:00"
           end_time: "09:00:00"

@@ -557,6 +557,7 @@ def _compile_schedule(
         utc_offset=schedule.utc_offset,
         timezone=schedule.timezone,
         weekdays=schedule.weekdays,
+        exclude=schedule.exclude,
     )
 
 
@@ -587,6 +588,8 @@ def _canonical_schedule_repr(
         schedule_repr["start_date"] = schedule.start_date.isoformat()
     if schedule.weekdays is not None:
         schedule_repr["weekdays"] = list(schedule.weekdays)
+    if schedule.exclude:
+        schedule_repr["exclude"] = True
     return schedule_repr
 
 

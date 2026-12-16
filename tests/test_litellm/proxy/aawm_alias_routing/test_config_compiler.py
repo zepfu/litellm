@@ -442,6 +442,37 @@ aliases:
     assert snapshot_absolute.config_hash != snapshot_daily.config_hash
 
 
+def test_daily_schedule_exclusion_compiles_and_changes_only_when_set() -> None:
+    positive = """
+defaults: {}
+aliases:
+  - name: scheduled
+    candidates:
+      - provider: zai_coding_plan
+        model: zai_coding_plan/glm-5.3-flash
+        route_family: codex_zai_coding_plan_chat_completions_adapter
+        priority: 170
+        schedule:
+          start_time: "14:00:00"
+          end_time: "18:00:00"
+          utc_offset: "+08:00"
+          weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
+"""
+    excluded = positive.replace(
+        'weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]',
+        'weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]\n          exclude: true',
+    )
+    snapshot_positive = compiler.compile_yaml(positive)
+    snapshot_excluded = compiler.compile_yaml(excluded)
+    positive_schedule = snapshot_positive.aliases["scheduled"].candidates[0].schedule
+    excluded_schedule = snapshot_excluded.aliases["scheduled"].candidates[0].schedule
+    assert positive_schedule is not None and excluded_schedule is not None
+    assert positive_schedule.exclude is False
+    assert excluded_schedule.exclude is True
+    assert excluded_schedule.weekdays == (0, 1, 2, 3, 4)
+    assert snapshot_positive.config_hash != snapshot_excluded.config_hash
+
+
 def test_named_daily_schedule_compiles_with_iana_timezone() -> None:
     raw = """
 defaults: {}
@@ -468,7 +499,9 @@ aliases:
     assert schedule.timezone == "America/Los_Angeles"
 
 
-def test_canonical_zai_candidates_use_dst_aware_off_peak_window() -> None:
+def test_canonical_zai_candidates_exclude_weekday_peak_at_fixed_utc_plus_8() -> None:
+    import datetime as dt
+
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
         DEFAULT_CONFIG_DIR,
         compile_directory,
@@ -476,7 +509,6 @@ def test_canonical_zai_candidates_use_dst_aware_off_peak_window() -> None:
 
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
     restricted_aliases = (
-        "provider-zai_coding_plan",
         "basic-other",
         "work-other",
         "auto-review-other",
@@ -490,10 +522,12 @@ def test_canonical_zai_candidates_use_dst_aware_off_peak_window() -> None:
         )
         assert candidate.schedule is not None
         assert candidate.schedule.kind == "daily"
-        assert candidate.schedule.start_time.isoformat() == "03:00:00"
-        assert candidate.schedule.end_time.isoformat() == "23:00:00"
-        assert candidate.schedule.timezone == "America/Los_Angeles"
-        assert candidate.schedule.utc_offset is None
+        assert candidate.schedule.start_time.isoformat() == "14:00:00"
+        assert candidate.schedule.end_time.isoformat() == "18:00:00"
+        assert candidate.schedule.utc_offset == dt.timedelta(hours=8)
+        assert candidate.schedule.timezone is None
+        assert candidate.schedule.weekdays == (0, 1, 2, 3, 4)
+        assert candidate.schedule.exclude is True
 
     sota_zai_candidate = snapshot.aliases["sota-zai"].candidates[0]
     assert sota_zai_candidate.provider == "zai_coding_plan"
