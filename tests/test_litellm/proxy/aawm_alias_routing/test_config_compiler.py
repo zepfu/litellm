@@ -99,8 +99,9 @@ def test_should_prioritize_qwen4_only_in_alpha_overrides(tmp_path: Path) -> None
 
     original_expert = canonical.aliases["expert-other"].candidates
     expert_candidates = alpha.aliases["expert-other"].candidates
-    assert isinstance(expert_candidates[0], AliasReference)
-    assert expert_candidates[0].alias_name == "qwen4-preview-expiry"
+    assert isinstance(expert_candidates[0], RoutingCandidate)
+    assert expert_candidates[0].model == "alibaba_token_plan/qwen4-max"
+    assert expert_candidates[0].reasoning_effort == "max"
     assert expert_candidates[0].priority == 110
     assert expert_candidates[0].schedule is not None
     assert expert_candidates[0].schedule.kind == "daily"
@@ -108,15 +109,6 @@ def test_should_prioritize_qwen4_only_in_alpha_overrides(tmp_path: Path) -> None
     assert expert_candidates[0].schedule.end_time == dt.time(8, 0)
     assert expert_candidates[0].schedule.utc_offset == dt.timedelta(hours=8)
     assert expert_candidates[1:] == original_expert
-
-    preview_reference = alpha.aliases["qwen4-preview-expiry"].candidates[0]
-    assert isinstance(preview_reference, RoutingCandidate)
-    assert preview_reference.model == "alibaba_token_plan/qwen4-max-preview"
-    assert preview_reference.priority == 110
-    assert preview_reference.reasoning_effort == "max"
-    assert preview_reference.schedule is not None
-    assert preview_reference.schedule.start == preview_start
-    assert preview_reference.schedule.end == preview_end
 
     assert alpha.aliases["expert"].candidates == canonical.aliases["expert"].candidates
     assert alpha.aliases["sota"].dispatch == canonical.aliases["sota"].dispatch
@@ -147,17 +139,16 @@ def test_should_expire_alpha_qwen4_preview_at_provider_cutoff(tmp_path: Path) ->
     expert = "expert-other"
     ordinary_night = ["alibaba_token_plan/qwen3.8-max", "xai/grok-4.7"]
     last_night_end = dt.datetime(2026, 11, 25, tzinfo=dt.timezone.utc)
+    stable_night = [stable, *ordinary_night]
+    window_start = dt.datetime(2026, 11, 11, 14, tzinfo=dt.timezone.utc)
+    assert selected_models(expert, window_start) == stable_night
     assert selected_models(
         expert, last_night_end - dt.timedelta(microseconds=1)
-    ) == [preview, *ordinary_night]
+    ) == stable_night
     assert selected_models(expert, last_night_end) == ["xai/grok-4.7"]
-    assert selected_models(expert, preview_expiry) == ["xai/grok-4.7"]
     assert selected_models(
-        expert, dt.datetime(2026, 11, 11, 14, tzinfo=dt.timezone.utc)
-    ) == [preview, *ordinary_night]
-    assert selected_models(
-        expert, dt.datetime(2026, 11, 25, 14, tzinfo=dt.timezone.utc)
-    ) == ordinary_night
+        expert, dt.datetime(2026, 11, 25, 1, tzinfo=dt.timezone.utc)
+    ) == ["xai/grok-4.7"]
 
 
 def test_compile_produces_snapshot_with_epoch_hash_version() -> None:
@@ -655,22 +646,41 @@ aliases:
     assert all(entry.schedule is None for entry in snapshot_gated.aliases["child"].candidates)
 
 
-def test_canonical_work_other_compiles_scheduled_deepseek_without_alibaba() -> None:
-    """Work orders scheduled Z.AI and DeepSeek before Moonshot and xAI."""
+def test_canonical_work_other_compiles_scheduled_deepseek_after_direct_flash() -> None:
+    """Work orders scheduled Z.AI, Flash 1214, and DeepSeek before Moonshot and xAI."""
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
         DEFAULT_CONFIG_DIR,
         compile_directory,
     )
 
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
-    zai, deepseek, moonshot, xai = snapshot.aliases["work-other"].candidates
+    zai, flash, deepseek, moonshot, xai = snapshot.aliases["work-other"].candidates
     assert all(isinstance(entry, AliasReference) for entry in (zai, deepseek, moonshot, xai))
+    assert isinstance(flash, RoutingCandidate)
     assert [(entry.alias_name, entry.priority) for entry in (zai, deepseek, moonshot, xai)] == [
         ("sota-zai", 120),
         ("sota-deepseek", 110),
         ("sota-moonshot", 90),
         ("sota-xai", 80),
     ]
+    assert (
+        flash.provider,
+        flash.model,
+        flash.route_family,
+        flash.priority,
+        flash.reasoning_effort,
+    ) == (
+        "alibaba_token_plan",
+        "alibaba_token_plan/deepseek-v4.1-flash-1214",
+        "codex_alibaba_token_plan_chat_completions_adapter",
+        115,
+        "max",
+    )
+    assert flash.schedule is not None
+    assert flash.schedule.kind == "daily"
+    assert flash.schedule.start_time.isoformat() == "22:00:00"
+    assert flash.schedule.end_time.isoformat() == "08:00:00"
+    assert flash.schedule.utc_offset == dt.timedelta(hours=8)
     assert zai.schedule is not None
     assert zai.schedule.kind == "daily"
     assert zai.schedule.start_time.isoformat() == "14:00:00"
@@ -707,7 +717,7 @@ def test_canonical_work_compiles_current_graph() -> None:
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
     entries = snapshot.aliases["work"].candidates
 
-    assert len(entries) == 4
+    assert len(entries) == 2
     assert isinstance(entries[0], AliasReference)
     assert all(
         isinstance(entry, RoutingCandidate)
@@ -723,20 +733,11 @@ def test_canonical_work_compiles_current_graph() -> None:
         for entry in entries
     ] == [
         ("REF", "work-other", None, 110),
-        ("anthropic", "claude-sonnet-5[1m]", "anthropic_messages", 80),
-        ("anthropic", "claude-sonnet-5", "anthropic_messages", 70),
-        ("openai", "gpt-5.6-luna", "codex_responses", 0),
+        ("openai", "gpt-6.2-sol", "codex_responses", 0),
     ]
-    sonnet_1m, sonnet = entries[1:3]
-    assert isinstance(sonnet_1m, RoutingCandidate)
-    assert isinstance(sonnet, RoutingCandidate)
-    for candidate in (sonnet_1m, sonnet):
-        assert candidate.anthropic_route_family == "anthropic_messages"
-        assert candidate.reasoning_effort == "max"
-        assert candidate.tui_attached == "Claude"
-    luna = entries[-1]
-    assert isinstance(luna, RoutingCandidate)
-    assert luna.reasoning_effort == "max"
+    last_resort = entries[-1]
+    assert isinstance(last_resort, RoutingCandidate)
+    assert last_resort.reasoning_effort == "medium"
 
     direct_models = {
         entry.model for entry in entries if isinstance(entry, RoutingCandidate)

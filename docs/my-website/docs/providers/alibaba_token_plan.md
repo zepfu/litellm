@@ -126,21 +126,23 @@ The AAWM proxy configuration may expose:
 - `provider-alibaba` includes Alibaba Token Plan GLM-5.4 on both ingresses.
 
 Alpha mounts overrides from `config/alpha-alias-overrides/` that place
-`qwen4-max-preview` first in `sota-alibaba`, `provider-alibaba`, and
-`expert-other`, with configured effort `max`. Qwen4 is admitted only during
+`qwen4-max-preview` first in `sota-alibaba` and `provider-alibaba`, with
+configured effort `max`. The preview is admitted only during
 the official preview window, from November 11 at 10:00 until November 25
 at 10:00, 2026 (UTC+8), when Alibaba retires the model.
 `provider-alibaba` and `sota-alibaba` use an inclusive internal absolute end
-at the last representable microsecond
-before the exclusive expiry. `expert-other` references a same-file Qwen4 leaf
-bounded to that full preview window; its nightly helper schedule gates the
-reference while the leaf's absolute schedule preserves ordinary priority and
-the half-open expiry. Fallback candidates and schedules are preserved. `sota`
-inherits this order for Qwen clients, and `expert` references `expert-other`.
+at the last representable microsecond before the exclusive expiry. Fallback
+candidates and schedules are preserved. `sota` inherits this order for Qwen
+clients.
 The alpha `sota-alibaba` and `provider-alibaba` aliases select stable
 `qwen4-max` after the preview and before `qwen3.8-max`. When the preview
-expires, stable becomes their first candidate. Only
-`docker-compose.alpha.yml` mounts these Qwen overrides.
+expires, stable becomes their first candidate.
+
+The alpha `expert-other` override selects stable `qwen4-max` with effort `max`
+at priority 110 during `22:00-08:00 UTC+8`, ahead of discounted
+`qwen3.8-max` (priority 100) and native xAI `grok-4.7` (priority 0). It does
+not use the preview. Only `docker-compose.alpha.yml` mounts these Qwen
+overrides.
 
 The preview supports a 1M-token context and up to 393,216 output tokens.
 Its `max_tokens` budget includes both thinking and the final answer. Alibaba

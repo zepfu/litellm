@@ -25,16 +25,16 @@ aliases:
         route_family: codex_nous_chat_completions_adapter
         priority: 150
 
-      - provider: openrouter
-        model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
-        route_family: codex_openrouter_completion_adapter
-        priority: 130
-
       - provider: alibaba_token_plan
         model: alibaba_token_plan/deepseek-v4.1-flash-1214
         route_family: codex_alibaba_token_plan_chat_completions_adapter
-        priority: 100
+        priority: 140
         schedule:
           start_time: "22:00:00"
           end_time: "08:00:00"
           utc_offset: "+08:00"
+
+      - provider: openrouter
+        model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+        route_family: codex_openrouter_completion_adapter
+        priority: 130

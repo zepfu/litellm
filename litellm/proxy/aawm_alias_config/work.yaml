@@ -8,7 +8,7 @@ aliases:
         priority: 110
 
       - provider: openai
-        model: gpt-6-luna
+        model: gpt-6.2-sol
         route_family: codex_responses
         priority: 0
-        reasoning_effort: high
+        reasoning_effort: medium

@@ -222,9 +222,9 @@ OpenAI `gpt-6-luna` (priority 0, `reasoning_effort: low`).
 
 `basic-other` orders Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash`
 (priority 170, excluded Monday–Friday `14:00-18:00 UTC+8` and otherwise
-eligible all day), Cohere (160), Nous Solar Mini 4.5 (150), OpenRouter
-(130), then Alibaba Token Plan
-`alibaba_token_plan/deepseek-v4.1-flash-1214` (100, `22:00-08:00 UTC+8`).
+eligible all day), Cohere (160), Nous Solar Mini 4.5 (150), Alibaba Token
+Plan `alibaba_token_plan/deepseek-v4.1-flash-1214` (140,
+`22:00-08:00 UTC+8`), then OpenRouter (130).
 These candidates have no configured reasoning-effort override.
 
 Alibaba candidates in `basic-other`, `expert-other`, and
@@ -467,22 +467,25 @@ request-local.
 The `work` alias is compiled from `work.yaml`. Candidate order is:
 
 1. Nested `alias_reference: work-other` (priority 110)
-2. OpenAI `gpt-6-luna` (priority 0, `reasoning_effort: high`)
+2. OpenAI `gpt-6.2-sol` (priority 0, `reasoning_effort: medium`)
 
 `work-other` is an ordinary configured alias compiled from `work-other.yaml`.
 It is a valid exact-name route, a valid `alias_reference` target, and an
 Ohmypi orchestration child.
 
-Its candidates are four references: `alias_reference: sota-zai`
+Its candidates are `alias_reference: sota-zai`
 (priority 120, excluded Monday–Friday `14:00-18:00 UTC+8`, with an extra
 `alibaba_token_plan` provider schedule of `23:00-09:00 UTC+8`),
+Alibaba Token Plan `alibaba_token_plan/deepseek-v4.1-flash-1214`
+(priority 115, `reasoning_effort: max`, scheduled for the daily half-open
+window `22:00-08:00 UTC+8`),
 `alias_reference: sota-deepseek` (priority 110, scheduled for the daily
 half-open window `22:00-08:00 UTC+8`), `alias_reference: sota-moonshot`
 (priority 90), and `alias_reference: sota-xai` (priority 80).
 Both GLM leaves stay owned by `sota-zai`. The provider schedule filters only
-the Alibaba leaf during expansion and does not change the parent exclusion,
-leaf order, or direct `sota-zai` selection. Direct `sota-zai` remains always
-selectable and is unchanged.
+the `sota-zai` Alibaba GLM leaf during expansion and does not change the parent
+exclusion, leaf order, or direct `sota-zai` selection. Direct `sota-zai`
+remains always selectable and is unchanged.
 `sota-xai` currently expands in this order: native xAI/OIDC `xai/grok-4.7`,
 then managed xAI/OAuth `oa_xai/grok-4.7`. Cursor Grok remains on
 `sota-cursor`. Closing a schedule window prevents new affinity. Existing
@@ -502,12 +505,12 @@ replacement takes effect on the next Kimi request for every consumer.
 
 The `expert` alias first references `expert-other` (priority 110), then falls
 back to OpenAI/Codex `gpt-6.3-astra` (`codex_responses`, priority 0,
-`reasoning_effort: low`). `expert-other` orders scheduled Alibaba Token Plan
-`alibaba_token_plan/qwen4-max-preview` (priority 110, `22:00-08:00 UTC+8`,
-available until November 25, 2026 at 02:00 UTC), then
+`reasoning_effort: high`). `expert-other` orders Alibaba Token Plan
 `alibaba_token_plan/qwen3.8-max` (priority 100, `22:00-08:00 UTC+8`) and
-native xAI/OIDC `xai/grok-4.7` (priority 0). It does not include managed
-xAI/OAuth, Cursor Grok, or Anthropic candidates.
+native xAI/OIDC `xai/grok-4.7` (priority 0). The alpha override places stable
+`alibaba_token_plan/qwen4-max` (`reasoning_effort: max`) first at priority 110
+for the same `22:00-08:00 UTC+8` window. `expert-other` does not include
+managed xAI/OAuth, Cursor Grok, or Anthropic candidates.
 
 ## Maintained `auto-review` aliases
 

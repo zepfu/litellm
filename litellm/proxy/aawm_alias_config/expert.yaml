@@ -11,4 +11,4 @@ aliases:
         model: gpt-6.3-astra
         route_family: codex_responses
         priority: 0
-        reasoning_effort: low
+        reasoning_effort: high
