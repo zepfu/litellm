@@ -122,6 +122,18 @@ _PC16_SESSION_HEADER_NAMES = frozenset(
         "x-thread-id",
     }
 )
+# In-process predecessor registry only. These never belong on durable evidence.
+_PC16_REGISTRY_ONLY_KEYS = frozenset(
+    {
+        "_pc16_overlap",
+        "_pc16_first_followup",
+        "_pc16_session_relation",
+        "_pc16_session_gap",
+        "_pc16_seq",
+        "_pc16_sort_stamp",
+        "_pc16_chain_truncated",
+    }
+)
 _CALLER_PC16_METADATA_KEYS = (
     "pc16_cache_evidence_v1",
     "pc16_comparison",
@@ -1753,13 +1765,25 @@ def _dispatch_marks(bounded: dict[str, Any]) -> dict[str, Any]:
     gap = bounded.pop("_pc16_session_gap", None)
     if isinstance(gap, bool) or not isinstance(gap, (int, float)):
         gap = None
-    bounded.pop("_pc16_seq", None)
+    for key in _PC16_REGISTRY_ONLY_KEYS:
+        bounded.pop(key, None)
     return {
         "overlap": overlap,
         "first_followup": first_followup,
         "session_relation": relation,
         "session_gap_seconds": gap,
     }
+
+
+def _stored_bounded_attempt(bounded: dict[str, Any]) -> dict[str, Any] | None:
+    """Copy one bounded attempt into durable evidence without registry markers."""
+
+    stored = _strip_secrets(bounded)
+    if not isinstance(stored, dict):
+        return None
+    for key in _PC16_REGISTRY_ONLY_KEYS:
+        stored.pop(key, None)
+    return stored
 
 
 def _shipped_comparison(
@@ -1843,10 +1867,7 @@ def _shipped_comparison(
         if not isinstance(comparison, dict):
             return {"availability": "unavailable", "reason": "diagnostic_failure"}, None, empty_dispatch
         dispatch = _dispatch_marks(bounded)
-        stored = _strip_secrets(bounded)
-        if not isinstance(stored, dict):
-            stored = None
-        return comparison, stored, dispatch
+        return comparison, _stored_bounded_attempt(bounded), dispatch
     try:
         predecessor, nearer_reason = lookup(bounded)
         comparison = build(
@@ -1859,10 +1880,7 @@ def _shipped_comparison(
     if not isinstance(comparison, dict):
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None, empty_dispatch
     dispatch = _dispatch_marks(bounded)
-    stored = _strip_secrets(bounded)
-    if not isinstance(stored, dict):
-        stored = None
-    return comparison, stored, dispatch
+    return comparison, _stored_bounded_attempt(bounded), dispatch
 
 
 def _shipped_classification(
@@ -2658,7 +2676,7 @@ def attach_pc16_cache_evidence(
             classification=classification,
         )
         if isinstance(bounded, dict):
-            evidence["bounded_attempt"] = bounded
+            evidence["bounded_attempt"] = _stored_bounded_attempt(bounded)
         metadata[PC16_CACHE_EVIDENCE_KEY] = evidence
         return evidence
     except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
