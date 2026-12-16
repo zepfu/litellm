@@ -83,6 +83,45 @@ _FINGERPRINT_LIST_KEYS = frozenset(
     }
 )
 _FINGERPRINT_RETAINED_BOUND = 40
+# Prepared-request session headers only. Authorization, cookies, and bodies
+# are not inputs. The cap is the retained name bound, not a wire limit.
+_PC16_SESSION_HEADER_VALUE_BOUND = 512
+_PC16_SESSION_HEADER_COUNT_BOUND = 32
+_PC16_SESSION_HEADER_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+_PC16_EXCLUDED_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+    }
+)
+_PC16_SESSION_HEADER_NAMES = frozenset(
+    {
+        "anthropic-beta-session-id",
+        "codex-thread-id",
+        "session-id",
+        "session_id",
+        "x-aawm-session-id",
+        "x-aawm-thread-id",
+        "x-agent-session-id",
+        "x-claude-code-session-id",
+        "x-claude-session-id",
+        "x-claude-thread-id",
+        "x-codex-parent-thread-id",
+        "x-codex-session-id",
+        "x-codex-thread-id",
+        "x-conversation-id",
+        "x-grok-conv-id",
+        "x-grok-session-id",
+        "x-litellm-session-id",
+        "x-meta-ai-gateway-session-id",
+        "x-session-id",
+        "x-tbh-session-id",
+        "x-tbh-thread-id",
+        "x-thread-id",
+    }
+)
 _CALLER_PC16_METADATA_KEYS = (
     "pc16_cache_evidence_v1",
     "pc16_comparison",
@@ -1232,8 +1271,99 @@ def _additional_arg_containers(kwargs: Any) -> list[Mapping[str, Any]]:
     return containers
 
 
-def _receipt_from_posted_body(body: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Digest the posted JSON. The logging envelope is not an input or output."""
+def _header_pairs(headers: Any) -> list[tuple[Any, Any]]:
+    try:
+        multi = getattr(headers, "multi_items", None)
+        if callable(multi):
+            return list(multi())
+        if isinstance(headers, Mapping):
+            return list(headers.items())
+        items = getattr(headers, "items", None)
+        if callable(items):
+            return list(items())
+    except Exception:  # noqa: BLE001 - a bad header map must not replace the body receipt
+        return []
+    return []
+
+
+def _bounded_header_text(value: Any) -> str | None:
+    if isinstance(value, bytes):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > _PC16_SESSION_HEADER_VALUE_BOUND:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+        return None
+    return text
+
+
+def _session_header_map(headers: Any) -> dict[str, str] | None:
+    """Relevant session headers only. No authorization, cookies, or bodies."""
+
+    if headers is None:
+        return None
+    found: dict[str, str] = {}
+    for key, value in _header_pairs(headers):
+        if not isinstance(key, str):
+            continue
+        name = key.strip().lower()
+        if name not in _PC16_SESSION_HEADER_NAMES or name in _PC16_EXCLUDED_HEADER_NAMES:
+            continue
+        if _SECRET_KEY_RE.search(name):
+            continue
+        text = _bounded_header_text(value)
+        if text is None or name in found:
+            continue
+        found[name] = text
+    if len(found) > _PC16_SESSION_HEADER_COUNT_BOUND:
+        kept = sorted(found)[:_PC16_SESSION_HEADER_COUNT_BOUND]
+        found = {name: found[name] for name in kept}
+    return found or None
+
+
+def _keyed_session_headers_digest(headers: Any) -> str | None:
+    """HMAC digest bound uses for ``session_headers``. Raw values are not returned."""
+
+    selected = _session_header_map(headers)
+    if selected is None:
+        return None
+    bound = _load_pc16_function(
+        "litellm.integrations.aawm_session_history.pc16_cache_comparison",
+        "bound_pc16_request",
+    )
+    if bound is None:
+        return None
+    try:
+        bounded = bound({"attempt_id": "session-headers", "session_headers": selected})
+    except Exception:  # noqa: BLE001 - header evidence must not replace the body receipt
+        return None
+    if not isinstance(bounded, dict):
+        return None
+    digest = bounded.get("session_headers_digest")
+    if isinstance(digest, str) and _PC16_SESSION_HEADER_DIGEST_RE.fullmatch(digest):
+        return digest
+    return None
+
+
+def _receipt_session_headers_digest(receipt: Any) -> str | None:
+    if not isinstance(receipt, Mapping):
+        return None
+    digest = receipt.get("session_headers_digest")
+    if isinstance(digest, str) and _PC16_SESSION_HEADER_DIGEST_RE.fullmatch(digest):
+        return digest
+    return None
+
+
+def _receipt_from_posted_body(body: Mapping[str, Any], headers: Any = None) -> dict[str, Any] | None:
+    """Digest the posted JSON and egress session headers.
+
+    The logging envelope is not an input or output. Header values are not stored.
+    """
 
     bound = _load_pc16_function(
         "litellm.integrations.aawm_session_history.pc16_cache_comparison",
@@ -1273,14 +1403,18 @@ def _receipt_from_posted_body(body: Mapping[str, Any]) -> dict[str, Any] | None:
     }
     if bounded.get("fingerprint_exceeded_bound") is True:
         receipt["fingerprint_exceeded_bound"] = True
+    session_headers_digest = _keyed_session_headers_digest(headers)
+    if session_headers_digest is not None:
+        receipt["session_headers_digest"] = session_headers_digest
     return receipt
 
 
 def note_pc16_provider_send(logging_obj: Any, prepared_request: Any) -> None:
-    """Record bounded digests of the httpx body this process is posting.
+    """Record bounded digests of the httpx body and egress session headers.
 
     Does not read or write ``complete_input_dict``. That envelope stays the
     pre-call payload for capture and tracing. A client marker is not a send.
+    Raw header values, authorization, cookies, and message bodies are not stored.
     Failure returns without raising.
     """
 
@@ -1301,7 +1435,7 @@ def note_pc16_provider_send(logging_obj: Any, prepared_request: Any) -> None:
         additional = details.get("additional_args")
         if not isinstance(additional, dict):
             return
-        receipt = _receipt_from_posted_body(decoded)
+        receipt = _receipt_from_posted_body(decoded, getattr(prepared_request, "headers", None))
         if receipt is None:
             return
         receipt["_token"] = _PC16_SEND_TOKEN
@@ -1382,6 +1516,27 @@ def _session_headers(kwargs: Any) -> Mapping[str, Any] | None:
         if isinstance(headers, Mapping) and headers:
             return headers
     return None
+
+
+def _session_header_comparison_inputs(receipt: Any, kwargs: Any) -> dict[str, Any]:
+    """Outbound field is the prepared-request digest. Ingress is a separate input."""
+
+    inputs: dict[str, Any] = {}
+    egress = _receipt_session_headers_digest(receipt)
+    if egress is not None:
+        inputs["session_headers_digest"] = egress
+    ingress = _keyed_session_headers_digest(_session_headers(kwargs))
+    if ingress is not None:
+        inputs["ingress_session_headers_digest"] = ingress
+    return inputs
+
+
+def _retain_ingress_session_header_digest(bounded: dict[str, Any], inputs: Mapping[str, Any]) -> None:
+    """Keep the ingress digest after bounding. Do not copy it onto the outbound field."""
+
+    digest = inputs.get("ingress_session_headers_digest")
+    if isinstance(digest, str) and _PC16_SESSION_HEADER_DIGEST_RE.fullmatch(digest):
+        bounded["ingress_session_headers_digest"] = digest
 
 
 def _compaction_requested(metadata: Any, identity: Mapping[str, Any]) -> bool:
@@ -1634,7 +1789,7 @@ def _shipped_comparison(
         return _named_unavailable(build, attempt_id, "final_wire_unavailable"), None, empty_dispatch
     account_digest = _trusted_account_digest(identity)
     ingress = _ingress_messages(kwargs)
-    session_headers = _session_headers(kwargs)
+    session_header_inputs = _session_header_comparison_inputs(receipt, kwargs)
     parts = {
         "attempt_id": attempt_id if isinstance(attempt_id, str) else None,
         "accepted": identity.get("terminal_outcome") == "completed" and identity.get("dispatch_kind") == "primary",
@@ -1653,7 +1808,7 @@ def _shipped_comparison(
         "cache_key_digest": receipt.get("cache_key_digest"),
         "settings_digest": receipt.get("settings_digest"),
         "retention_digest": receipt.get("retention_digest"),
-        "session_headers": session_headers,
+        **session_header_inputs,
         "compaction": _compaction_requested(metadata, identity),
         "started_at": _comparison_clock(identity, kwargs, "started_at", "start_time"),
         "completed_at": _comparison_clock(identity, kwargs, "completed_at", "end_time"),
@@ -1668,6 +1823,7 @@ def _shipped_comparison(
     if not isinstance(bounded, dict):
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None, empty_dispatch
     bounded["final_wire"] = True
+    _retain_ingress_session_header_digest(bounded, session_header_inputs)
     cause = metadata.get("provider_reported_cause") if isinstance(metadata, Mapping) else None
     if isinstance(cause, str) and cause.strip():
         bounded["provider_reported_cause"] = cause.strip()
