@@ -454,12 +454,24 @@ def test_cli_rejects_bad_bounds_without_querying() -> None:
         build_report_parameters(since=SINCE, until=UNTIL, environment=ENV, preset="1h")
     with pytest.raises(SystemExit, match="--group-limit"):
         build_report_parameters(since=SINCE, until=UNTIL, environment=ENV, group_limit=2001)
-    short = build_report_parameters(
+    exact = build_report_parameters(
         since="2026-12-14T17:00:00Z",
         until="2026-12-16T17:00:00Z",
         environment=ENV,
     )
-    assert short["statement_timeout_seconds"] == 15
+    assert exact["statement_timeout_seconds"] == 45
+    just_under = build_report_parameters(
+        since="2026-12-14T17:00:01Z",
+        until="2026-12-16T17:00:00Z",
+        environment=ENV,
+    )
+    assert just_under["statement_timeout_seconds"] == 15
+    hour = build_report_parameters(preset="1h", until="2026-12-16T17:00:00Z", environment=ENV)
+    assert hour["statement_timeout_seconds"] == 15
+    day = build_report_parameters(preset="24h", until="2026-12-16T17:00:00Z", environment=ENV)
+    assert day["statement_timeout_seconds"] == 15
+    preset_48 = build_report_parameters(preset="48h", until="2026-12-16T17:00:00Z", environment=ENV)
+    assert preset_48["statement_timeout_seconds"] == 45
     week = build_report_parameters(
         since="2026-12-09T17:00:00Z",
         until="2026-12-16T17:00:00Z",
@@ -2094,8 +2106,15 @@ def test_sibling_account_and_unmatched_codex_link_do_not_leak(database: str) -> 
                     "codex_prompt_cache_v1": {
                         "account_hash": "d" * 32,
                         "attempts": {
-                            "1": {"account_hash": "e" * 32, "litellm_call_id": "only-first"},
-                            "2": {"litellm_call_id": "second-attempt"},
+                            "1": {
+                                "account_hash": "e" * 32,
+                                "litellm_call_id": "shared-row",
+                                "ordinal": 1,
+                            },
+                            "2": {
+                                "litellm_call_id": "shared-row",
+                                "ordinal": 2,
+                            },
                         },
                     },
                 },
@@ -2321,3 +2340,191 @@ def test_mixed_phase_row_uses_dispatch_order_for_first_warm(database: str) -> No
     assert _group(report, phase="warm", first_followup=True)["attempts"] == 1
     assert _group(report, phase="warm", first_followup=False)["attempts"] == 1
     assert _group(report, attempt_class="proxy")["first_followup"] is False
+
+
+def test_explicit_null_completion_does_not_borrow_row_end_time(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="null-complete",
+        cached_read=_count("positive", 4),
+        input_count=_count("positive", 8),
+        phase="cold",
+    )
+    evidence["completed_at"] = None
+    _insert(
+        database,
+        [
+            _row(
+                "null-complete",
+                "null-complete",
+                "2026-12-15T11:20:00Z",
+                end_time="2026-12-15T11:20:05Z",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            )
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert report["summary"]["measured"] == 0
+    assert report["coverage"]["counted_sends"] == 0
+    assert report["coverage"]["completeness"] == "complete"
+    assert report["coverage"]["gaps"] == []
+    incomplete = _group(report, attempt_class="incomplete")
+    assert incomplete["attempts"] == 1
+    assert incomplete["measured"] == 0
+
+
+def test_sealed_unsent_null_clock_is_visible_and_not_a_gap(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="reserved",
+        cached_read=_count("missing"),
+        phase=None,
+        first_followup=None,
+    )
+    evidence["dispatch_kind"] = "reservation"
+    evidence["terminal_outcome"] = "unsent"
+    evidence["started_at"] = None
+    evidence["completed_at"] = None
+    _insert(
+        database,
+        [
+            _row(
+                "reserved",
+                "reserved",
+                "2026-12-15T11:30:00Z",
+                end_time="2026-12-15T11:30:05Z",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            )
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert report["coverage"]["completeness"] == "complete"
+    assert report["coverage"]["gaps"] == []
+    assert report["coverage"]["counted_sends"] == 0
+    assert report["summary"]["measured"] == 0
+    unsent = _group(report, attempt_class="unsent")
+    assert unsent["attempts"] == 1
+    assert unsent["baseline"] is False
+
+
+def test_same_attempt_id_does_not_collapse_across_sessions(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="shared-attempt",
+        cached_read=_count("positive", 3),
+        input_count=_count("positive", 6),
+        phase="cold",
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "call-a",
+                "session-a",
+                "2026-12-15T12:40:00Z",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            ),
+            _row(
+                "call-b",
+                "session-b",
+                "2026-12-15T12:40:10Z",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            ),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert report["summary"]["attempts"] == 2
+    assert report["coverage"]["counted_sends"] == 2
+    assert report["summary"]["hits"] == 2
+
+
+def test_session_relation_survives_an_unresolved_explicit_link(database: str) -> None:
+    idle = _evidence(
+        attempt_id="idle-linked",
+        cached_read=_count("explicit_zero"),
+        phase="warm",
+        first_followup=True,
+        comparison={
+            "availability": "available",
+            "reason": None,
+            "predecessor_attempt_id": "not-in-lookbehind",
+        },
+    )
+    idle["classification"]["session_relation"] = "idle_gap"
+    fresh = _evidence(
+        attempt_id="new-linked",
+        cached_read=_count("explicit_zero"),
+        phase="warm",
+        first_followup=True,
+        comparison={
+            "availability": "available",
+            "reason": None,
+            "predecessor_attempt_id": "also-missing",
+        },
+    )
+    fresh["classification"]["session_relation"] = "new_session"
+    _insert(
+        database,
+        [
+            _row("idle-linked", "rel-idle-link", "2026-12-15T16:40:00Z", metadata={"pc16_cache_evidence_v1": idle}),
+            _row("new-linked", "rel-new-link", "2026-12-15T16:50:00Z", metadata={"pc16_cache_evidence_v1": fresh}),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert _group(report, history_kind="idle")["phase"] == "cold"
+    assert _group(report, history_kind="idle")["first_followup"] is False
+    assert _group(report, history_kind="new")["phase"] == "cold"
+    assert _group(report, history_kind="new")["first_followup"] is False
+
+
+def test_found_predecessor_without_an_account_is_not_warm(database: str) -> None:
+    prior = _evidence(
+        attempt_id="bare-prior",
+        cached_read=_count("positive", 2),
+        input_count=_count("positive", 4),
+        phase="cold",
+        digest=None,
+    )
+    current = _evidence(
+        attempt_id="bare-next",
+        cached_read=_count("explicit_zero"),
+        input_count=_count("positive", 4),
+        phase="warm",
+        first_followup=True,
+        digest=None,
+        comparison={
+            "availability": "available",
+            "reason": None,
+            "predecessor_attempt_id": "bare-prior",
+            "fields": {"tools": "equal"},
+        },
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "bare-prior",
+                "bare",
+                "2026-12-15T17:00:00Z",
+                metadata={"pc16_cache_evidence_v1": prior},
+            ),
+            _row(
+                "bare-next",
+                "bare",
+                "2026-12-15T17:00:20Z",
+                metadata={"pc16_cache_evidence_v1": current},
+            ),
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    group = _group(report, attempt_class="sent", misses=1)
+    assert group["phase"] == "unknown"
+    assert group["history_kind"] == "unknown"
+    assert group["first_followup"] is False
+    detail = next(item for item in report["details"] if item["call_id"] == "bare-next")
+    assert detail["predecessor_call_id"] is None
+    assert detail["gap_seconds"] is None
+    assert detail["timing"]["predecessor_end_time"] is None
+    assert detail["predecessor"]["input_tokens"] is None

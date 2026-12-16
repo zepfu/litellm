@@ -377,47 +377,80 @@ keyed AS (
              AND NULLIF(annotated.evidence->'account_scope'->>'scope_digest', '') IS NOT NULL
             THEN annotated.evidence->'account_scope'->>'scope_digest'
             ELSE COALESCE(
-                (
-                    SELECT NULLIF(codex_attempt.value->>'account_hash', '')
-                    FROM jsonb_each(
-                        CASE
-                            WHEN jsonb_typeof(annotated.metadata->'codex_prompt_cache_v1'->'attempts') = 'object'
-                            THEN annotated.metadata->'codex_prompt_cache_v1'->'attempts'
-                            ELSE '{}'::jsonb
-                        END
-                    ) AS codex_attempt(key, value)
-                    WHERE jsonb_typeof(codex_attempt.value) = 'object'
-                      AND (
-                          NULLIF(codex_attempt.value->>'litellm_call_id', '') = COALESCE(
-                              NULLIF(annotated.evidence->>'attempt_id', ''),
-                              NULLIF(annotated.litellm_call_id, '')
-                          )
-                          OR (
-                              NULLIF(annotated.evidence->>'attempt_ordinal', '') IS NOT NULL
-                              AND codex_attempt.key = annotated.evidence->>'attempt_ordinal'
-                          )
-                      )
-                    ORDER BY codex_attempt.key
-                    LIMIT 1
-                ),
+                codex_pick.account_hash,
                 CASE
                     WHEN jsonb_typeof(annotated.metadata->'codex_prompt_cache_v1'->'attempts') IS DISTINCT FROM 'object'
                     THEN NULLIF(annotated.metadata #>> '{codex_prompt_cache_v1,account_hash}', '')
                     ELSE NULL
                 END
             )
-        END AS dedup_account
+        END AS dedup_account,
+        codex_pick.ordinal AS codex_attempt_ordinal
     FROM annotated
+    LEFT JOIN LATERAL (
+        SELECT
+            NULLIF(picked.value->>'account_hash', '') AS account_hash,
+            CASE
+                WHEN picked.key ~ '^[0-9]+$' THEN picked.key::integer
+                ELSE NULL
+            END AS ordinal
+        FROM jsonb_each(
+            CASE
+                WHEN jsonb_typeof(annotated.metadata->'codex_prompt_cache_v1'->'attempts') = 'object'
+                THEN annotated.metadata->'codex_prompt_cache_v1'->'attempts'
+                ELSE '{}'::jsonb
+            END
+        ) AS picked(key, value)
+        CROSS JOIN LATERAL (
+            SELECT COUNT(*) AS attempt_count
+            FROM jsonb_each(
+                CASE
+                    WHEN jsonb_typeof(annotated.metadata->'codex_prompt_cache_v1'->'attempts') = 'object'
+                    THEN annotated.metadata->'codex_prompt_cache_v1'->'attempts'
+                    ELSE '{}'::jsonb
+                END
+            ) AS sized(key, value)
+            WHERE jsonb_typeof(sized.value) = 'object'
+        ) AS sized
+        WHERE jsonb_typeof(picked.value) = 'object'
+          AND (
+              (
+                  COALESCE(annotated.evidence->>'attempt_ordinal', '') ~ '^[0-9]+$'
+                  AND picked.key = annotated.evidence->>'attempt_ordinal'
+                  AND (
+                      NULLIF(picked.value->>'ordinal', '') IS NULL
+                      OR picked.value->>'ordinal' = picked.key
+                  )
+                  AND (
+                      NULLIF(picked.value->>'litellm_call_id', '') IS NULL
+                      OR NULLIF(picked.value->>'litellm_call_id', '') = NULLIF(annotated.litellm_call_id, '')
+                  )
+              )
+              OR (
+                  COALESCE(annotated.evidence->>'attempt_ordinal', '') !~ '^[0-9]+$'
+                  AND sized.attempt_count = 1
+              )
+          )
+    ) AS codex_pick ON TRUE
 ),
 scoped AS (
     SELECT
         keyed.*,
         CONCAT_WS(
             '|',
-            COALESCE(NULLIF(keyed.provider, ''), ''),
-            COALESCE(NULLIF(keyed.model, ''), ''),
-            COALESCE(NULLIF(keyed.call_type, ''), ''),
+            COALESCE(NULLIF(keyed.evidence->>'resolved_provider', ''), NULLIF(keyed.provider, ''), ''),
+            COALESCE(NULLIF(keyed.evidence->>'wire_model', ''), NULLIF(keyed.model, ''), ''),
+            COALESCE(
+                NULLIF(keyed.evidence->>'endpoint', ''),
+                NULLIF(keyed.metadata->>'user_api_key_request_route', ''),
+                NULLIF(keyed.call_type, ''),
+                ''
+            ),
             COALESCE(keyed.dedup_account, 'row:' || keyed.id::text),
+            CASE
+                WHEN keyed.session_id IS NULL THEN 'session-row:' || keyed.id::text
+                ELSE 'session:' || keyed.session_id
+            END,
             keyed.attempt_key
         ) AS dedup_key
     FROM keyed
@@ -594,41 +627,7 @@ classed AS (
             WHEN features.evidence IS NOT NULL THEN NULLIF(features.evidence->>'alias', '')
             ELSE NULLIF(features.inbound_model_alias, '')
         END AS alias_name,
-        CASE
-            WHEN features.evidence->'account_scope'->>'status' = 'trustworthy'
-             AND NULLIF(features.evidence->'account_scope'->>'scope_digest', '') IS NOT NULL
-            THEN features.evidence->'account_scope'->>'scope_digest'
-            ELSE COALESCE(
-                (
-                    SELECT NULLIF(codex_attempt.value->>'account_hash', '')
-                    FROM jsonb_each(
-                        CASE
-                            WHEN jsonb_typeof(features.metadata->'codex_prompt_cache_v1'->'attempts') = 'object'
-                            THEN features.metadata->'codex_prompt_cache_v1'->'attempts'
-                            ELSE '{}'::jsonb
-                        END
-                    ) AS codex_attempt(key, value)
-                    WHERE jsonb_typeof(codex_attempt.value) = 'object'
-                      AND (
-                          NULLIF(codex_attempt.value->>'litellm_call_id', '') = COALESCE(
-                              NULLIF(features.evidence->>'attempt_id', ''),
-                              NULLIF(features.litellm_call_id, '')
-                          )
-                          OR (
-                              NULLIF(features.evidence->>'attempt_ordinal', '') IS NOT NULL
-                              AND codex_attempt.key = features.evidence->>'attempt_ordinal'
-                          )
-                      )
-                    ORDER BY codex_attempt.key
-                    LIMIT 1
-                ),
-                CASE
-                    WHEN jsonb_typeof(features.metadata->'codex_prompt_cache_v1'->'attempts') IS DISTINCT FROM 'object'
-                    THEN NULLIF(features.metadata #>> '{codex_prompt_cache_v1,account_hash}', '')
-                    ELSE NULL
-                END
-            )
-        END AS account_scope,
+        features.dedup_account AS account_scope,
         NULLIF(features.metadata #>> '{codex_prompt_cache_v1,predecessor,litellm_call_id}', '') AS codex_pred_call_id,
         CASE
             WHEN COALESCE(features.metadata #>> '{codex_prompt_cache_v1,predecessor,ordinal}', '') ~ '^[0-9]+$'
@@ -641,28 +640,30 @@ classed AS (
                 THEN (features.evidence->>'attempt_ordinal')::integer
                 ELSE NULL
             END,
-            (
-                SELECT CASE
-                    WHEN codex_attempt.key ~ '^[0-9]+$' THEN codex_attempt.key::integer
-                    ELSE NULL
-                END
-                FROM jsonb_each(
-                    CASE
-                        WHEN jsonb_typeof(features.metadata->'codex_prompt_cache_v1'->'attempts') = 'object'
-                        THEN features.metadata->'codex_prompt_cache_v1'->'attempts'
-                        ELSE '{}'::jsonb
-                    END
-                ) AS codex_attempt(key, value)
-                WHERE jsonb_typeof(codex_attempt.value) = 'object'
-                  AND NULLIF(codex_attempt.value->>'litellm_call_id', '') = NULLIF(features.litellm_call_id, '')
-                ORDER BY codex_attempt.key
-                LIMIT 1
-            )
+            features.codex_attempt_ordinal
         ) AS attempt_ordinal,
         (
-            features.dispatch_ts IS NOT NULL
-            AND features.dispatch_ts > features.since_ts
-            AND features.dispatch_ts <= features.until_ts
+            (
+                features.dispatch_ts IS NOT NULL
+                AND features.dispatch_ts > features.since_ts
+                AND features.dispatch_ts <= features.until_ts
+            )
+            OR (
+                features.dispatch_ts IS NULL
+                AND features.start_time IS NOT NULL
+                AND features.start_time > features.since_ts
+                AND features.start_time <= features.until_ts
+                AND (
+                    COALESCE(
+                        NULLIF(features.evidence->>'dispatch_kind', ''),
+                        NULLIF(features.metadata->>'dispatch_kind', '')
+                    ) = 'reservation'
+                    OR COALESCE(
+                        NULLIF(features.evidence->>'terminal_outcome', ''),
+                        NULLIF(features.metadata->>'terminal_outcome', '')
+                    ) = 'unsent'
+                )
+            )
         ) AS in_window,
         COALESCE(
             NULLIF(features.evidence->>'deployed_revision', ''),
@@ -795,12 +796,7 @@ classed AS (
             ) IN ('failed', 'cancelled', 'error')
               OR features.empty_completion_failure IS TRUE
             THEN 'failed'
-            WHEN (
-                CASE
-                    WHEN COALESCE(features.attempt_map_size, 0) > 1 THEN features.complete_ts
-                    ELSE COALESCE(features.complete_ts, features.end_time)
-                END
-            ) IS NULL
+            WHEN features.complete_ts IS NULL
              AND (
                 NULLIF(features.call_type, '') IS NOT NULL
                 OR NULLIF(features.evidence->>'attempt_id', '') IS NOT NULL
@@ -812,12 +808,7 @@ classed AS (
                 OR features.evidence IS NOT NULL
              )
             THEN 'incomplete'
-            WHEN (
-                CASE
-                    WHEN COALESCE(features.attempt_map_size, 0) > 1 THEN features.complete_ts
-                    ELSE COALESCE(features.complete_ts, features.end_time)
-                END
-            ) IS NULL THEN 'unconfirmed'
+            WHEN features.complete_ts IS NULL THEN 'unconfirmed'
             ELSE 'sent'
         END AS attempt_class,
         CASE
@@ -1067,10 +1058,9 @@ codex_ranked AS (
      AND pred.model_name IS NOT DISTINCT FROM current_row.model_name
      AND pred.endpoint_name IS NOT DISTINCT FROM current_row.endpoint_name
      AND pred.id IS DISTINCT FROM current_row.id
-     AND (
-        current_row.codex_pred_ordinal IS NULL
-        OR pred.attempt_ordinal = current_row.codex_pred_ordinal
-     )
+     AND current_row.codex_pred_ordinal IS NOT NULL
+     AND pred.attempt_ordinal IS NOT NULL
+     AND pred.attempt_ordinal = current_row.codex_pred_ordinal
 ),
 linked AS (
     SELECT
@@ -1224,14 +1214,14 @@ phased AS (
             WHEN evaluated.comp_reason = 'scope_mismatch'
               OR evaluated.identity_switched IS TRUE
             THEN 'unknown'
+            WHEN evaluated.classification->>'session_relation' = 'new_session' THEN 'cold'
+            WHEN evaluated.classification->>'session_relation' = 'idle_gap' THEN 'cold'
             WHEN (
                 evaluated.wanted_pred IS NOT NULL
                 OR evaluated.codex_pred_call_id IS NOT NULL
-            ) AND evaluated.pred_row_id IS NULL
+            ) AND evaluated.project_predecessor IS NOT TRUE
             THEN 'unknown'
             WHEN evaluated.producer_phase IS NOT NULL THEN evaluated.producer_phase
-            WHEN evaluated.classification->>'session_relation' = 'new_session' THEN 'cold'
-            WHEN evaluated.classification->>'session_relation' = 'idle_gap' THEN 'cold'
             WHEN evaluated.comp_reason = 'first_request'
               OR (
                   evaluated.pred_row_id IS NULL
@@ -1245,7 +1235,14 @@ phased AS (
             WHEN evaluated.gap_seconds >= 0
              AND evaluated.gap_seconds <= evaluated.comparison_gap_seconds
              AND NOT evaluated.identity_switched
-             AND (evaluated.evidence IS NULL OR evaluated.project_predecessor)
+             AND (
+                (
+                    evaluated.evidence IS NULL
+                    AND evaluated.wanted_pred IS NULL
+                    AND evaluated.codex_pred_call_id IS NULL
+                )
+                OR evaluated.project_predecessor
+             )
             THEN 'warm'
             ELSE 'unknown'
         END AS phase,
@@ -1254,13 +1251,13 @@ phased AS (
             WHEN evaluated.comp_reason = 'scope_mismatch'
               OR evaluated.identity_switched IS TRUE
             THEN 'unknown'
+            WHEN evaluated.classification->>'session_relation' = 'new_session' THEN 'new'
+            WHEN evaluated.classification->>'session_relation' = 'idle_gap' THEN 'idle'
             WHEN (
                 evaluated.wanted_pred IS NOT NULL
                 OR evaluated.codex_pred_call_id IS NOT NULL
-            ) AND evaluated.pred_row_id IS NULL
+            ) AND evaluated.project_predecessor IS NOT TRUE
             THEN 'unknown'
-            WHEN evaluated.classification->>'session_relation' = 'new_session' THEN 'new'
-            WHEN evaluated.classification->>'session_relation' = 'idle_gap' THEN 'idle'
             WHEN evaluated.comp_reason = 'first_request'
               OR (
                   evaluated.pred_row_id IS NULL
@@ -1274,7 +1271,14 @@ phased AS (
             WHEN evaluated.gap_seconds >= 0
              AND evaluated.gap_seconds <= evaluated.comparison_gap_seconds
              AND NOT evaluated.identity_switched
-             AND (evaluated.evidence IS NULL OR evaluated.project_predecessor)
+             AND (
+                (
+                    evaluated.evidence IS NULL
+                    AND evaluated.wanted_pred IS NULL
+                    AND evaluated.codex_pred_call_id IS NULL
+                )
+                OR evaluated.project_predecessor
+             )
             THEN 'continuing'
             ELSE 'unknown'
         END AS history_kind
@@ -1546,6 +1550,14 @@ clock_gaps AS (
       AND features.evidence IS NOT NULL
       AND COALESCE(features.evidence ? 'started_at', FALSE)
       AND features.started_epoch IS NULL
+      AND COALESCE(
+            NULLIF(features.evidence->>'dispatch_kind', ''),
+            NULLIF(features.metadata->>'dispatch_kind', '')
+          ) IS DISTINCT FROM 'reservation'
+      AND COALESCE(
+            NULLIF(features.evidence->>'terminal_outcome', ''),
+            NULLIF(features.metadata->>'terminal_outcome', '')
+          ) IS DISTINCT FROM 'unsent'
 ),
 summary_stats AS (
     SELECT

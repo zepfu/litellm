@@ -571,11 +571,16 @@ or `7d`),
 or to UTC now when `--until` is omitted, and is rejected together with
 `--since`. The script rejects naive times, a `since` greater than or equal
 to `until`, and a window longer than 31 days. The statement timeout defaults
-to 15 seconds. A window longer than 48 hours, including preset `7d`, uses 45
-seconds only when `--statement-timeout-seconds` is omitted. An explicit value,
-including 15, 14, or 16, is kept. The maximum is 60 seconds. The timeout is
-set on a `READ ONLY` transaction. This report does not set the Dashboard
-Shell timeout. No new index is required. The SQL also rejects a window
+to 15 seconds. A window of at least 48 hours, including an exact 48 hour
+window and presets `48h` and `7d`, uses 45 seconds only when
+`--statement-timeout-seconds` is omitted. A shorter window, including presets
+`1h` and `24h`, stays at 15 seconds. An explicit value, including 15, 14, or
+16, is kept. The maximum is 60 seconds. The timeout is set on a `READ ONLY`
+transaction. This report does not set the Dashboard Shell timeout, and it
+does not change database-wide settings or add an index. Workload and phase
+filters, including `--workload ordinary --phase warm --environment
+litellm-alpha --limit 200`, are applied after the `start_time` and
+environment scan. They do not widen that scan. The SQL also rejects a window
 longer than 31 days, a lookbehind outside 0 to 31 days, and a blank explicit
 filter such as `session_id`. Those requests match no rows and set
 `coverage.completeness` to `gapped`. Missing required bounds do the same.
@@ -585,6 +590,9 @@ The verified Thoth command carries no credentials:
 ```bash
 ./.venv/bin/python scripts/query_prompt_cache.py --since <UTC> --until <UTC> --environment litellm-alpha --format json --via-docker aawm-dev-postgresql
 ```
+
+Add `--workload ordinary --phase warm --limit 200` for the 1 hour and
+preceding 24 hour Thoth filter. Those windows keep the 15 second default.
 
 `--via-docker` runs that container as the current user and refuses every
 database except `aawm_tristore`. In-cluster hostnames do not resolve on this
@@ -645,43 +653,54 @@ same `session_id`. That estimate stays weaker: it does not copy predecessor
 ids, times, or counters unless provider, model, endpoint, and a non-null
 account all match and the link is the producer predecessor or the trusted
 `metadata.codex_prompt_cache_v1` predecessor. The codex predecessor must be
-in that same session. When `predecessor.ordinal` is present, it must match
-the predecessor attempt. A codex account hash is taken from the attempt
-entry whose call id or ordinal matches this attempt. A sibling entry is not
-borrowed. A null account is not a match and is not by itself a scope break.
-Projection of predecessor ids, gap, end time, and counters requires that
-match to be true. A known predecessor that does not match is `unknown`, not
-`new`, and is not replaced by session order. `history_kind` `new` and phase
-`cold` apply when `comparison.reason` is `first_request`, when trusted
-`classification.session_relation` is `new_session`, or when this dispatch is
-the earliest non-null dispatch for that session and environment. A missing
-lookbehind predecessor is `unknown`, not `new`, unless that relation says
-`new_session` or `idle_gap`. `history_kind` `idle` and phase `cold` apply
-for `idle_gap` or when the gap is greater than `comparison_gap_seconds`.
-Phase `warm` and `history_kind` `continuing` apply when the gap is in
-`[0, comparison_gap_seconds]` and the route did not switch. A provider,
-model, endpoint, or two differing non-null accounts make phase `unknown`,
-`history_kind` `unknown`, and `scope_break` true. `identity_unavailable`
-forces phase and history `unknown` and `scope_break` false. An unmatched
-explicit link is rejected before a producer `phase` is trusted. Otherwise a
-producer `phase` still wins over the computed phase. `first_followup` is
-true only for the first warm send after a cold or compaction send. The
-boundary and the session lag use one order: dispatch time, attempt ordinal,
-row id, then attempt id. A non-send does not move that boundary.
-`post_compaction` is false.
+in that same session. `predecessor.ordinal` must match an attributable
+predecessor ordinal. A missing ordinal is not a match. A codex account hash
+comes from the attempts entry whose key matches this attempt's ordinal, or
+from the only attempt when this attempt has no ordinal and the map has one
+entry. A shared `litellm_call_id` does not select a sibling. A sibling hash
+or count is not borrowed. A null account is not a match and is not by itself
+a scope break. Projection of predecessor ids, gap, end time, and counters
+requires that match to be true. A known predecessor that does not match is
+`unknown`, not `new`, and is not replaced by session order. `history_kind`
+`new` and phase `cold` apply when `comparison.reason` is `first_request`,
+when trusted `classification.session_relation` is `new_session`, or when
+this dispatch is the earliest non-null dispatch for that session and
+environment. `history_kind` `idle` and phase `cold` apply for trusted
+`idle_gap`, including when an explicit predecessor is outside the
+lookbehind, or when the gap is greater than `comparison_gap_seconds`.
+Those two relations are kept before an unresolved link is called `unknown`.
+A missing lookbehind predecessor is otherwise `unknown`, not `new`. Phase
+`warm` and `history_kind` `continuing` apply when the gap is in
+`[0, comparison_gap_seconds]`, the route did not switch, and either there
+is no explicit predecessor link or that link is a trusted same-scope
+projection. A historical estimate with no explicit predecessor id may stay
+on that weaker path and still does not copy predecessor fields. A found
+predecessor with no trusted account does not become warm or
+`first_followup`. A provider, model, endpoint, or two differing non-null
+accounts make phase `unknown`, `history_kind` `unknown`, and `scope_break`
+true. `identity_unavailable` forces phase and history `unknown` and
+`scope_break` false. An explicit link that is missing or not trusted is
+rejected before a producer `phase` is trusted. Otherwise a producer `phase`
+still wins over the computed phase. `first_followup` is true only for the
+first warm send after a cold or compaction send. The boundary and the
+session lag use one order: dispatch time, attempt ordinal, row id, then
+attempt id. A non-send does not move that boundary. `post_compaction` is
+false.
 
-Dedup keeps each dispatched attempt. The key includes provider, model,
-endpoint, and account scope, then `attempt_id` when present. Otherwise it is
-`logical_call_id`, `attempt_ordinal`, and `dispatch_kind` when the logical
-call and ordinal are both present. It falls back to `litellm_call_id`, then
-the row id. The same attempt id does not collapse across a different
-provider, model, endpoint, or account. A null account does not match another
-null account; the row id keeps those copies apart, while the window and
-lookbehind copies of one row still collapse. Rows are not collapsed on
-`logical_call_id` alone. `mirrored_observation` true is dropped. `retry` and
-`fallback` stay their own `attempt_class` and stay outside the ordinary
-baseline. `--attempt-id` matches `attempt_id`. It matches `litellm_call_id`
-or the row id only when the attempt has no `attempt_id`.
+Dedup keeps each dispatched attempt. The key includes the resolved
+provider, model, and endpoint, the account scope, and the session, then
+`attempt_id` when present. Otherwise it is `logical_call_id`,
+`attempt_ordinal`, and `dispatch_kind` when the logical call and ordinal
+are both present. It falls back to `litellm_call_id`, then the row id. The
+same attempt id does not collapse across a different provider, model,
+endpoint, account, or session. A null session does not match another null
+session; the row id keeps those copies apart, while the window and
+lookbehind copies of one row still collapse. A null account is handled the
+same way. Rows are not collapsed on `logical_call_id` alone.
+`mirrored_observation` true is dropped. `retry` and `fallback` stay their
+own `attempt_class` and stay outside the ordinary baseline. `--attempt-id`
+matches `attempt_id`. It matches `litellm_call_id` or the row id only when
+the attempt has no `attempt_id`.
 
 `prefix_change_measured` counts measured rows whose comparison availability
 is `available`, including unchanged prefixes. `unexplained_prefix_changes`
@@ -703,10 +722,13 @@ It is not an extra send. `groups` and `details` are still limited. A null
 `start_time` inside the `created_at` window is a gap
 count only: `{"kind":"null_start_time","count":N}`. An explicit null or
 invalid `started_at` on a scanned row is
-`{"kind":"unobservable_dispatch","count":N}`. A missing clock key on a
-historical row still uses the row time. Gap objects do not carry call or
-session identifiers. The count respects `environment` and `session_id`.
-Other filters do not attach identifiers from rows outside the filter.
+`{"kind":"unobservable_dispatch","count":N}`. A sealed `unsent` or
+`reservation` row whose clocks are null stays `unsent` when its row
+`start_time` is inside the window, and that null clock is not a gap. A
+missing clock key on a historical row still uses the row time. Gap objects
+do not carry call or session identifiers. The count respects `environment`
+and `session_id`. Other filters do not attach identifiers from rows outside
+the filter.
 
 Details appear only when requested, include misses only, and stay within
 `limit`. They are privacy-safe and omit raw content. A detail may carry
@@ -730,12 +752,14 @@ separately. The digest has no session id, prompt, or credential. Match the
 emitted value. Another JSON encoder is not the same digest.
 
 `incomplete` is `terminal_outcome` `incomplete`, including when `end_time`
-is set, or a known dispatch whose own completion time is null. `unconfirmed`
-is a null completion without a call type, attempt id, dispatch kind, terminal
-outcome, cache status, or producer object. Neither is a counted send or a
-predecessor. `failed` is `terminal_outcome` `failed`, `cancelled`, or
-`error`, or `empty_completion_failure`. A missing `end_time` alone is not a
-failure. `proxy`, `timing_only`, and `non_generation` are classified before
+is set, or a known dispatch whose own completion time is null. An explicit
+null `completed_at` stays null and does not borrow the row `end_time`, so
+that attempt is not a measured send. `unconfirmed` is a null completion
+without a call type, attempt id, dispatch kind, terminal outcome, cache
+status, or producer object. Neither is a counted send or a predecessor.
+`failed` is `terminal_outcome` `failed`, `cancelled`, or `error`, or
+`empty_completion_failure`. A missing `end_time` alone is not a failure.
+`proxy`, `timing_only`, and `non_generation` are classified before
 `retry` and `fallback`. Non-generation includes `embedding`, `aembedding`,
 `arerank`, and the other async non-generation call types. Counted sends are
 `sent`, `retry`, `fallback`, and `failed` with a verifiable dispatch time.
