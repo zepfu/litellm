@@ -1360,6 +1360,18 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["input"] = input
             self.model_call_details["api_key"] = api_key
             self.model_call_details["original_response"] = original_response
+            # OpenAI-like post_call replaces this dict after the send stamp.
+            previous_args = self.model_call_details.get("additional_args")
+            if (
+                isinstance(additional_args, dict)
+                and isinstance(previous_args, dict)
+                and isinstance(previous_args.get("pc16_provider_send"), dict)
+                and "pc16_provider_send" not in additional_args
+            ):
+                additional_args = {
+                    **additional_args,
+                    "pc16_provider_send": previous_args["pc16_provider_send"],
+                }
             self.model_call_details["additional_args"] = additional_args
             self.model_call_details["log_event_type"] = "post_api_call"
 

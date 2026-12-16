@@ -22,9 +22,7 @@ Each actual upstream send records `logical_call_id`, `attempt_id`, `attempt_ordi
 
 The comparison reads bounded fingerprints taken from the prepared httpx body at the provider send. `complete_input_dict` stays the pre-call logging envelope and is not that send. `proxy_server_request.body` is ingress. A client `outbound_watermark` or `watermark_input_audit` is not a send. Without the server send receipt the comparison reason is `final_wire_unavailable`. `prompt_cache_retention` on the posted body is part of the retention digest.
 
-The Codex Nous chat-completions adapter calls `litellm.acompletion` and never
-builds a prepared HTTP request, so that route has no post-serialization hook
-and does not record a final-wire provider-send receipt.
+Nous direct and OpenAI-like aliases get the receipt from the httpx request HTTPHandler built, immediately before send. The adapter itself still does not stamp pre-acompletion kwargs. Direct OpenAI SDK transport is outside this hook.
 
 Codex traffic whose upstream is xAI or `grok-build` is `resolved_provider=xai`. Nous is `nous` only when the upstream send says so, not because an alias contains Nous. Solar Mini under a compatibility adapter keeps that actual upstream name.
 

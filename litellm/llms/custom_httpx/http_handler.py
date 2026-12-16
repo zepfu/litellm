@@ -117,6 +117,18 @@ def _prepare_request_data_and_content(
     return request_data, request_content
 
 
+def _note_pc16_prepared_post(logging_obj: Any, prepared_request: httpx.Request) -> None:
+    """Stamp the built POST body. GET, PUT, PATCH, and DELETE do not call this."""
+
+    if logging_obj is None:
+        return
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        note_pc16_provider_send,
+    )
+
+    note_pc16_provider_send(logging_obj, prepared_request)
+
+
 def _retain_async_client_until_response_close(
     response: httpx.Response,
     client: httpx.AsyncClient,
@@ -498,6 +510,7 @@ class AsyncHTTPHandler:
                 send_kwargs["follow_redirects"] = follow_redirects
             if validate_request_fn is not None:
                 validate_request_fn(req)
+            _note_pc16_prepared_post(logging_obj, req)
             response = await self.client.send(req, **send_kwargs)
             response.raise_for_status()
             return response
@@ -517,6 +530,7 @@ class AsyncHTTPHandler:
                     stream=stream,
                     follow_redirects=follow_redirects,
                     validate_request_fn=validate_request_fn,
+                    logging_obj=logging_obj,
                 )
             except BaseException:
                 await new_client.aclose()
@@ -756,6 +770,7 @@ class AsyncHTTPHandler:
         content: Any = None,
         follow_redirects: Optional[bool] = None,
         validate_request_fn: Optional[Callable[[httpx.Request], None]] = None,
+        logging_obj: Optional[LiteLLMLoggingObject] = None,
     ):
         """
         Making POST request for a single connection client.
@@ -773,6 +788,7 @@ class AsyncHTTPHandler:
             send_kwargs["follow_redirects"] = follow_redirects
         if validate_request_fn is not None:
             validate_request_fn(req)
+        _note_pc16_prepared_post(logging_obj, req)
         response = await client.send(req, **send_kwargs)
         response.raise_for_status()
         return response
@@ -1103,6 +1119,7 @@ class HTTPHandler:
                 send_kwargs["follow_redirects"] = follow_redirects
             if validate_request_fn is not None:
                 validate_request_fn(req)
+            _note_pc16_prepared_post(logging_obj, req)
             response = self.client.send(req, **send_kwargs)
             response.raise_for_status()
             return response
