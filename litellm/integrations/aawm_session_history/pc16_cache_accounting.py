@@ -928,15 +928,33 @@ def _recorded_exception_was_cancelled(value: Any) -> bool:
     return _cancelled_dispatch(value)
 
 
+def _server_error_message(value: Any) -> str:
+    """error.message when error is a dict. Not choice text or a payload dump."""
+
+    if isinstance(value, dict):
+        error = value.get("error")
+    else:
+        error = getattr(value, "error", None)
+    if not isinstance(error, dict):
+        return ""
+    message = error.get("message")
+    return message if isinstance(message, str) else ""
+
+
 def _exception_was_not_dispatched(value: Any) -> bool:
     """Server exception fact. A caller string or metadata flag is not one."""
 
-    if value is None or isinstance(value, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+    if value is None or isinstance(value, (str, bytes, bytearray, list, tuple, int, float, bool)):
         return False
-    if getattr(value, "attempted_provider_call", None) is False:
+    if not isinstance(value, dict) and getattr(value, "attempted_provider_call", None) is False:
         return True
-    text = f"{type(value).__name__} {getattr(value, 'message', '')} {value}".lower()
-    return "pre_send_aborted" in text or "pre-send aborted" in text
+    # Dict responses and other payloads are not stringified. Exception text stays.
+    if isinstance(value, BaseException):
+        text = f"{type(value).__name__} {getattr(value, 'message', '')} {value} {_server_error_message(value)}"
+    else:
+        text = _server_error_message(value)
+    lowered = text.lower()
+    return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
 
 
 def _standard_status_is_incomplete(standard: Mapping[str, Any]) -> bool:

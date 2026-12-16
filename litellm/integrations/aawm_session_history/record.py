@@ -3059,8 +3059,26 @@ def _pc16_status_text(value: Any) -> str:
     return " ".join(parts)
 
 
+def _pc16_structured_error_message(value: Any) -> str:
+    """error.message when error is a dict. Choice text and payload dumps are not status."""
+
+    if isinstance(value, dict):
+        error = value.get("error")
+    else:
+        error = getattr(value, "error", None)
+    if not isinstance(error, dict):
+        return ""
+    message = error.get("message")
+    return message if isinstance(message, str) else ""
+
+
 def _pc16_text_marks_unsent(value: Any) -> bool:
-    lowered = _pc16_status_text(value).lower()
+    lowered = " ".join(
+        (
+            _pc16_status_text(value),
+            _pc16_structured_error_message(value),
+        )
+    ).lower()
     return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
 
 
@@ -3194,6 +3212,14 @@ def _pc16_failure_generation_record(
     if unsent:
         build_kwargs = _pc16_kwargs_for_unsent_failure(kwargs)
         build_result = {}
+        # Outcome reads the server error message, not the stale usage payload.
+        if (
+            build_kwargs.get("exception") is None
+            and build_kwargs.get("original_exception") is None
+        ):
+            message = _pc16_structured_error_message(response_obj)
+            if message and _pc16_text_marks_unsent(message):
+                build_kwargs["exception"] = {"error": {"message": message}}
     elif (
         kwargs.get("exception") is None
         and kwargs.get("original_exception") is None
@@ -3388,6 +3414,7 @@ def _install_record_functions() -> None:
         "_pc16_failure_outcome",
         "_pc16_metadata_from_kwargs",
         "_pc16_status_text",
+        "_pc16_structured_error_message",
         "_pc16_text_marks_unsent",
         "_pc16_callback_has_native_usage",
         "_pc16_failure_is_unsent",
