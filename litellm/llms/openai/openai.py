@@ -506,14 +506,23 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         - call chat.completions.create.with_raw_response when litellm.return_response_headers is True
         - call chat.completions.create by default
         """
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            bind_pc16_openai_send_logging,
+            reset_pc16_openai_send_logging,
+        )
+
         start_time = time.time()
         raw_response = None
+        send_token = bind_pc16_openai_send_logging(logging_obj)
         try:
-            raw_response = (
-                await openai_aclient.chat.completions.with_raw_response.create(
-                    **data, timeout=timeout
+            try:
+                raw_response = (
+                    await openai_aclient.chat.completions.with_raw_response.create(
+                        **data, timeout=timeout
+                    )
                 )
-            )
+            finally:
+                reset_pc16_openai_send_logging(send_token)
             end_time = time.time()
 
             if hasattr(raw_response, "headers"):
@@ -568,11 +577,20 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         - call chat.completions.create.with_raw_response when litellm.return_response_headers is True
         - call chat.completions.create by default
         """
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            bind_pc16_openai_send_logging,
+            reset_pc16_openai_send_logging,
+        )
+
         raw_response = None
+        send_token = bind_pc16_openai_send_logging(logging_obj)
         try:
-            raw_response = openai_client.chat.completions.with_raw_response.create(
-                **data, timeout=timeout
-            )
+            try:
+                raw_response = openai_client.chat.completions.with_raw_response.create(
+                    **data, timeout=timeout
+                )
+            finally:
+                reset_pc16_openai_send_logging(send_token)
 
             if hasattr(raw_response, "headers"):
                 headers = dict(raw_response.headers)

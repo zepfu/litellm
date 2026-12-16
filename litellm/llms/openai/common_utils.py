@@ -224,6 +224,13 @@ class BaseOpenAILLM:
         # Get unified SSL configuration
         ssl_config = get_ssl_configuration()
 
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            note_pc16_openai_sdk_request,
+        )
+
+        async def _pc16_request_hook(request: httpx.Request) -> None:
+            note_pc16_openai_sdk_request(request)
+
         return httpx.AsyncClient(
             verify=ssl_config,
             transport=AsyncHTTPHandler._create_async_transport(
@@ -234,6 +241,7 @@ class BaseOpenAILLM:
                 shared_session=shared_session,
             ),
             follow_redirects=True,
+            event_hooks={"request": [_pc16_request_hook]},
         )
 
     @staticmethod
@@ -249,9 +257,17 @@ class BaseOpenAILLM:
         # Get unified SSL configuration
         ssl_config = get_ssl_configuration()
 
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            note_pc16_openai_sdk_request,
+        )
+
+        def _pc16_request_hook(request: httpx.Request) -> None:
+            note_pc16_openai_sdk_request(request)
+
         return httpx.Client(
             verify=ssl_config,
             follow_redirects=True,
+            event_hooks={"request": [_pc16_request_hook]},
         )
 
 
