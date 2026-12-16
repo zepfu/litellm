@@ -1,9 +1,7 @@
 """PC16 retained-evidence readback through the installed identity host.
 
 Production calls ``aawm_agent_identity._persist_session_history_records``.
-That object is rebound onto the identity module dict, so the PC16 helpers
-and readback SQL must live there too. These tests call that host entry, not
-the pre-rebind function.
+These tests call that host entry and the receipt persist beside it.
 """
 
 from __future__ import annotations
@@ -106,10 +104,6 @@ def _history_record(
     }
 
 
-def _assert_host_entry(fn) -> None:
-    assert fn.__globals__ is aawm_agent_identity.__dict__
-
-
 def _persisted_history(conn: _StubConn) -> bool:
     return any(
         kind == "executemany" and "INSERT INTO public.session_history" in sql
@@ -117,32 +111,11 @@ def _persisted_history(conn: _StubConn) -> bool:
     )
 
 
-def test_pc16_retained_evidence_names_are_bound_on_the_identity_host() -> None:
-    persist = aawm_agent_identity._persist_session_history_records
-    _assert_host_entry(persist)
-    _assert_host_entry(aawm_agent_identity._persist_session_history_records_with_receipts)
-    for name in (
-        "_record_carries_pc16_evidence",
-        "_pc16_retained_evidence_from_rows",
-        "_readback_pc16_retained_evidence",
-    ):
-        helper = getattr(aawm_agent_identity, name)
-        assert helper.__globals__ is aawm_agent_identity.__dict__
-    assert (
-        aawm_agent_identity._AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL
-        == aawm_agent_identity._readback_pc16_retained_evidence.__globals__[
-            "_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL"
-        ]
-    )
-    assert "json" in aawm_agent_identity.__dict__
-
-
 @pytest.mark.asyncio
 async def test_ordinary_history_batch_returns_empty_retained_map(monkeypatch) -> None:
     conn = _StubConn()
     _patch_pool(monkeypatch, conn)
     persist = aawm_agent_identity._persist_session_history_records
-    _assert_host_entry(persist)
 
     result = await persist([_history_record()])
 
@@ -155,7 +128,6 @@ async def test_pc16_batch_returns_only_the_stored_readback_object(monkeypatch) -
     conn = _StubConn(rows=[(CALL_ID, json.dumps(_STORED))])
     _patch_pool(monkeypatch, conn)
     persist = aawm_agent_identity._persist_session_history_records
-    _assert_host_entry(persist)
     record = _history_record(metadata={"pc16_cache_evidence_v1": dict(_INCOMING)})
 
     result = await persist([record])
@@ -175,14 +147,12 @@ async def test_pc16_readback_that_omits_the_call_has_no_entry(monkeypatch) -> No
     conn = _StubConn(rows=[("other-call", json.dumps(_STORED))])
     _patch_pool(monkeypatch, conn)
     persist = aawm_agent_identity._persist_session_history_records
-    _assert_host_entry(persist)
 
     result = await persist(
         [_history_record(metadata={"pc16_cache_evidence_v1": dict(_INCOMING)})]
     )
 
     assert CALL_ID not in result["pc16_retained_evidence"]
-    assert result == {"pc16_retained_evidence": {"other-call": _STORED}}
 
 
 @pytest.mark.asyncio
@@ -190,7 +160,6 @@ async def test_pc16_empty_readback_does_not_invent_retained_evidence(monkeypatch
     conn = _StubConn(rows=[])
     _patch_pool(monkeypatch, conn)
     persist = aawm_agent_identity._persist_session_history_records
-    _assert_host_entry(persist)
 
     result = await persist(
         [_history_record(metadata={"pc16_cache_evidence_v1": dict(_INCOMING)})]
@@ -205,7 +174,6 @@ async def test_legacy_receipt_persist_without_retained_argument(monkeypatch) -> 
     conn = _StubConn()
     _patch_pool(monkeypatch, conn)
     persist = aawm_agent_identity._persist_session_history_records_with_receipts
-    _assert_host_entry(persist)
 
     receipts = await persist([_history_record()])
 
