@@ -59,9 +59,14 @@ def _kwargs(
     model="gpt-6-luna",
     account=_ACCOUNT,
     workload=None,
+    is_ordinary=False,
     compaction=False,
     retries=None,
     alias=None,
+    start_time=None,
+    end_time=None,
+    proxy_body=None,
+    metadata_principal=None,
 ):
     metadata = {
         "session_id": session,
@@ -70,10 +75,15 @@ def _kwargs(
     }
     if workload is not None:
         metadata["workload_type"] = workload
+    if is_ordinary is True:
+        metadata["is_ordinary"] = True
     if compaction:
         metadata["compaction"] = True
     if alias is not None:
         metadata["requested_model_alias"] = alias
+    if metadata_principal is not None:
+        metadata["api_key_hash"] = metadata_principal
+        metadata["user_api_key_hash"] = metadata_principal
     kwargs = {
         "litellm_call_id": attempt_id,
         "custom_llm_provider": provider,
@@ -83,10 +93,16 @@ def _kwargs(
         "litellm_params": {"metadata": metadata},
         "standard_logging_object": {"metadata": {}, "request_tags": []},
     }
+    if start_time is not None:
+        kwargs["start_time"] = start_time
+    if end_time is not None:
+        kwargs["end_time"] = end_time
     if messages is not None:
         kwargs["messages"] = messages
     if retries is not None:
         metadata["attempted_retries"] = retries
+    if proxy_body is not None:
+        kwargs["litellm_params"]["proxy_server_request"] = {"body": proxy_body, "headers": {}}
     additional = {}
     if body is not None:
         additional["complete_input_dict"] = body
@@ -119,8 +135,22 @@ def _message(text):
     return {"role": "user", "content": text}
 
 
-def _accept(metadata, end_time=1_000.0):
-    record_pc16_durable_acceptance([{"metadata": metadata, "end_time": end_time}])
+def _accept(metadata, end_time=1_000.0, start_time=None):
+    record = {"metadata": metadata, "end_time": end_time}
+    if start_time is not None:
+        record["start_time"] = start_time
+    record_pc16_durable_acceptance([record])
+
+
+def _flush_ok(monkeypatch: pytest.MonkeyPatch, records):
+    async def _ok(_records):
+        return None
+
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_session_history.writer._get_persist_session_history_records",
+        lambda: _ok,
+    )
+    assert _flush_session_history_batch(records) is True
 
 
 def test_attach_persists_native_cache_counts_on_the_evidence_object():
@@ -291,6 +321,7 @@ def test_missing_principal_is_identity_unavailable_even_with_a_client_header():
     _metadata, evidence = _attach(
         "no-principal",
         principal=None,
+        metadata_principal="cd" * 32,
         headers={
             "x-principal": "forged",
             "x-litellm-user-api-key-hash": "forged-hash",
@@ -302,10 +333,13 @@ def test_missing_principal_is_identity_unavailable_even_with_a_client_header():
     assert evidence["comparison"]["reason"] == "identity_unavailable"
     assert evidence["comparison"]["append_only"] is None
     assert "bounded_attempt" not in evidence
-    assert "forged" not in json.dumps(evidence)
+    rendered = json.dumps(evidence)
+    assert "forged" not in rendered
+    assert "cd" * 32 not in rendered
 
 
 def test_missing_final_wire_does_not_match_inbound_text():
+    ingress = [_message("m0"), _message("m1"), _message("m2")]
     first_metadata, _first = _attach(
         "final-wire",
         body=_body([_message("m0"), _message("m1")]),
@@ -313,12 +347,14 @@ def test_missing_final_wire_does_not_match_inbound_text():
     _accept(first_metadata)
     _metadata, inbound_only = _attach(
         "inbound-only",
-        messages=[_message("m0"), _message("m1"), _message("m2")],
+        messages=ingress,
         body=None,
+        proxy_body=_body(ingress),
     )
     assert inbound_only["comparison"]["reason"] == "final_wire_unavailable"
     assert inbound_only["comparison"]["append_only"] is None
     assert inbound_only["comparison"]["predecessor_attempt_id"] is None
+    assert inbound_only["comparison"]["append_only"] is not True
     assert "bounded_attempt" not in inbound_only
 
     _empty_metadata, empty_lists = _attach(
@@ -345,7 +381,24 @@ def test_validation_header_one_versus_absence_and_alias_does_not_override_provid
         body=_body([_message("m0")]),
     )
     assert plain["classification"]["validation_marker"] == "absent"
-    assert plain["classification"]["workload"] == "ordinary"
+    assert plain["classification"]["workload"] == "unknown"
+    assert plain["classification"]["workload_source"] == "absent"
+
+    _launched_metadata, launched = _attach(
+        "launched-ordinary",
+        workload="ordinary",
+        body=_body([_message("m0")]),
+    )
+    assert launched["classification"]["workload"] == "ordinary"
+    assert launched["classification"]["workload_source"] == "trusted_launch"
+
+    _flagged_metadata, flagged = _attach(
+        "flagged-ordinary",
+        is_ordinary=True,
+        body=_body([_message("m0")]),
+    )
+    assert flagged["classification"]["workload"] == "ordinary"
+    assert flagged["classification"]["workload_source"] == "ingress"
 
     _other_metadata, other = _attach(
         "not-validation",
@@ -365,7 +418,7 @@ def test_validation_header_one_versus_absence_and_alias_does_not_override_provid
     )
     assert nous["resolved_provider"] == "nous"
     assert nous["classification"]["resolved_provider"] == "nous"
-    assert nous["classification"]["workload"] == "ordinary"
+    assert nous["classification"]["workload"] == "unknown"
     assert nous["alias"] == "sota-nous"
 
     _xai_metadata, xai = _attach(
@@ -429,3 +482,182 @@ def test_diagnostic_failure_does_not_raise(monkeypatch: pytest.MonkeyPatch):
     assert evidence["comparison"]["reason"] == "diagnostic_failure"
     assert evidence["classification"]["workload"] == "unknown"
     assert "bounded_attempt" not in evidence
+
+
+def test_identical_ingress_and_outbound_are_not_a_false_change():
+    messages = [_message("m0"), _message("m1")]
+    first_metadata, _first = _attach(
+        "same-body-1",
+        messages=messages,
+        body=_body(messages),
+    )
+    _accept(first_metadata, start_time=10, end_time=20)
+    matched_metadata, matched = _attach(
+        "same-body-2",
+        messages=messages,
+        body=_body(messages),
+        start_time=30,
+        end_time=40,
+    )
+    assert matched["comparison"]["availability"] == "available"
+    assert matched["comparison"]["ingress_outbound"]["relation"] == "identical"
+    assert matched["comparison"]["ingress_outbound"]["first_changed_position"] is None
+    assert matched["comparison"]["fields"]["tools"] == "equal"
+    assert matched["comparison"]["fields"]["cache_key"] == "equal"
+    assert matched["bounded_attempt"]["cache_key_digest"]
+    assert matched["classification"]["first_followup"] is True
+    rendered = json.dumps(matched)
+    assert "pc16-cache-key" not in rendered
+    assert _RAW not in rendered
+    _accept(matched_metadata, start_time=30, end_time=40)
+
+    changed_messages = [_message("m0"), _message("mutated")]
+    _changed_metadata, changed = _attach(
+        "same-body-3",
+        messages=changed_messages,
+        body=_body(messages),
+        start_time=50,
+        end_time=60,
+    )
+    assert changed["comparison"]["ingress_outbound"]["relation"] == "changed"
+    assert changed["classification"]["first_followup"] is False
+
+
+def test_fingerprint_over_the_bound_is_unavailable_on_the_wire():
+    messages = [_message(f"bound-message-{index}-secret") for index in range(41)]
+    _metadata, evidence = _attach(
+        "over-bound",
+        messages=messages,
+        body=_body(messages),
+    )
+    assert evidence["comparison"]["availability"] == "unavailable"
+    assert evidence["comparison"]["reason"] == "comparison_exceeded_bound"
+    assert evidence["comparison"]["append_only"] is None
+    rendered = json.dumps(evidence)
+    assert "bound-message-40-secret" not in rendered
+    assert "pc16-cache-key" not in rendered
+
+
+def test_caller_supplied_evidence_is_discarded_even_when_attach_raises(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    metadata, kwargs = _kwargs("caller-evidence", body=_body([_message("m0")]))
+    metadata["pc16_cache_evidence_v1"] = {
+        "comparison": {"append_only": True, "reason": "forged-caller"},
+        "classification": {"workload": "subagent"},
+        "marker": "CALLER-SECRET-EVIDENCE",
+    }
+    metadata["pc16_comparison"] = {"append_only": True, "marker": "CALLER-COMPARISON"}
+    metadata["pc16_classification"] = {"workload": "synthetic", "marker": "CALLER-CLASSIFICATION"}
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="alpha",
+    )
+    rendered = json.dumps(metadata)
+    assert "CALLER-SECRET-EVIDENCE" not in rendered
+    assert "CALLER-COMPARISON" not in rendered
+    assert "CALLER-CLASSIFICATION" not in rendered
+    assert "forged-caller" not in rendered
+    assert evidence is metadata["pc16_cache_evidence_v1"]
+    assert evidence["comparison"]["append_only"] is None
+    assert evidence["classification"]["workload"] != "subagent"
+
+    def _boom(**_kwargs):
+        raise RuntimeError("later step failed")
+
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_session_history.pc16_cache_accounting.build_pc16_attempt_evidence",
+        _boom,
+    )
+    failed_metadata, failed_kwargs = _kwargs("caller-evidence-raise", body=_body([_message("m0")]))
+    failed_metadata["pc16_cache_evidence_v1"] = {"marker": "CALLER-SECRET-EVIDENCE"}
+    failed_metadata["pc16_classification"] = {"workload": "synthetic", "marker": "CALLER-CLASSIFICATION"}
+    failed = attach_pc16_generation_evidence(
+        metadata=failed_metadata,
+        kwargs=failed_kwargs,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="alpha",
+    )
+    failed_rendered = json.dumps(failed_metadata)
+    assert "CALLER-SECRET-EVIDENCE" not in failed_rendered
+    assert "CALLER-CLASSIFICATION" not in failed_rendered
+    assert failed["comparison"]["reason"] == "diagnostic_failure"
+    assert failed["classification"]["workload"] == "unknown"
+    assert failed_metadata["pc16_cache_evidence_v1"] is failed
+
+
+def test_out_of_order_flush_does_not_replace_a_newer_predecessor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    newer_metadata, newer = _attach(
+        "newer-dispatch",
+        messages=[_message("m0")],
+        body=_body([_message("m0"), _message("newer")]),
+        start_time=50,
+        end_time=60,
+    )
+    older_metadata, older = _attach(
+        "older-dispatch",
+        messages=[_message("m0")],
+        body=_body([_message("m0"), _message("older")]),
+        start_time=10,
+        end_time=80,
+    )
+    _flush_ok(
+        monkeypatch,
+        [{"metadata": newer_metadata, "start_time": 50, "end_time": 60}],
+    )
+    _flush_ok(
+        monkeypatch,
+        [{"metadata": older_metadata, "start_time": 10, "end_time": 80}],
+    )
+    _follow_metadata, follow = _attach(
+        "after-out-of-order",
+        body=_body([_message("m0"), _message("newer"), _message("tail")]),
+        start_time=90,
+        end_time=100,
+    )
+    assert follow["comparison"]["predecessor_attempt_id"] == newer["attempt_id"]
+    assert follow["comparison"]["predecessor_attempt_id"] != older["attempt_id"]
+    assert follow["comparison"]["append_only"] is True
+
+
+def test_scope_switch_is_not_bridged(monkeypatch: pytest.MonkeyPatch):
+    original_metadata, original = _attach(
+        "route-a",
+        model="gpt-6-luna",
+        body=_body([_message("m0"), _message("m1")]),
+        start_time=10,
+        end_time=20,
+    )
+    switched_metadata, _switched = _attach(
+        "route-b",
+        model="gpt-6-terra",
+        body=_body([_message("other")]),
+        start_time=30,
+        end_time=40,
+    )
+    _flush_ok(
+        monkeypatch,
+        [{"metadata": original_metadata, "start_time": 10, "end_time": 20}],
+    )
+    _flush_ok(
+        monkeypatch,
+        [{"metadata": switched_metadata, "start_time": 30, "end_time": 40}],
+    )
+    _returned_metadata, returned = _attach(
+        "route-a-again",
+        model="gpt-6-luna",
+        body=_body([_message("m0"), _message("m1"), _message("m2")]),
+        start_time=50,
+        end_time=60,
+    )
+    assert returned["comparison"]["availability"] == "unavailable"
+    assert returned["comparison"]["reason"] == "scope_mismatch"
+    assert returned["comparison"]["append_only"] is None
+    assert returned["comparison"]["predecessor_attempt_id"] is None
+    assert returned["comparison"]["predecessor_attempt_id"] != original["attempt_id"]

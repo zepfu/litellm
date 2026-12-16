@@ -21,6 +21,11 @@ _DIGEST_DOMAIN = "aawm-pc16-cache-comparison-v1"
 _KEY_DOMAIN = b"aawm-pc16-cache-comparison-v1"
 _HEX_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _TEN_MINUTE_CONVENTION_SECONDS = 600
+# Ingress and outbound digests of the same field share this domain so identical
+# bodies compare equal. A longer fingerprint is not a prefix match.
+_WIRE_BODY_SCOPE = "wire-body"
+_FINGERPRINT_RETAINED_BOUND = 40
+_COMPARISON_EXCEEDED_BOUND = "comparison_exceeded_bound"
 
 # provider_account_hash is an unkeyed SHA-256 of the selected credential, not
 # an HMAC under a proxy secret. Fall back to the deployment salt or master key
@@ -43,13 +48,21 @@ _REJECTED_DISPATCH_KINDS = frozenset(
     }
 )
 
-_SCOPE_FIELDS = (
+_SESSION_FIELDS = (
     "principal_digest",
     "environment",
     "session_digest",
+)
+_ROUTE_FIELDS = (
     "provider",
     "model",
     "account_scope_digest",
+)
+_SCOPE_FIELDS = _SESSION_FIELDS + _ROUTE_FIELDS
+_FINGERPRINT_LIST_KEYS = (
+    "message_fingerprint",
+    "ingress_fingerprint",
+    "outbound_fingerprint",
 )
 
 _FIELD_SOURCES = (
@@ -73,9 +86,12 @@ _SECRET_KEY = re.compile(
 _hmac_key_cache: bytes | None = None
 _hmac_key_pid: int | None = None
 _registry_lock = threading.Lock()
-# In-process only. A restart leaves this empty, which is missing_baseline,
-# not a match. Record builds do not write it.
-_PREDECESSOR_REGISTRY: dict[tuple[str, ...], dict[str, Any]] = {}
+_registry_seq = 0
+# In-process only. Keyed by principal, environment, and session — not by
+# route — so a scope switch stays visible when the old route returns.
+# A restart leaves this empty, which is missing_baseline, not a match.
+# Record builds do not write it.
+_PREDECESSOR_REGISTRY: dict[tuple[str, ...], list[dict[str, Any]]] = {}
 
 
 def _deployment_secret() -> bytes | None:
@@ -255,6 +271,10 @@ def _fingerprint(
     return [] if required else None
 
 
+def _fingerprint_over_bound(value: Any) -> bool:
+    return isinstance(value, list) and len(value) > _FINGERPRINT_RETAINED_BOUND
+
+
 def bound_pc16_request(parts: dict) -> dict:
     """Copy non-secret attempt fields and digest raw strings before storage."""
 
@@ -263,6 +283,26 @@ def bound_pc16_request(parts: dict) -> dict:
     attempt_id = parts.get("attempt_id")
     if attempt_id is not None and not isinstance(attempt_id, str):
         attempt_id = str(attempt_id)
+    message_fingerprint = _fingerprint(
+        parts,
+        scope="message",
+        keys=("messages", "message_fingerprint"),
+        required=True,
+    )
+    # Same private domain for both sides. Different domains made identical
+    # bodies look changed.
+    ingress_fingerprint = _fingerprint(
+        parts,
+        scope=_WIRE_BODY_SCOPE,
+        keys=("ingress_fingerprint", "ingress"),
+        required=False,
+    )
+    outbound_fingerprint = _fingerprint(
+        parts,
+        scope=_WIRE_BODY_SCOPE,
+        keys=("outbound_fingerprint", "outbound"),
+        required=False,
+    )
     bounded = {
         "attempt_id": attempt_id,
         "accepted": _as_bool(parts.get("accepted")),
@@ -325,27 +365,17 @@ def bound_pc16_request(parts: dict) -> dict:
             digest_keys=("retention_digest",),
             raw_keys=("retention",),
         ),
-        "message_fingerprint": _fingerprint(
-            parts,
-            scope="message",
-            keys=("messages", "message_fingerprint"),
-            required=True,
-        ),
+        "message_fingerprint": message_fingerprint,
+        "started_at": _as_epoch(parts.get("started_at")),
         "completed_at": _as_epoch(parts.get("completed_at")),
         "compaction": _as_bool(parts.get("compaction")) or _plain_text(parts.get("dispatch_kind")) == "compaction",
-        "ingress_fingerprint": _fingerprint(
-            parts,
-            scope="ingress",
-            keys=("ingress_fingerprint", "ingress"),
-            required=False,
-        ),
-        "outbound_fingerprint": _fingerprint(
-            parts,
-            scope="outbound",
-            keys=("outbound_fingerprint", "outbound"),
-            required=False,
-        ),
+        "ingress_fingerprint": ingress_fingerprint,
+        "outbound_fingerprint": outbound_fingerprint,
     }
+    if any(_fingerprint_over_bound(bounded.get(key)) for key in _FINGERPRINT_LIST_KEYS):
+        bounded["fingerprint_exceeded_bound"] = True
+    if parts.get("proxy_response_cache") is True:
+        bounded["proxy_response_cache"] = True
     if "retention_expired" in parts:
         bounded["retention_expired"] = parts.get("retention_expired") is True
     return bounded
@@ -566,6 +596,14 @@ def _unavailability_reason(
     return "missing_baseline"
 
 
+def _comparison_exceeded_bound(attempt: Any) -> bool:
+    if not isinstance(attempt, dict):
+        return False
+    if attempt.get("fingerprint_exceeded_bound") is True:
+        return True
+    return any(_fingerprint_over_bound(attempt.get(key)) for key in _FINGERPRINT_LIST_KEYS)
+
+
 def build_pc16_comparison(
     *,
     current: dict,
@@ -578,7 +616,8 @@ def build_pc16_comparison(
 
     Provider-reported causes are copied through and are not observed
     differences. A gap is recorded in seconds; the ten-minute value is only
-    the comparison convention.
+    the comparison convention. A fingerprint longer than the retained bound
+    is unavailable; it is not truncated into a prefix match.
     """
 
     if diagnostic_error is not None:
@@ -588,6 +627,11 @@ def build_pc16_comparison(
         )
     if not isinstance(current, dict):
         return _unavailable("diagnostic_failure", cause=None)
+    if _comparison_exceeded_bound(current) or _comparison_exceeded_bound(predecessor):
+        return _unavailable(
+            _COMPARISON_EXCEEDED_BOUND,
+            cause=_provider_reported_cause(current),
+        )
     reason = _unavailability_reason(
         scope_ok=scope_ok,
         predecessor=predecessor,
@@ -621,14 +665,70 @@ def build_pc16_comparison(
     }
 
 
-def _registry_key(attempt: dict) -> tuple[str, ...] | None:
+def _token_key(attempt: dict, fields: tuple[str, ...]) -> tuple[str, ...] | None:
     tokens = []
-    for key in _SCOPE_FIELDS:
+    for key in fields:
         token = _scope_token(attempt, key)
         if token is None:
             return None
         tokens.append(token)
     return tuple(tokens)
+
+
+def _session_key(attempt: dict) -> tuple[str, ...] | None:
+    return _token_key(attempt, _SESSION_FIELDS)
+
+
+def _registry_key(attempt: dict) -> tuple[str, ...] | None:
+    return _token_key(attempt, _SCOPE_FIELDS)
+
+
+def _dispatch_stamp(attempt: dict) -> float | None:
+    started = _as_epoch(attempt.get("started_at"))
+    if started is not None:
+        return started
+    return _as_epoch(attempt.get("completed_at"))
+
+
+def _intervals_overlap(prior: dict, current: dict) -> bool:
+    start = _as_epoch(current.get("started_at"))
+    end = _as_epoch(current.get("completed_at"))
+    prior_start = _as_epoch(prior.get("started_at"))
+    prior_end = _as_epoch(prior.get("completed_at"))
+    if None in (start, end, prior_start, prior_end):
+        return False
+    return start < prior_end and prior_start < end
+
+
+def _dispatched_before(prior: dict, current: dict) -> bool:
+    current_stamp = _as_epoch(current.get("started_at"))
+    if current_stamp is None:
+        return True
+    prior_stamp = _dispatch_stamp(prior)
+    if prior_stamp is None:
+        return True
+    return prior_stamp < current_stamp
+
+
+def _attempt_sort_key(attempt: dict) -> tuple:
+    stamp = _dispatch_stamp(attempt)
+    seq = attempt.get("_pc16_seq")
+    seq_value = seq if isinstance(seq, int) else 0
+    return (stamp is None, stamp or 0.0, seq_value)
+
+
+def _remember_dispatch(attempt: dict, *, overlap: bool, first_followup: bool | None) -> None:
+    if not isinstance(attempt, dict):
+        return
+    attempt["_pc16_overlap"] = overlap
+    attempt["_pc16_first_followup"] = first_followup
+
+
+def _next_registry_seq() -> int:
+    global _registry_seq
+
+    _registry_seq += 1
+    return _registry_seq
 
 
 def _epoch_from_record(value: Any) -> float | None:
@@ -655,30 +755,91 @@ def _epoch_from_record(value: Any) -> float | None:
 def clear_pc16_predecessor_registry() -> None:
     """Drop in-process predecessors. Tests use this to isolate registry state."""
 
+    global _registry_seq
+
     with _registry_lock:
         _PREDECESSOR_REGISTRY.clear()
+        _registry_seq = 0
+
+
+def _older_content_count(ordered: list[dict], chosen: dict) -> int:
+    count = 0
+    for item in ordered:
+        if item.get("attempt_id") == chosen.get("attempt_id"):
+            return count + 1
+        if _is_compaction(item) or not _same_scope(item, chosen):
+            count = 0
+            continue
+        if item.get("retention_expired") is True or item.get("fingerprint_exceeded_bound") is True:
+            count = 0
+            continue
+        if item.get("proxy_response_cache") is True or not _is_content_predecessor(item):
+            continue
+        count += 1
+    return count
 
 
 def lookup_pc16_registered_predecessor(
     attempt: dict,
 ) -> tuple[dict | None, str | None]:
-    """Read a durable predecessor. Does not register the current attempt."""
+    """Read the predecessor already durable at this attempt's dispatch.
+
+    Does not register the current attempt. A newer durable attempt is kept
+    when an older one is flushed later. A scope change between this attempt
+    and an older same-route attempt is not bridged. Overlap, proxy response
+    cache hits, and incomplete terminals are not predecessors. Compaction
+    is visible here, before classification runs.
+    """
 
     if not isinstance(attempt, dict):
+        _remember_dispatch(attempt, overlap=False, first_followup=None)
         return None, None
-    key = _registry_key(attempt)
+    key = _session_key(attempt)
     if key is None:
+        _remember_dispatch(attempt, overlap=False, first_followup=None)
         return None, None
     with _registry_lock:
-        state = _PREDECESSOR_REGISTRY.get(key)
-        if not isinstance(state, dict):
-            return None, None
-        if state.get("compaction_boundary") is True:
-            return None, "compaction_boundary"
-        predecessor = state.get("predecessor")
-        if not isinstance(predecessor, dict):
-            return None, None
-        return copy.deepcopy(predecessor), None
+        stored = _PREDECESSOR_REGISTRY.get(key)
+        attempts = [copy.deepcopy(item) for item in stored] if isinstance(stored, list) else []
+    ordered = [item for item in attempts if isinstance(item, dict) and _dispatched_before(item, attempt)]
+    ordered.sort(key=_attempt_sort_key)
+    overlap = False
+    saw_expired = False
+    reason = None
+    chosen = None
+    for item in reversed(ordered):
+        if _intervals_overlap(item, attempt):
+            overlap = True
+            if not _same_scope(item, attempt):
+                reason = "scope_mismatch"
+                break
+            continue
+        if _is_compaction(item):
+            reason = "compaction_boundary"
+            break
+        if item.get("proxy_response_cache") is True or not _is_content_predecessor(item):
+            continue
+        if item.get("fingerprint_exceeded_bound") is True or _comparison_exceeded_bound(item):
+            reason = _COMPARISON_EXCEEDED_BOUND
+            break
+        if item.get("retention_expired") is True:
+            saw_expired = True
+            continue
+        if not _same_scope(item, attempt):
+            reason = "scope_mismatch"
+            break
+        chosen = item
+        break
+    if chosen is None and reason is None and saw_expired:
+        reason = "retention_expired"
+    first_followup = None
+    if isinstance(chosen, dict):
+        first_followup = _older_content_count(ordered, chosen) == 1
+    _remember_dispatch(attempt, overlap=overlap, first_followup=first_followup)
+    if not isinstance(chosen, dict):
+        return None, reason
+    chosen.pop("_pc16_seq", None)
+    return chosen, reason
 
 
 def _evidence_mapping(record: dict) -> dict | None:
@@ -695,11 +856,15 @@ def _acceptance_candidate(record: dict) -> dict | None:
     evidence = _evidence_mapping(record)
     if evidence is None:
         return None
-    if evidence.get("terminal_outcome") != "completed":
+    outcome = evidence.get("terminal_outcome")
+    if outcome != "completed":
         return None
     if evidence.get("dispatch_kind") != "primary":
         return None
     if evidence.get("mirrored_observation") is True:
+        return None
+    cached_read = evidence.get("cached_read")
+    if isinstance(cached_read, dict) and cached_read.get("state") == "proxy_response_cache":
         return None
     bounded = evidence.get("bounded_attempt")
     if not isinstance(bounded, dict):
@@ -708,30 +873,46 @@ def _acceptance_candidate(record: dict) -> dict | None:
         return None
     if bounded.get("accepted") is not True:
         return None
-    fingerprints = bounded.get("message_fingerprint")
-    if not isinstance(fingerprints, list) or len(fingerprints) == 0:
+    if bounded.get("proxy_response_cache") is True:
         return None
-    if _registry_key(bounded) is None:
+    exceeded = bounded.get("fingerprint_exceeded_bound") is True or _comparison_exceeded_bound(bounded)
+    fingerprints = bounded.get("message_fingerprint")
+    if not exceeded and (not isinstance(fingerprints, list) or len(fingerprints) == 0):
+        return None
+    if _registry_key(bounded) is None or _session_key(bounded) is None:
         return None
     kind = _plain_text(bounded.get("dispatch_kind")) or "primary"
     if kind.casefold() in _REJECTED_DISPATCH_KINDS:
         return None
     candidate = copy.deepcopy(bounded)
+    for private in ("_pc16_overlap", "_pc16_first_followup", "_pc16_seq"):
+        candidate.pop(private, None)
+    if exceeded:
+        candidate["fingerprint_exceeded_bound"] = True
+        for key in _FINGERPRINT_LIST_KEYS:
+            if _fingerprint_over_bound(candidate.get(key)):
+                candidate[key] = None
+    started_at = _epoch_from_record(record.get("start_time"))
+    if started_at is None:
+        started_at = _epoch_from_record(candidate.get("started_at"))
     completed_at = _epoch_from_record(record.get("end_time"))
     if completed_at is None:
         completed_at = _epoch_from_record(record.get("start_time"))
     if completed_at is None:
         completed_at = _epoch_from_record(candidate.get("completed_at"))
+    candidate["started_at"] = started_at
     candidate["completed_at"] = completed_at
     return candidate
 
 
 def record_pc16_durable_acceptance(records: list) -> None:
-    """Store predecessors only after a completed durable write.
+    """Store attempts only after a completed durable write.
 
-    Retries, fallbacks, parallel branches, reservations, failed, cancelled,
-    unsent, and compaction do not replace a good predecessor. Compaction
-    arms a boundary so the next request cannot match across it. Callers
+    Selection happens later, at the next attempt's dispatch, from this
+    durable set. An older flush does not replace a newer eligible attempt.
+    Retries, fallbacks, parallel branches, reservations, overlap, proxy
+    response-cache hits, and incomplete terminals are not stored. Compaction
+    stays in the chain so the next request cannot match across it. Callers
     must invoke this only after persist has succeeded.
     """
 
@@ -744,18 +925,16 @@ def record_pc16_durable_acceptance(records: list) -> None:
             candidate = _acceptance_candidate(record)
             if candidate is None:
                 continue
-            key = _registry_key(candidate)
+            if not _is_compaction(candidate) and not _is_content_predecessor(candidate):
+                continue
+            key = _session_key(candidate)
             if key is None:
                 continue
-            state = _PREDECESSOR_REGISTRY.get(key)
-            if not isinstance(state, dict):
-                state = {"predecessor": None, "compaction_boundary": False}
-            if _is_compaction(candidate):
-                state["compaction_boundary"] = True
-                _PREDECESSOR_REGISTRY[key] = state
-                continue
-            if not _is_content_predecessor(candidate):
-                continue
-            state["predecessor"] = candidate
-            state["compaction_boundary"] = False
-            _PREDECESSOR_REGISTRY[key] = state
+            chain = _PREDECESSOR_REGISTRY.get(key)
+            if not isinstance(chain, list):
+                chain = []
+            attempt_id = candidate.get("attempt_id")
+            chain = [item for item in chain if not isinstance(item, dict) or item.get("attempt_id") != attempt_id]
+            candidate["_pc16_seq"] = _next_registry_seq()
+            chain.append(candidate)
+            _PREDECESSOR_REGISTRY[key] = chain

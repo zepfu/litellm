@@ -8,13 +8,23 @@ returned by `build_pc16_comparison`.
 
 ## Predecessor
 
-Attempts are already in dispatch order. The predecessor is the nearest prior
-attempt that was accepted and completed, with the same trusted principal,
-environment, session digest, provider, model, and account-scope digest.
-Building a history record does not advance that predecessor. It is recorded
-only after durable terminal acceptance of a completed primary. A different
-trusted principal does not share that predecessor. A restart leaves the
-in-process registry empty.
+The predecessor is chosen at dispatch from attempts already durably accepted.
+It is the nearest prior attempt, in dispatch order, that was accepted and
+completed, with the same trusted principal, environment, session digest,
+provider, model, and account-scope digest. Building a history record does not
+advance that predecessor. It is recorded only after durable terminal
+acceptance of a completed primary. A later flush of an older attempt does not
+replace a newer eligible predecessor. A different trusted principal does not
+share that predecessor. A restart leaves the in-process registry empty.
+
+The verified principal is the proxy auth object's `api_key_hash` or
+`user_api_key_hash`. A caller-supplied hash, arbitrary hex, metadata field,
+or client header is not a principal or an account scope. Without that auth
+object the comparison is `identity_unavailable`.
+
+Overlap, proxy response-cache hits, and incomplete terminals are not
+predecessors. After a scope switch, a later return to the old route does not
+use the pre-switch attempt. Compaction state is known before classification.
 
 These are not predecessors: retries, fallbacks, parallel branches,
 reservations, unsent attempts, and any terminal outcome other than
@@ -57,9 +67,17 @@ use the same rule on their bounded identity values. Unavailable comparisons
 leave each field null. Null is not a `missing` or `equal` classification.
 
 When the current attempt carries both an ingress fingerprint and an outbound
-fingerprint, those lists are compared the same way. `relation` is `identical`
-or `changed`, so an adapter mutation is visible. One missing list leaves
-`ingress_outbound` null.
+fingerprint, those lists are compared the same way. Both digests use one
+private domain, so identical bodies are `identical` and different bodies are
+`changed`. One missing list leaves `ingress_outbound` null.
+`proxy_server_request.body` is the original ingress copy. It is not the
+final outbound serialization. The outbound fingerprint comes from the body
+captured at provider send after transformation. If that send body is absent
+the reason is `final_wire_unavailable` and ingress text is not matched.
+
+Fingerprints longer than the retained bound of 40 are not truncated into a
+prefix match. The comparison is `unavailable` with reason
+`comparison_exceeded_bound`.
 
 `observed_difference` is `identity_changed` for provider, account, or model;
 then `prefix_changed` for the message prefix or instructions; then
@@ -93,6 +111,11 @@ is never the key and is never returned.
 `bound_pc16_request` accepts already-split fields and digests raw strings
 before storage. It drops raw messages, tool schemas, authorization headers,
 bearer tokens, API keys, and user labels. Stored content fields are digests.
+`cache_key_digest` and `comparison.fields` for `tools` and `cache_key` are
+safe derived values and are kept. Full cache keys are not. Caller-supplied
+`pc16_cache_evidence_v1`, comparison, and classification metadata are
+discarded before the diagnostic is computed, including when a later step
+raises. The stored object is the server diagnostic only.
 The accounting owner may set `retention_expired` on the bounded attempt; that
 flag is boolean and is not a secret.
 

@@ -475,17 +475,17 @@ def test_attach_generation_evidence_swallows_identity_failure(monkeypatch: pytes
         lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("identity failed")),
     )
     metadata = {"session_id": "kept"}
-    assert (
-        attach_pc16_generation_evidence(
-            metadata=metadata,
-            kwargs={},
-            usage=None,
-            resolved_provider="openai",
-            wire_model="gpt-6-luna",
-        )
-        is None
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={},
+        usage=None,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
     )
-    assert "pc16_cache_evidence_v1" not in metadata
+    assert evidence["comparison"]["reason"] == "diagnostic_failure"
+    assert evidence["classification"]["workload"] == "unknown"
+    assert metadata["pc16_cache_evidence_v1"] is evidence
+    assert metadata["session_id"] == "kept"
 
 
 def test_default_zero_is_unknown_and_explicit_zero_stays_explicit() -> None:
