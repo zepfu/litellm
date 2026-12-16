@@ -72,6 +72,9 @@ from litellm.integrations.aawm_session_history.adapter_prompt_cache_report impor
     attach_adapter_cache_comparison,
     comparison_from_session_rows,
 )
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    attach_pc16_generation_evidence,
+)
 
 
 def _host():
@@ -1607,6 +1610,18 @@ def _build_session_history_record(  # noqa: PLR0915
         kwargs=kwargs,
         allow_runtime=allow_runtime_identity,
     )
+    attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        usage=usage_obj,
+        resolved_provider=resolved_provider,
+        wire_model=resolved_model,
+        inbound_alias=inbound_model_alias,
+        call_type=call_type,
+        environment=runtime_identity.get("litellm_environment"),
+        deployed_revision=runtime_identity.get("litellm_fork_version")
+        or runtime_identity.get("litellm_version"),
+    )
     trace_id = _extract_trace_id(kwargs)
     compact_summary_state = _classify_compact_summary_state(
         metadata=metadata,
@@ -2962,6 +2977,7 @@ def _install_record_functions() -> None:
     host_globals["ADAPTER_PROMPT_CACHE_PRIOR_KEY"] = ADAPTER_PROMPT_CACHE_PRIOR_KEY
     host_globals["attach_adapter_cache_comparison"] = attach_adapter_cache_comparison
     host_globals["comparison_from_session_rows"] = comparison_from_session_rows
+    host_globals["attach_pc16_generation_evidence"] = attach_pc16_generation_evidence
     host_globals.setdefault(
         "_AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY",
         _AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY,
