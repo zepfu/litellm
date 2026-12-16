@@ -336,6 +336,44 @@ def test_diagnostic_error_does_not_raise():
     assert caused["observed_difference"] is None
 
 
+def test_ingress_and_outbound_use_one_digest_domain():
+    body = [{"role": "user", "content": _RAW_MESSAGE}]
+    same = bound_pc16_request(
+        {
+            "attempt_id": "same-domain",
+            "messages": body,
+            "ingress": body,
+            "outbound": body,
+        }
+    )
+    changed = bound_pc16_request(
+        {
+            "attempt_id": "changed-domain",
+            "messages": body,
+            "ingress": body,
+            "outbound": [{"role": "user", "content": "other-body"}],
+        }
+    )
+
+    assert same["ingress_fingerprint"] == same["outbound_fingerprint"]
+    assert changed["ingress_fingerprint"] != changed["outbound_fingerprint"]
+    assert _RAW_MESSAGE not in json.dumps(same)
+
+
+def test_fingerprint_over_the_retained_bound_is_unavailable():
+    messages = [f"m{index}" for index in range(41)]
+    comparison = build_pc16_comparison(
+        current=_attempt("current", messages=messages),
+        predecessor=_attempt("prior", messages=["m0"]),
+    )
+
+    assert comparison["availability"] == "unavailable"
+    assert comparison["reason"] == "comparison_exceeded_bound"
+    assert comparison["append_only"] is None
+    assert comparison["predecessor_attempt_id"] is None
+    assert comparison["matched_prior_length"] is None
+
+
 def test_retention_expiry_is_not_the_content_predecessor_when_it_is_the_only_candidate():
     expired = _attempt("expired", messages=["m0"], completed_at=10.0)
     expired["retention_expired"] = True
