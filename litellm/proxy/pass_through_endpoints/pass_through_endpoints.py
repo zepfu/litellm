@@ -9342,6 +9342,7 @@ async def pass_through_request(  # noqa: PLR0915
     _parsed_body: Optional[dict] = None
     # kwargs for pass through endpoint, contains metadata, litellm_params, call_type, litellm_call_id, passthrough_logging_payload
     kwargs: Optional[dict] = None
+    passthrough_metadata: Dict[str, Any] = _ensure_passthrough_metadata(kwargs)
     logging_obj: Optional[Any] = None
     error_log_context: Optional[Dict[str, Any]] = None
     raw_body: Optional[bytes] = None
@@ -10132,7 +10133,7 @@ async def pass_through_request(  # noqa: PLR0915
             span_metadata={"stage": "pre_send_prepare"},
         )
 
-        passthrough_metadata: Dict[str, Any] = _ensure_passthrough_metadata(kwargs)
+        passthrough_metadata = _ensure_passthrough_metadata(kwargs)
         passthrough_metadata["aawm_passthrough_endpoint_type"] = endpoint_type.value
         if (
             responses_function_name_rewrite is not None
