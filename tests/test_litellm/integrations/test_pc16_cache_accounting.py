@@ -1441,71 +1441,52 @@ def test_caller_cause_is_absent_and_parsed_provider_code_stays_bounded() -> None
 
     caller_body = 'caller body {"prompt":"secret-cause-text"} authorization: Bearer leaked-cause'
     caller_code = "caller_forged_code"
-    forged = attach_pc16_generation_evidence(
-        metadata={
-            "session_id": "cause-session",
-            "logical_call_id": "call-forged",
-            "provider_reported_cause": caller_code,
-        },
-        kwargs=_cause_kwargs("call-forged"),
-        usage={"input_tokens": 4, "cache_read_input_tokens": 0},
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-        environment="dev",
-    )
-    assert forged is not None
-    forged_attempt = forged["bounded_attempt"]
-    assert "provider_reported_cause" not in forged_attempt
-    assert forged["comparison"].get("provider_reported_cause") is None
-    assert caller_code not in json.dumps(forged)
 
-    class ProviderFailure(Exception):
-        def __init__(self, code: object, status_code: int | None = None) -> None:
-            super().__init__(caller_body)
-            self.code = code
-            self.status_code = status_code
+    def _local(code: object | None = None, status_code: int | None = None) -> ValueError:
+        exc = ValueError("isolated local diagnostic")
+        if code is not None:
+            exc.code = code  # type: ignore[attr-defined]
+        if status_code is not None:
+            exc.status_code = status_code  # type: ignore[attr-defined]
+        return exc
 
-    parsed = attach_pc16_generation_evidence(
-        metadata={
-            "session_id": "cause-session",
-            "logical_call_id": "call-parsed",
-            "provider_reported_cause": caller_body,
-        },
-        kwargs=_cause_kwargs("call-parsed", exception=ProviderFailure("rate_limit_exceeded", 429)),
-        usage={"input_tokens": 4, "cache_read_input_tokens": 0},
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-        environment="dev",
+    cases = (
+        (None, None),
+        ("prefix_changed", None),
+        ("retention_expired", None),
+        ("arbitrary_private_value", None),
+        ("rate_limit_exceeded", None),
+        (None, 503),
     )
-    assert parsed is not None
-    assert parsed["bounded_attempt"]["provider_reported_cause"] == "rate_limit_exceeded"
-    assert parsed["comparison"]["provider_reported_cause"] == "rate_limit_exceeded"
-    rendered = json.dumps(parsed)
-    assert caller_body not in rendered
-    assert "secret-cause-text" not in rendered
-    assert "leaked-cause" not in rendered
-    assert "caller-forged-logging-code" not in rendered
-    assert "must-not-store-cause-body" not in rendered
-
-    dumped = attach_pc16_generation_evidence(
-        metadata={
-            "session_id": "cause-session",
-            "logical_call_id": "call-dumped",
-            "provider_reported_cause": caller_code,
-        },
-        kwargs=_cause_kwargs(
-            "call-dumped",
-            exception=ProviderFailure("x-request-id: abc\nset-cookie: dumped-cause-header", 503),
-        ),
-        usage={"input_tokens": 4, "cache_read_input_tokens": 0},
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-        environment="dev",
-    )
-    assert dumped is not None
-    assert dumped["bounded_attempt"]["provider_reported_cause"] == "503"
-    assert dumped["comparison"]["provider_reported_cause"] == "503"
-    dumped_text = json.dumps(dumped)
-    assert "dumped-cause-header" not in dumped_text
-    assert caller_code not in dumped_text
-    assert caller_body not in dumped_text
+    for index, (code, status_code) in enumerate(cases):
+        evidence = attach_pc16_generation_evidence(
+            metadata={
+                "session_id": "cause-session",
+                "logical_call_id": f"call-cause-{index}",
+                "provider_reported_cause": caller_body if code is None else caller_code,
+            },
+            kwargs=_cause_kwargs(
+                f"call-cause-{index}",
+                exception=None if code is None and status_code is None else _local(code, status_code),
+            ),
+            usage={"input_tokens": 4, "cache_read_input_tokens": 0},
+            resolved_provider="openai",
+            wire_model="gpt-6-luna",
+            environment="dev",
+        )
+        assert evidence is not None
+        assert "provider_reported_cause" not in evidence["bounded_attempt"]
+        assert evidence["comparison"].get("provider_reported_cause") is None
+        rendered = json.dumps(evidence)
+        assert caller_body not in rendered
+        assert caller_code not in rendered
+        assert "secret-cause-text" not in rendered
+        assert "leaked-cause" not in rendered
+        assert "isolated local diagnostic" not in rendered
+        assert "caller-forged-logging-code" not in rendered
+        assert "must-not-store-cause-body" not in rendered
+        for rejected in (code, "503" if status_code == 503 else None):
+            if not isinstance(rejected, str):
+                continue
+            assert evidence["bounded_attempt"].get("provider_reported_cause") != rejected
+            assert evidence["comparison"].get("provider_reported_cause") != rejected
