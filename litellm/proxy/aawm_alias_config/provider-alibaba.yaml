@@ -34,7 +34,7 @@ aliases:
         reasoning_effort: max
 
       - provider: alibaba_token_plan
-        model: alibaba_token_plan/deepseek-v4.1-flash
+        model: alibaba_token_plan/deepseek-v4.1-flash-1214
         route_family: codex_alibaba_token_plan_chat_completions_adapter
         priority: 60
         # No configured effort. Provider default is reasoning_effort=high.

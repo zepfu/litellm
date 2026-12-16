@@ -105,7 +105,7 @@ Config-driven alias routing uses:
 - `basic` uses `basic-other` (110), then low-effort `gpt-6-luna` (0).
 - `basic-other`: Z.AI `glm-5.3-flash` (170, excluded Monday–Friday
   `14:00-18:00 UTC+8`), Cohere (160), Nous (150), OpenRouter (130), then
-  Alibaba `deepseek-v4.1-flash` (100, `22:00-08:00 UTC+8`).
+  Alibaba `deepseek-v4.1-flash-1214` (100, `22:00-08:00 UTC+8`).
 - `work` uses `work-other` (110), then high-effort `gpt-6-luna` (0).
 - `work-other`: `sota-zai` (120, excluded Monday–Friday `14:00-18:00 UTC+8`,
   with an `alibaba_token_plan` provider schedule of `23:00-09:00 UTC+8`),
@@ -118,7 +118,7 @@ Config-driven alias routing uses:
 - `auto-review` uses `auto-review-other` (100), then low-effort
   `gpt-6-luna` (90).
 - `auto-review-other` uses Z.AI `glm-5.3-flash` (110, excluded Monday–Friday
-  `14:00-18:00 UTC+8`), then Alibaba `deepseek-v4.1-flash` (100,
+  `14:00-18:00 UTC+8`), then Alibaba `deepseek-v4.1-flash-1214` (100,
   `22:00-08:00 UTC+8`), both at low effort.
 
 Config-driven AAWM aliases and candidates come only from the compiled YAML

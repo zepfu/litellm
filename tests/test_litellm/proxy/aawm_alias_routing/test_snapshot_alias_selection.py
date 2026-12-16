@@ -157,13 +157,13 @@ def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
         assert "zai_coding_plan/glm-5.3-flash" not in models("basic-other", weekday_peak)
         assert "zai_coding_plan/glm-5.3-flash" in models("basic-other", weekday_end)
         assert "zai_coding_plan/glm-5.3-flash" in models("basic-other", weekend)
-        assert "alibaba_token_plan/deepseek-v4.1-flash" in models("basic-other", alibaba_open)
-        assert "alibaba_token_plan/deepseek-v4.1-flash" not in models("basic-other", alibaba_closed)
+        assert "alibaba_token_plan/deepseek-v4.1-flash-1214" in models("basic-other", alibaba_open)
+        assert "alibaba_token_plan/deepseek-v4.1-flash-1214" not in models("basic-other", alibaba_closed)
 
         assert "zai_coding_plan/glm-5.3-flash" not in models("auto-review-other", weekday_peak)
         assert "zai_coding_plan/glm-5.3-flash" in models("auto-review-other", weekday_end)
-        assert "alibaba_token_plan/deepseek-v4.1-flash" in models("auto-review-other", alibaba_open)
-        assert "alibaba_token_plan/deepseek-v4.1-flash" not in models("auto-review-other", weekday_peak)
+        assert "alibaba_token_plan/deepseek-v4.1-flash-1214" in models("auto-review-other", alibaba_open)
+        assert "alibaba_token_plan/deepseek-v4.1-flash-1214" not in models("auto-review-other", weekday_peak)
 
         glm_open = dt.datetime(2026, 8, 19, 16, 0, tzinfo=dt.timezone.utc)
         glm_closed = dt.datetime(2026, 8, 19, 2, 0, tzinfo=dt.timezone.utc)

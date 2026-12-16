@@ -221,9 +221,10 @@ The `basic` alias references `basic-other` (priority 110), then falls back to
 OpenAI `gpt-6-luna` (priority 0, `reasoning_effort: low`).
 
 `basic-other` orders Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash`
-(priority 170, excluded Monday–Friday `14:00-18:00 UTC+8` and otherwise eligible all day), Cohere (160),
-Nous Solar Mini 4.5 (150), OpenRouter (130), then Alibaba Token Plan
-`alibaba_token_plan/deepseek-v4.1-flash` (100, `22:00-08:00 UTC+8`).
+(priority 170, excluded Monday–Friday `14:00-18:00 UTC+8` and otherwise
+eligible all day), Cohere (160), Nous Solar Mini 4.5 (150), OpenRouter
+(130), then Alibaba Token Plan
+`alibaba_token_plan/deepseek-v4.1-flash-1214` (100, `22:00-08:00 UTC+8`).
 These candidates have no configured reasoning-effort override.
 
 Alibaba candidates in `basic-other`, `expert-other`, and
@@ -513,10 +514,11 @@ xAI/OAuth, Cursor Grok, or Anthropic candidates.
 `auto-review` first references `auto-review-other` (priority 100), then uses
 OpenAI `gpt-6-luna` (priority 90, `reasoning_effort: low`).
 
-`auto-review-other` orders Z.AI Coding Plan `zai_coding_plan/glm-5.3-flash`
-(priority 110, excluded Monday–Friday `14:00-18:00 UTC+8`),
-then Alibaba Token Plan `alibaba_token_plan/deepseek-v4.1-flash`
-(priority 100, `22:00-08:00 UTC+8`). Both use low reasoning effort.
+`auto-review-other` orders Z.AI Coding Plan
+`zai_coding_plan/glm-5.3-flash` (priority 110, excluded Monday–Friday
+`14:00-18:00 UTC+8`), then Alibaba Token Plan
+`alibaba_token_plan/deepseek-v4.1-flash-1214` (priority 100,
+`22:00-08:00 UTC+8`). Both use low reasoning effort.
 
 ## Maintained `sota-openai` alias behavior
 
