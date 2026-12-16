@@ -566,9 +566,12 @@ or `7d`),
 or to UTC now when `--until` is omitted, and is rejected together with
 `--since`. The script rejects naive times, a `since` greater than or equal
 to `until`, and a window longer than 31 days. The statement timeout defaults
-to 15 seconds, is at most 60 seconds, and is set on a `READ ONLY`
-transaction. Missing required bounds match no rows and set
-`coverage.completeness` to `gapped`.
+to 15 seconds. A window longer than 48 hours, including preset `7d`, uses 45
+seconds when the caller left the default unchanged. An explicit
+`--statement-timeout-seconds` is kept. The maximum is 60 seconds. The timeout
+is set on a `READ ONLY` transaction. Dashboard Shell uses the same 15-second
+and 45-second limits for those windows. No new index is required. Missing
+required bounds match no rows and set `coverage.completeness` to `gapped`.
 
 The verified Thoth command carries no credentials:
 

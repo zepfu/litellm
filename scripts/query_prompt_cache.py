@@ -24,6 +24,8 @@ _CONTAINER_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _PRESETS = {"1h": 3600, "24h": 86400, "48h": 172800, "7d": 604800}
 _MAX_WINDOW = timedelta(days=31)
 _DEFAULT_TIMEOUT_SECONDS = 15
+_LONG_WINDOW_TIMEOUT_SECONDS = 45
+_LONG_WINDOW = timedelta(hours=48)
 _MAX_TIMEOUT_SECONDS = 60
 _DEFAULT_LIMIT = 50
 _MAX_LIMIT = 200
@@ -148,6 +150,11 @@ def build_report_parameters(
             raise SystemExit("--since must be earlier than --until")
         if until_dt - since_dt > _MAX_WINDOW:
             raise SystemExit("window must not exceed 31 days")
+        if (
+            until_dt - since_dt > _LONG_WINDOW
+            and statement_timeout_seconds == _DEFAULT_TIMEOUT_SECONDS
+        ):
+            statement_timeout_seconds = _LONG_WINDOW_TIMEOUT_SECONDS
 
     return {
         "since": since_value,

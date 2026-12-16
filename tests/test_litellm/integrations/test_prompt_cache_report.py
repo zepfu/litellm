@@ -453,6 +453,27 @@ def test_cli_rejects_bad_bounds_without_querying() -> None:
         build_report_parameters(since=SINCE, until=UNTIL, environment=ENV, preset="1h")
     with pytest.raises(SystemExit, match="--group-limit"):
         build_report_parameters(since=SINCE, until=UNTIL, environment=ENV, group_limit=2001)
+    short = build_report_parameters(
+        since="2026-12-14T17:00:00Z",
+        until="2026-12-16T17:00:00Z",
+        environment=ENV,
+    )
+    assert short["statement_timeout_seconds"] == 15
+    week = build_report_parameters(
+        since="2026-12-09T17:00:00Z",
+        until="2026-12-16T17:00:00Z",
+        environment=ENV,
+    )
+    assert week["statement_timeout_seconds"] == 45
+    preset = build_report_parameters(preset="7d", until="2026-12-16T17:00:00Z", environment=ENV)
+    assert preset["statement_timeout_seconds"] == 45
+    explicit = build_report_parameters(
+        since="2026-12-09T17:00:00Z",
+        until="2026-12-16T17:00:00Z",
+        environment=ENV,
+        statement_timeout_seconds=20,
+    )
+    assert explicit["statement_timeout_seconds"] == 20
     with pytest.raises(SystemExit, match="aawm_tristore"):
         main(
             [
