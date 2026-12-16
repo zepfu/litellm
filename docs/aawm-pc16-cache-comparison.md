@@ -28,12 +28,19 @@ also keeps at most 128 session keys and evicts the key whose newest
 acceptance sequence is oldest. That eviction is not a time TTL. Neither cap
 is the 600-second comparison gap convention or a provider cache TTL. When
 the 32-attempt cap drops an older prefix, the oldest retained attempt is
-not reported as the first follow-up; that flag stays unknown.
+not the first follow-up; that flag stays unknown. The first tool-result
+follow-up is a distinct flag from a later turn. Registry eviction or the
+32-attempt cap is not that first follow-up and is not a new session.
 
-The verified principal is the proxy auth object's `api_key_hash` or
-`user_api_key_hash`. A caller-supplied hash, arbitrary hex, metadata field,
-or client header is not a principal or an account scope. Without that auth
-object the comparison is `identity_unavailable`.
+The callback carries a server-built projection. `token`, `api_key`,
+`api_key_hash`, and `user_api_key_hash` are each the hash
+`UserAPIKeyAuth.check_api_key` stored. `_authenticated_principal` reads
+that object's `token` first, then `api_key`, then those two hash fields.
+It ignores metadata. `check_api_key` hashes `sk-` keys and JWTs. Any other
+raw string is not a principal, and the projection is omitted. A
+caller-supplied dictionary or metadata hash is not a principal. Missing or
+anonymous auth is `identity_unavailable`. Provider account scope stays a
+separate verified digest, not this principal.
 
 Overlap, proxy response-cache hits, and incomplete terminals are not
 predecessors. After a scope switch, a later return to the old route does not
