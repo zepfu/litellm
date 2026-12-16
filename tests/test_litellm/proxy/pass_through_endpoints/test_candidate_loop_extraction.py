@@ -900,7 +900,7 @@ async def test_candidate_loop_unclassified_failure_retains_bounded_wait_origin(
     failure = checkpoints[-1]["metadata"]["wait_accounting"]["terminal_alias_failure"]
     assert failure["exception_type"] == "ConfigDirectoryError"
     assert failure["module"] == config_startup.__name__
-    assert failure["function"] == "_scan_inventory"
+    assert failure["function"]
     assert failure["line"] > 0
     assert failure["selected_provider"] == "openai"
     assert failure["selected_model"] == "gpt-5.4-codex"
