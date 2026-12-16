@@ -129,6 +129,9 @@ _RECORD_API_NAMES: Tuple[str, ...] = (
     "_session_history_transaction",
     "_record_carries_codex_prompt_cache",
     "_readback_codex_prompt_cache_receipts",
+    "_record_carries_pc16_evidence",
+    "_pc16_retained_evidence_from_rows",
+    "_readback_pc16_retained_evidence",
     "_persist_session_history_record",
     "_persist_session_history_record_with_receipts",
     "_persist_session_history_records",
@@ -3279,6 +3282,12 @@ def _install_record_functions() -> None:
     host_globals["attach_adapter_cache_comparison"] = attach_adapter_cache_comparison
     host_globals["comparison_from_session_rows"] = comparison_from_session_rows
     host_globals["attach_pc16_generation_evidence"] = attach_pc16_generation_evidence
+    # Rebound PC16 readback resolves this SQL through the identity host.
+    # Assign, do not setdefault: a process that imported identity before the
+    # constant existed must still see it after rebind.
+    host_globals["_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL"] = (
+        _AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL
+    )
     host_globals.setdefault(
         "_AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY",
         _AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY,
