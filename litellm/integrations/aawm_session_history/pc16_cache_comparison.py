@@ -26,6 +26,9 @@ _TEN_MINUTE_CONVENTION_SECONDS = 600
 _WIRE_BODY_SCOPE = "wire-body"
 _FINGERPRINT_RETAINED_BOUND = 40
 _COMPARISON_EXCEEDED_BOUND = "comparison_exceeded_bound"
+# Newest eligible attempts kept per session chain, plus the compaction
+# boundary that still gates them. This is not the 600-second gap convention.
+_PREDECESSOR_CHAIN_BOUND = 32
 
 # provider_account_hash is an unkeyed SHA-256 of the selected credential, not
 # an HMAC under a proxy secret. Fall back to the deployment salt or master key
@@ -85,6 +88,7 @@ _SECRET_KEY = re.compile(
 
 _hmac_key_cache: bytes | None = None
 _hmac_key_pid: int | None = None
+_hmac_key_lock = threading.Lock()
 _registry_lock = threading.Lock()
 _registry_seq = 0
 # In-process only. Keyed by principal, environment, and session — not by
@@ -106,16 +110,24 @@ def _hmac_key() -> bytes:
     global _hmac_key_cache, _hmac_key_pid
 
     pid = os.getpid()
-    if _hmac_key_cache is not None and _hmac_key_pid == pid:
-        return _hmac_key_cache
-    secret = _deployment_secret()
-    if secret is None:
-        key = secrets.token_bytes(32)
-    else:
-        key = hmac.new(_KEY_DOMAIN, secret, hashlib.sha256).digest()
-    _hmac_key_cache = key
-    _hmac_key_pid = pid
-    return key
+    cached = _hmac_key_cache
+    if cached is not None and _hmac_key_pid == pid:
+        return cached
+    # The cache fill, including the random fallback, is one critical section.
+    # Two first callers must share that key instead of each minting one.
+    with _hmac_key_lock:
+        pid = os.getpid()
+        cached = _hmac_key_cache
+        if cached is not None and _hmac_key_pid == pid:
+            return cached
+        secret = _deployment_secret()
+        if secret is None:
+            key = secrets.token_bytes(32)
+        else:
+            key = hmac.new(_KEY_DOMAIN, secret, hashlib.sha256).digest()
+        _hmac_key_cache = key
+        _hmac_key_pid = pid
+        return key
 
 
 def digest_pc16_text(value: str, *, scope: str) -> str:
@@ -409,6 +421,10 @@ def _is_content_predecessor(attempt: dict) -> bool:
     outcome = _plain_text(attempt.get("terminal_outcome"))
     if outcome is None or outcome.casefold() != "completed":
         return False
+    # Completion is not invented from start time. Without it the attempt stays
+    # incomplete and is not a warm content predecessor.
+    if _as_epoch(attempt.get("completed_at")) is None:
+        return False
     kind = _plain_text(attempt.get("dispatch_kind")) or "primary"
     return kind.casefold() not in _REJECTED_DISPATCH_KINDS
 
@@ -417,9 +433,9 @@ def select_pc16_predecessor(attempts: list[dict], current_attempt_id: str) -> di
     """Return the nearest accepted completed primary in the same scope.
 
     Retries, fallbacks, parallel branches, reservations, and non-completed
-    attempts are skipped. A nearer scope change or compaction stops the walk
-    so an older primary is not a false match. Expired retention is skipped
-    and matches only when another candidate remains.
+    attempts are skipped. A nearer scope change, compaction, or expired
+    retention stops the walk so an older primary is not a false match.
+    The ten-minute gap convention is not retention expiry.
     """
 
     if not isinstance(attempts, list):
@@ -441,7 +457,7 @@ def select_pc16_predecessor(attempts: list[dict], current_attempt_id: str) -> di
         if not _is_content_predecessor(attempt):
             continue
         if attempt.get("retention_expired") is True:
-            continue
+            return None
         if not _same_scope(attempt, current):
             return None
         return attempt
@@ -464,7 +480,7 @@ def _classify_field(current_value: Any, prior_value: Any) -> str:
     if current_present and not prior_present:
         return "new"
     if prior_present and not current_present:
-        return "missing"
+        return "removed"
     if current_value == prior_value:
         return "equal"
     return "changed"
@@ -527,7 +543,7 @@ def _provider_reported_cause(current: Any) -> str | None:
 
 
 def _status_differs(status: Any) -> bool:
-    return status in {"changed", "new"}
+    return status in {"changed", "new", "removed"}
 
 
 def _observed_difference(
@@ -549,7 +565,13 @@ def _observed_difference(
 
 
 def _gap_seconds(current: dict, predecessor: dict) -> float | None:
-    current_at = current.get("completed_at")
+    """Current dispatch start minus predecessor completion.
+
+    Predecessor completion is never invented from start time. The ten-minute
+    constant is a reader convention and is not applied here.
+    """
+
+    current_at = current.get("started_at")
     prior_at = predecessor.get("completed_at")
     if isinstance(current_at, bool) or isinstance(prior_at, bool):
         return None
@@ -615,9 +637,10 @@ def build_pc16_comparison(
     """Compare one bounded attempt with an optional trusted predecessor.
 
     Provider-reported causes are copied through and are not observed
-    differences. A gap is recorded in seconds; the ten-minute value is only
-    the comparison convention. A fingerprint longer than the retained bound
-    is unavailable; it is not truncated into a prefix match.
+    differences. The gap is current dispatch start minus predecessor
+    completion. The ten-minute value is only the comparison convention.
+    A fingerprint longer than the retained bound is unavailable; it is not
+    truncated into a prefix match.
     """
 
     if diagnostic_error is not None:
@@ -804,7 +827,6 @@ def lookup_pc16_registered_predecessor(
     ordered = [item for item in attempts if isinstance(item, dict) and _dispatched_before(item, attempt)]
     ordered.sort(key=_attempt_sort_key)
     overlap = False
-    saw_expired = False
     reason = None
     chosen = None
     for item in reversed(ordered):
@@ -823,15 +845,15 @@ def lookup_pc16_registered_predecessor(
             reason = _COMPARISON_EXCEEDED_BOUND
             break
         if item.get("retention_expired") is True:
-            saw_expired = True
-            continue
+            # Stop. An older attempt is not a warm predecessor, and the
+            # ten-minute gap convention is not this expiry.
+            reason = "retention_expired"
+            break
         if not _same_scope(item, attempt):
             reason = "scope_mismatch"
             break
         chosen = item
         break
-    if chosen is None and reason is None and saw_expired:
-        reason = "retention_expired"
     first_followup = None
     if isinstance(chosen, dict):
         first_followup = _older_content_count(ordered, chosen) == 1
@@ -897,12 +919,27 @@ def _acceptance_candidate(record: dict) -> dict | None:
         started_at = _epoch_from_record(candidate.get("started_at"))
     completed_at = _epoch_from_record(record.get("end_time"))
     if completed_at is None:
-        completed_at = _epoch_from_record(record.get("start_time"))
-    if completed_at is None:
         completed_at = _epoch_from_record(candidate.get("completed_at"))
     candidate["started_at"] = started_at
     candidate["completed_at"] = completed_at
     return candidate
+
+
+def _trim_predecessor_chain(chain: list[dict]) -> list[dict]:
+    """Keep the newest eligible attempts and the compaction boundary gating them."""
+
+    items = [item for item in chain if isinstance(item, dict)]
+    compactions = [item for item in items if _is_compaction(item)]
+    boundary = max(compactions, key=_attempt_sort_key) if compactions else None
+    eligible = [item for item in items if not _is_compaction(item)]
+    if boundary is not None:
+        boundary_key = _attempt_sort_key(boundary)
+        eligible = [item for item in eligible if _attempt_sort_key(item) > boundary_key]
+    eligible.sort(key=_attempt_sort_key, reverse=True)
+    kept = {id(item) for item in eligible[:_PREDECESSOR_CHAIN_BOUND]}
+    if boundary is not None:
+        kept.add(id(boundary))
+    return [item for item in chain if isinstance(item, dict) and id(item) in kept]
 
 
 def record_pc16_durable_acceptance(records: list) -> None:
@@ -912,7 +949,8 @@ def record_pc16_durable_acceptance(records: list) -> None:
     durable set. An older flush does not replace a newer eligible attempt.
     Retries, fallbacks, parallel branches, reservations, overlap, proxy
     response-cache hits, and incomplete terminals are not stored. Compaction
-    stays in the chain so the next request cannot match across it. Callers
+    stays in the chain so the next request cannot match across it. The chain
+    keeps the newest eligible attempts and that compaction boundary. Callers
     must invoke this only after persist has succeeded.
     """
 
@@ -937,4 +975,4 @@ def record_pc16_durable_acceptance(records: list) -> None:
             chain = [item for item in chain if not isinstance(item, dict) or item.get("attempt_id") != attempt_id]
             candidate["_pc16_seq"] = _next_registry_seq()
             chain.append(candidate)
-            _PREDECESSOR_REGISTRY[key] = chain
+            _PREDECESSOR_REGISTRY[key] = _trim_predecessor_chain(chain)

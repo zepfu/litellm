@@ -1,9 +1,14 @@
 import json
+import threading
 
+from litellm.integrations.aawm_session_history import pc16_cache_comparison
 from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
     bound_pc16_request,
     build_pc16_comparison,
+    clear_pc16_predecessor_registry,
     digest_pc16_text,
+    lookup_pc16_registered_predecessor,
+    record_pc16_durable_acceptance,
     select_pc16_predecessor,
 )
 
@@ -42,11 +47,12 @@ def _attempt(attempt_id, *, messages, completed_at=100.0, **overrides):
 
 
 def test_matching_prefix_is_append_only_without_a_changed_position():
-    prior = _attempt("prior", messages=["m0", "m1"], completed_at=1_000.0)
+    prior = _attempt("prior", messages=["m0", "m1"], started_at=900.0, completed_at=1_000.0)
     current = _attempt(
         "current",
         messages=["m0", "m1", "m2"],
-        completed_at=6_000.0,
+        started_at=6_000.0,
+        completed_at=6_100.0,
         provider_reported_cause="provider_cache_debug",
     )
 
@@ -115,7 +121,7 @@ def test_tool_cache_key_and_identity_differences():
             current=_attempt("added", messages=["m0"], session_headers_digest=None),
             predecessor=prior,
         )["fields"]["session_headers"]
-        == "missing"
+        == "removed"
     )
     assert (
         build_pc16_comparison(
@@ -374,16 +380,14 @@ def test_fingerprint_over_the_retained_bound_is_unavailable():
     assert comparison["matched_prior_length"] is None
 
 
-def test_retention_expiry_is_not_the_content_predecessor_when_it_is_the_only_candidate():
-    expired = _attempt("expired", messages=["m0"], completed_at=10.0)
+def test_retention_expiry_stops_the_walk_before_an_older_candidate():
+    expired = _attempt("expired", messages=["m0"], started_at=9.0, completed_at=10.0)
     expired["retention_expired"] = True
-    current = _attempt("current", messages=["m0", "m1"], completed_at=20.0)
-    older = _attempt("older", messages=["m0"], completed_at=5.0)
+    current = _attempt("current", messages=["m0", "m1"], started_at=19.0, completed_at=20.0)
+    older = _attempt("older", messages=["m0"], started_at=4.0, completed_at=5.0)
 
     assert select_pc16_predecessor([expired, current], "current") is None
-    kept = select_pc16_predecessor([older, expired, current], "current")
-    assert kept is not None
-    assert kept["attempt_id"] == "older"
+    assert select_pc16_predecessor([older, expired, current], "current") is None
     comparison = build_pc16_comparison(
         current=current,
         predecessor=None,
@@ -392,3 +396,260 @@ def test_retention_expiry_is_not_the_content_predecessor_when_it_is_the_only_can
     assert comparison["availability"] == "unavailable"
     assert comparison["reason"] == "retention_expired"
     assert comparison["append_only"] is None
+    assert comparison["ten_minute_convention_seconds"] == 600
+
+
+def _acceptance_record(attempt_id, *, start, end, messages, compaction=False, retention_expired=False):
+    bounded = _attempt(
+        attempt_id,
+        messages=messages,
+        started_at=start,
+        completed_at=end,
+        compaction=compaction,
+    )
+    bounded["final_wire"] = True
+    if retention_expired:
+        bounded["retention_expired"] = True
+    record = {
+        "start_time": start,
+        "metadata": {
+            "pc16_cache_evidence_v1": {
+                "terminal_outcome": "completed",
+                "dispatch_kind": "primary",
+                "bounded_attempt": bounded,
+            }
+        },
+    }
+    if end is not None:
+        record["end_time"] = end
+    return record
+
+
+def test_removed_instruction_or_tool_is_material_and_missing_both_is_not():
+    prior = _attempt("prior", messages=["m0"], started_at=1.0, completed_at=2.0)
+    removed_instructions = _attempt(
+        "removed-instructions",
+        messages=["m0"],
+        started_at=3.0,
+        completed_at=4.0,
+        instruction_digest=None,
+    )
+    removed_tools = _attempt(
+        "removed-tools",
+        messages=["m0"],
+        started_at=3.0,
+        completed_at=4.0,
+        tools_digest=None,
+    )
+    removed_cache_key = _attempt(
+        "removed-cache-key",
+        messages=["m0"],
+        started_at=3.0,
+        completed_at=4.0,
+        cache_key_digest=None,
+    )
+    both_missing = build_pc16_comparison(
+        current=_attempt(
+            "current-missing",
+            messages=["m0"],
+            started_at=3.0,
+            completed_at=4.0,
+            instruction_digest=None,
+        ),
+        predecessor=_attempt(
+            "prior-missing",
+            messages=["m0"],
+            started_at=1.0,
+            completed_at=2.0,
+            instruction_digest=None,
+        ),
+    )
+
+    instructions = build_pc16_comparison(current=removed_instructions, predecessor=prior)
+    tools = build_pc16_comparison(current=removed_tools, predecessor=prior)
+    cache_key = build_pc16_comparison(current=removed_cache_key, predecessor=prior)
+
+    assert instructions["fields"]["instructions"] == "removed"
+    assert instructions["observed_difference"] == "prefix_changed"
+    assert tools["fields"]["tools"] == "removed"
+    assert tools["observed_difference"] == "tool_or_key_changed"
+    assert cache_key["fields"]["cache_key"] == "removed"
+    assert cache_key["observed_difference"] == "tool_or_key_changed"
+    assert both_missing["fields"]["instructions"] == "missing"
+    assert both_missing["observed_difference"] is None
+
+
+def test_gap_is_dispatch_start_minus_predecessor_completion():
+    prior = _attempt("prior", messages=["m0"], started_at=10.0, completed_at=1_000.0)
+    current = _attempt("current", messages=["m0", "m1"], started_at=1_100.0, completed_at=5_000.0)
+    comparison = build_pc16_comparison(current=current, predecessor=prior)
+
+    assert comparison["gap_seconds"] == 100.0
+    assert comparison["availability"] == "available"
+
+    no_completion = _attempt("open", messages=["m0"], started_at=30.0, completed_at=None)
+    missing_completion = build_pc16_comparison(
+        current=_attempt("later", messages=["m0", "m1"], started_at=40.0, completed_at=50.0),
+        predecessor=no_completion,
+    )
+    assert missing_completion["gap_seconds"] is None
+
+    wide_gap = build_pc16_comparison(
+        current=_attempt("late", messages=["m0", "m1"], started_at=601.0, completed_at=700.0),
+        predecessor=_attempt("early", messages=["m0"], started_at=0.0, completed_at=0.0),
+    )
+    assert select_pc16_predecessor(
+        [
+            _attempt("early", messages=["m0"], started_at=0.0, completed_at=0.0),
+            _attempt("late", messages=["m0", "m1"], started_at=601.0, completed_at=700.0),
+        ],
+        "late",
+    )["attempt_id"] == "early"
+    assert wide_gap["availability"] == "available"
+    assert wide_gap["gap_seconds"] == 601.0
+    assert wide_gap["ten_minute_convention_seconds"] == 600
+
+
+def test_missing_completion_is_not_a_warm_content_predecessor():
+    clear_pc16_predecessor_registry()
+    try:
+        record_pc16_durable_acceptance(
+            [
+                _acceptance_record("older", start=10, end=20, messages=["m0"]),
+                _acceptance_record("open", start=30, end=None, messages=["m0", "open"]),
+            ]
+        )
+        current = _attempt("current", messages=["m0", "m1"], started_at=40.0, completed_at=50.0)
+        chosen, reason = lookup_pc16_registered_predecessor(current)
+        assert reason is None
+        assert chosen is not None
+        assert chosen["attempt_id"] == "older"
+        comparison = build_pc16_comparison(current=current, predecessor=chosen)
+        assert comparison["predecessor_attempt_id"] == "older"
+        assert comparison["gap_seconds"] == 20.0
+
+        clear_pc16_predecessor_registry()
+        record_pc16_durable_acceptance(
+            [_acceptance_record("only-open", start=30, end=None, messages=["m0"])]
+        )
+        alone, alone_reason = lookup_pc16_registered_predecessor(current)
+        assert alone is None
+        assert alone_reason is None
+        unavailable = build_pc16_comparison(current=current, predecessor=alone, nearer_rejected_reason=alone_reason)
+        assert unavailable["availability"] == "unavailable"
+        assert unavailable["reason"] == "missing_baseline"
+        assert unavailable["gap_seconds"] is None
+    finally:
+        clear_pc16_predecessor_registry()
+
+
+def test_retention_expired_registry_predecessor_stops_before_an_older_attempt():
+    clear_pc16_predecessor_registry()
+    try:
+        record_pc16_durable_acceptance(
+            [
+                _acceptance_record("older", start=1, end=5, messages=["m0"]),
+                _acceptance_record("expired", start=6, end=10, messages=["m0"], retention_expired=True),
+            ]
+        )
+        current = _attempt("current", messages=["m0", "m1"], started_at=20.0, completed_at=21.0)
+        chosen, reason = lookup_pc16_registered_predecessor(current)
+        assert chosen is None
+        assert reason == "retention_expired"
+        comparison = build_pc16_comparison(
+            current=current,
+            predecessor=chosen,
+            nearer_rejected_reason=reason,
+        )
+        assert comparison["reason"] == "retention_expired"
+        assert comparison["predecessor_attempt_id"] is None
+        assert comparison["gap_seconds"] is None
+    finally:
+        clear_pc16_predecessor_registry()
+
+
+def test_predecessor_chain_keeps_newest_eligible_and_compaction_boundary():
+    clear_pc16_predecessor_registry()
+    try:
+        record_pc16_durable_acceptance(
+            [
+                _acceptance_record("old", start=1, end=2, messages=["old"]),
+                _acceptance_record("compact", start=3, end=4, messages=["summary"], compaction=True),
+            ]
+        )
+        bound = pc16_cache_comparison._PREDECESSOR_CHAIN_BOUND
+        newest_id = None
+        for index in range(bound + 5):
+            newest_id = f"new-{index}"
+            record_pc16_durable_acceptance(
+                [
+                    _acceptance_record(
+                        newest_id,
+                        start=10 + index,
+                        end=11 + index,
+                        messages=["m0", str(index)],
+                    )
+                ]
+            )
+        chain = pc16_cache_comparison._PREDECESSOR_REGISTRY[("principal-a", "alpha", "session-a")]
+        eligible = [item for item in chain if item.get("compaction") is not True]
+        assert len(eligible) <= bound
+        assert len(chain) <= bound + 1
+        assert any(item.get("attempt_id") == "compact" for item in chain)
+        assert all(item.get("attempt_id") != "old" for item in chain)
+        assert all(item.get("attempt_id") != "new-0" for item in chain)
+        current = _attempt("now", messages=["m0", "tail"], started_at=10_000.0, completed_at=10_001.0)
+        chosen, reason = lookup_pc16_registered_predecessor(current)
+        assert reason is None
+        assert chosen is not None
+        assert chosen["attempt_id"] == newest_id
+        comparison = build_pc16_comparison(current=current, predecessor=chosen)
+        assert comparison["predecessor_attempt_id"] == newest_id
+        assert comparison["gap_seconds"] == 10_000.0 - (11 + bound + 4)
+        assert comparison["ten_minute_convention_seconds"] == 600
+    finally:
+        clear_pc16_predecessor_registry()
+
+
+def test_concurrent_fallback_hmac_key_is_shared(monkeypatch):
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
+    previous_key = pc16_cache_comparison._hmac_key_cache
+    previous_pid = pc16_cache_comparison._hmac_key_pid
+    pc16_cache_comparison._hmac_key_cache = None
+    pc16_cache_comparison._hmac_key_pid = None
+    minted = []
+    minted_lock = threading.Lock()
+    started = threading.Barrier(2)
+    real_token_bytes = pc16_cache_comparison.secrets.token_bytes
+
+    def slow_token_bytes(nbytes):
+        key = real_token_bytes(nbytes)
+        with minted_lock:
+            minted.append(key)
+        threading.Event().wait(0.05)
+        return key
+
+    monkeypatch.setattr(pc16_cache_comparison.secrets, "token_bytes", slow_token_bytes)
+    digests = []
+    digest_lock = threading.Lock()
+
+    def worker():
+        started.wait(timeout=5)
+        digest = digest_pc16_text("same-pc16-text", scope="message")
+        with digest_lock:
+            digests.append(digest)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert all(not thread.is_alive() for thread in threads)
+        assert len(minted) == 1
+        assert len(digests) == 2
+        assert digests[0] == digests[1]
+    finally:
+        pc16_cache_comparison._hmac_key_cache = previous_key
+        pc16_cache_comparison._hmac_key_pid = previous_pid
