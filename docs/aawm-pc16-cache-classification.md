@@ -20,10 +20,13 @@ value exactly `1` (the integer 1 or the string `1`). Header matching
 is case-insensitive. The raw header is not stored.
 
 Cohere, OpenCode, and Grok-native replace the outbound header map.
-Before that replacement, a verified ingress header is copied onto
-server metadata as `pc16_server_validation_marker` = `present`.
-Classification reads that server flag after the header map is empty.
-The outbound body and a caller metadata field are not sources.
+Before that replacement, a verified ingress header is recorded on
+the request state when the stamp is given that request. It is not
+written as `pc16_server_validation_marker` and it is not stored by
+metadata dict identity. Classification reads that request only when
+the callback is given it. A new dict, a reused dict id, and a
+callback that omits the request do not see the label. The outbound
+body and a caller metadata field are not sources.
 
 Value `1` sets `validation_marker` to `present`. When that marker
 decides the workload, the workload is `validation`, source
@@ -62,28 +65,43 @@ route. It does not prove ordinary work when child context is
 unresolved. The unverified flag keeps that bind from standing in
 for a hashed principal. Source is `ingress`, not `trusted_launch`.
 An empty `UserAPIKeyAuth`, `/v1/chat/completions`, a caller
-boolean, a body alias, or `thread_source` cannot set that token.
-Auto-review uses its own token only after the server resolves that
-alias or records the auto-review parent session. Subagent uses its
-token only when a caller passes a server-established subagent value
-into the ingress stamp. A client `x-openai-subagent` header,
-user-agent,
-or originator is not that association. With no server association,
-that client claim stays `unknown`: not ordinary and not subagent.
-Quota exemption is model review policy. It does not select
-`subagent`, and forwarding the exempt-model header does not either.
-The memory token wins alone, so a memory request does not become
-ordinary or ambiguous when another workload token is also present.
-Server copies re-stamp the process token onto the metadata dict the
-callback reads, including the body a Muse early return actually
-uses. That return does not change the Muse route. A caller string,
-boolean, or copy that the server did not re-stamp stays unknown.
-Logging and durable JSON drop only process-marker keys, even when
-the value is a copied object `safe_json_dumps` would stringify.
-Unrelated keys stay, including non-string keys. A value with no
-marker is not copied. Classified flags remain. The builder still
-treats an explicit `launch_workload` argument as `trusted_launch`
-and one explicit ingress flag as `ingress`.
+boolean, a body alias, or `thread_source` cannot set that kind.
+Auto-review uses its own kind only after the server resolves that
+alias or records the auto-review parent session. That verified
+auto-review route is the server review control. Stock ingress does
+not pass a server child value. Inventory found no positive server
+child launch beyond caller hints on permissive alpha, so that stock
+classification stays unresolved. A client `x-openai-subagent`
+header, user-agent, or originator is not a child association. With
+no server association, that client claim stays `unknown`: not
+ordinary and not subagent. Quota exemption is model review policy.
+It does not select `subagent`, and forwarding the exempt-model
+header does not either. The memory kind wins alone, so a memory
+request does not become ordinary or ambiguous when another kind is
+also present. The kind and the validation decision stay on the
+request's own state. The callback sees them only when that
+invocation is given the request. A new metadata dict does not
+inherit another request's validation or workload, including after
+the stamped dict is dropped and its id is reused. Omitting the
+request on the callback does not keep the previous label. They are
+not object tokens or `pc16_server_validation_marker` strings in the
+body, so an ordinary, validation, or validation-unverified stamp
+keeps the fingerprint of the unstamped body. A copied body stays
+unlabeled unless that callback is given the request. The Muse early
+return does not change the Muse route. A caller string or boolean
+stays unknown. Logging and durable JSON drop only process-marker
+keys, even when the value is a copied object `safe_json_dumps`
+would stringify. Unrelated keys stay, including non-string keys. A
+value with no marker is not copied. Classified flags remain. The
+builder still treats an explicit `launch_workload` argument as
+`trusted_launch` and one explicit ingress flag as `ingress`.
+
+Ordinary is verified for a server-hashed principal and for an
+inventory bind with no child claim, on the Codex responses
+passthrough, when the callback is given that request. This baseline
+does not cover a stock server child launch. Unverified auth,
+originator, a permissive bearer, and a client subagent header stay
+unknown on that same callback.
 
 `workload_source` is `trusted_launch`, `ingress`, `inferred`, or
 `absent`. `workload_confidence` is `high` or `low` for `inferred`

@@ -1100,6 +1100,43 @@ _PC16_SETTINGS_KEYS = (
     "reasoning_effort",
     "service_tier",
 )
+def _request_state(request: Any) -> Any:
+    return getattr(request, "state", None)
+
+
+def _set_request_state(request: Any, name: str, value: Any) -> bool:
+    """Write one attribute on this request. A missing state stores nothing."""
+
+    state = _request_state(request)
+    if state is None:
+        return False
+    try:
+        setattr(state, name, value)
+    except Exception:  # noqa: BLE001 - a missing state object is not a label
+        return False
+    return True
+
+
+def _state_workload_kind(request: Any) -> str | None:
+    kind = getattr(_request_state(request), "_pc16_server_workload_kind", None)
+    if kind in {"ordinary", "subagent", "auto_review", "memory"}:
+        return kind
+    return None
+
+
+def _state_validation(request: Any) -> bool:
+    return getattr(_request_state(request), "_pc16_server_validation", False) is True
+
+
+def _strip_live_process_markers(value: dict[str, Any]) -> None:
+    """Drop non-JSON process objects. Client strings stay in the digest."""
+
+    for key in _PC16_PROCESS_MARKER_KEYS:
+        item = value.get(key)
+        if item is not None and not isinstance(item, (str, int, float, bool)):
+            value.pop(key, None)
+
+
 _PC16_SCOPE_TOKENS = (
     "principal_digest",
     "environment",
@@ -1229,11 +1266,17 @@ def _header_value_is_one(value: Any) -> bool:
     return isinstance(value, str) and value == "1"
 
 
-def stamp_pc16_server_validation_marker(metadata: Any, headers: Any) -> bool:
-    """Copy a verified ingress validation header onto server metadata.
+def stamp_pc16_server_validation_marker(
+    metadata: Any,
+    headers: Any,
+    request: Any = None,
+) -> bool:
+    """Remember a verified ingress validation header on this request only.
 
     Only ``x-aawm-cache-validation`` equal to ``1`` counts. The raw header is
-    not stored. Caller metadata and outbound bodies are not a source.
+    not stored. The server marker string and the process object are not
+    written into the body, so they cannot change its fingerprint. Omitting
+    ``request`` stores nothing: a later dict must not see this header.
     """
 
     if not isinstance(metadata, dict):
@@ -1251,9 +1294,7 @@ def stamp_pc16_server_validation_marker(metadata: Any, headers: Any) -> bool:
             return False
     if not saw_header:
         return False
-    metadata[PC16_SERVER_VALIDATION_MARKER] = "present"
-    metadata["_pc16_validation_token"] = _PC16_VALIDATION_TOKEN
-    return True
+    return _set_request_state(request, "_pc16_server_validation", True)
 
 
 def _accept_server_validation_marker(metadata: dict[str, Any]) -> None:
@@ -1264,9 +1305,19 @@ def _accept_server_validation_marker(metadata: dict[str, Any]) -> None:
     metadata.pop("_pc16_validation_token", None)
 
 
-def _classification_headers(kwargs: Any, metadata: Any) -> dict[str, Any] | None:
+def _private_validation(metadata: Any, request: Any) -> bool:
+    """Server validation is this request's state, not another dict's id."""
+
+    if isinstance(metadata, dict) and metadata.get("_pc16_validation_token") is _PC16_VALIDATION_TOKEN:
+        return True
+    return _state_validation(request)
+
+
+def _classification_headers(kwargs: Any, metadata: Any, request: Any = None) -> dict[str, Any] | None:
     headers = _validation_headers(kwargs)
-    server_present = isinstance(metadata, Mapping) and metadata.get(PC16_SERVER_VALIDATION_MARKER) == "present"
+    server_present = _private_validation(metadata, request)
+    if isinstance(metadata, dict):
+        _accept_server_validation_marker(metadata)
     if not server_present:
         return headers
     merged = dict(headers or {})
@@ -1683,10 +1734,7 @@ def _remember_server_workload(request: Any, kind: str) -> None:
         return
     if getattr(state, "_pc16_server_workload_kind", None) == "memory" and kind != "memory":
         return
-    try:
-        setattr(state, "_pc16_server_workload_kind", kind)
-    except Exception:  # noqa: BLE001 - a missing state object is not a label
-        return
+    _set_request_state(request, "_pc16_server_workload_kind", kind)
 
 
 def _server_workload_kind(metadata: Mapping[str, Any]) -> str | None:
@@ -1760,41 +1808,31 @@ def _apply_server_workload_kind(metadata: dict[str, Any], kind: str) -> None:
     _assign_workload_token(metadata, kind)
 
 
-def carry_pc16_server_workload(source: Any, destination: Any) -> None:
-    """Put the process token back after a server copy. A copied object is not it."""
+def _strip_copied_process_objects(body: Any) -> None:
+    """Drop non-JSON process objects. Do not add keys or copy a workload."""
 
-    if not isinstance(source, dict) or not isinstance(destination, dict):
+    if not isinstance(body, dict):
         return
-    source_metadata = _responses_metadata(source, create=False)
-    if not isinstance(source_metadata, dict):
-        return
-    kind = _server_workload_kind(source_metadata)
-    if kind is None:
-        return
-    destination_metadata = _responses_metadata(destination, create=True)
-    if not isinstance(destination_metadata, dict):
-        return
-    _apply_server_workload_kind(destination_metadata, kind)
-    if source_metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
-        destination_metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
+    _strip_live_process_markers(body)
+    metadata = body.get("litellm_metadata")
+    if isinstance(metadata, dict):
+        _strip_live_process_markers(metadata)
+
+
+def carry_pc16_server_workload(source: Any, destination: Any) -> None:
+    """A copied dict does not inherit another request's workload."""
+
+    _strip_copied_process_objects(source)
+    _strip_copied_process_objects(destination)
 
 
 def restamp_pc16_server_workload_body(request: Any, body: Any) -> bool:
-    """Re-stamp the request's server workload onto this body. Do not invent one."""
+    """Strip non-JSON markers. The kind stays on the request, not the body."""
 
     if not isinstance(body, dict):
         return False
-    state = getattr(request, "state", None)
-    kind = getattr(state, "_pc16_server_workload_kind", None) if state is not None else None
-    if kind not in {"ordinary", "subagent", "auto_review", "memory"}:
-        return False
-    metadata = _responses_metadata(body, create=True)
-    if not isinstance(metadata, dict):
-        return False
-    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN and kind != "memory":
-        return True
-    _apply_server_workload_kind(metadata, kind)
-    return True
+    _strip_copied_process_objects(body)
+    return _state_workload_kind(request) is not None
 
 
 def _subagent_header_established(subagent_header: Any) -> bool:
@@ -1849,10 +1887,11 @@ def note_pc16_codex_responses_ingress(
     from the inventory bind. Originator, user-agent, an echoed bearer,
     ``user_id``, and that unverified flag are not either one. Codex-native
     header checks stay a routing decision and are not read here.
-    ``subagent_header`` is a child a caller already established on the
-    server. A client ``x-openai-subagent`` header is not that association.
-    With none, the request stays unstamped. Quota exemption is not read.
-    The token is an in-process object.
+    ``subagent_header`` counts only when this caller passes a value the
+    server already established. Stock ingress does not pass it. A client
+    ``x-openai-subagent`` header is not that association. With none, the
+    request stays unstamped. Quota exemption is not read. The kind is
+    stored on the request, not as an object in the body.
     """
 
     if not isinstance(body, dict):
@@ -1865,17 +1904,15 @@ def note_pc16_codex_responses_ingress(
         request, resolved_alias
     )
     needs_workload = verified_launch or evidenced_route
-    metadata = _responses_metadata(
-        body,
-        create=needs_workload or _validation_header_present(headers),
-    )
-    if metadata is None:
-        return False
     if isinstance(headers, Mapping):
-        stamp_pc16_server_validation_marker(metadata, headers)
+        stamp_pc16_server_validation_marker(body, headers, request=request)
+    metadata = body.get("litellm_metadata")
+    if isinstance(metadata, dict) and isinstance(headers, Mapping):
+        stamp_pc16_server_validation_marker(metadata, headers, request=request)
+    _strip_copied_process_objects(body)
     if not needs_workload:
         return False
-    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
+    if _state_workload_kind(request) == "memory":
         kind = "memory"
     elif _subagent_header_established(subagent_header):
         kind = "subagent"
@@ -1885,9 +1922,6 @@ def note_pc16_codex_responses_ingress(
         return False
     else:
         kind = "ordinary"
-    _apply_server_workload_kind(metadata, kind)
-    if metadata.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
-        kind = "memory"
     _remember_server_workload(request, kind)
     return True
 
@@ -1899,30 +1933,20 @@ def _launch_workload(metadata: Any) -> str | None:
     return None
 
 
-def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]:
+def _server_workload_flags(metadata: Any, kwargs: Any = None, request: Any = None) -> dict[str, bool]:
     """Server workload evidence only. Caller flags stay unknown.
 
-    Memory wins alone when its token is present, including when another
-    server token was also set. Body ``thread_source``, alias strings, and
-    caller booleans are not ingress. No synthetic server token exists, so
-    a client synthetic flag stays false. A server copy may leave the
-    canonical token on a nested body; that token is copied onto this
-    metadata dict before it is removed. Marker keys are then removed
-    even when the value is a copied object, so durable JSON does not
-    keep a stringified sentinel. Classified flags are already set.
+    Memory wins alone when this metadata dict still holds the live process
+    token. Otherwise the kind is the request passed into this callback.
+    Kwargs bodies are not a provenance channel. A new dict does not inherit
+    another request's kind. The live token is then removed from this
+    metadata dict only. Client strings on the request body stay put.
     """
 
-    if isinstance(metadata, dict) and _server_workload_kind(metadata) is None:
-        for nested in _workload_metadata_dicts(kwargs):
-            if nested is metadata:
-                continue
-            kind = _server_workload_kind(nested)
-            if kind is None:
-                continue
-            _apply_server_workload_kind(metadata, kind)
-            if nested.get("_pc16_memory_token") is _PC16_MEMORY_TOKEN:
-                metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
-            break
+    del kwargs
+    kind = _server_workload_kind(metadata) if isinstance(metadata, Mapping) else None
+    if kind is None:
+        kind = _state_workload_kind(request)
     flags = {
         "is_ordinary": False,
         "is_subagent": False,
@@ -1930,51 +1954,12 @@ def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]
         "is_memory": False,
         "is_synthetic": False,
     }
-    if not isinstance(metadata, dict):
-        return flags
-    seen = {
-        name: (metadata.get(key), token) for name, (key, token) in _PC16_WORKLOAD_TOKENS.items()
-    }
-    memory = metadata.get("_pc16_memory_token")
-    if memory is _PC16_MEMORY_TOKEN:
-        flags["is_memory"] = True
-    else:
-        for name, (value, token) in seen.items():
-            if value is token:
-                flags[f"is_{name}"] = True
-    _pop_matched_workload_tokens(metadata)
-    for nested in _workload_metadata_dicts(kwargs):
-        _pop_matched_workload_tokens(nested)
+    if kind in {"ordinary", "subagent", "auto_review", "memory"}:
+        flags[f"is_{kind}"] = True
+    if isinstance(metadata, dict):
+        _pop_matched_workload_tokens(metadata)
+        _strip_live_process_markers(metadata)
     return flags
-
-
-def _workload_metadata_dicts(kwargs: Any) -> list[dict[str, Any]]:
-    """Metadata dicts a callback can still hold after a body copy."""
-
-    if not isinstance(kwargs, Mapping):
-        return []
-    found: list[dict[str, Any]] = []
-    params = kwargs.get("litellm_params")
-    if isinstance(params, Mapping):
-        direct = params.get("metadata")
-        if isinstance(direct, dict):
-            found.append(direct)
-        proxy = params.get("proxy_server_request")
-        body = proxy.get("body") if isinstance(proxy, Mapping) else None
-        if isinstance(body, Mapping):
-            for key in ("litellm_metadata", "metadata"):
-                nested = body.get(key)
-                if isinstance(nested, dict):
-                    found.append(nested)
-    payload = kwargs.get("passthrough_logging_payload")
-    if isinstance(payload, Mapping):
-        body = payload.get("request_body")
-        if isinstance(body, Mapping):
-            for key in ("litellm_metadata", "metadata"):
-                nested = body.get(key)
-                if isinstance(nested, dict):
-                    found.append(nested)
-    return found
 
 
 def _attempt_epoch(value: Any) -> float | None:
@@ -2269,10 +2254,11 @@ def _shipped_classification(
     first_followup: bool | None = None,
     dispatch_relation: str | None = None,
     session_gap_seconds: float | None = None,
+    request: Any = None,
 ) -> dict[str, Any]:
     compaction = _compaction_requested(metadata, identity)
     reason = comparison.get("reason")
-    flags = _server_workload_flags(metadata, kwargs)
+    flags = _server_workload_flags(metadata, kwargs, request)
     relation = dispatch_relation if dispatch_relation in _PC16_SESSION_RELATIONS else "unknown"
     # missing_baseline is not the same session, and scope_mismatch is not a
     # different session. Phase still uses the derived relation, not the reason.
@@ -2288,7 +2274,7 @@ def _shipped_classification(
         )
     try:
         result = function(
-            headers=_classification_headers(kwargs, metadata),
+            headers=_classification_headers(kwargs, metadata, request),
             launch_workload=_launch_workload(metadata),
             is_ordinary=flags["is_ordinary"],
             is_subagent=flags["is_subagent"],
@@ -2872,8 +2858,13 @@ def attach_pc16_generation_evidence(
     call_type: Any = None,
     environment: Any = None,
     deployed_revision: Any = None,
+    request: Any = None,
 ) -> dict[str, Any] | None:
-    """Attach evidence for one generation attempt. Diagnostic failures stay local."""
+    """Attach evidence for one generation attempt. Diagnostic failures stay local.
+
+    ``request`` is the server context for this invocation. It is not written
+    into metadata. Omitting it does not reuse an earlier dict's label.
+    """
     if not isinstance(metadata, dict):
         return None
     _discard_caller_pc16_metadata(metadata)
@@ -2923,6 +2914,7 @@ def attach_pc16_generation_evidence(
             comparison_context=extension_context,
             classification_context=extension_context,
             request_kwargs=call,
+            server_request=request,
         )
         if not isinstance(evidence, dict):
             return evidence
@@ -2979,6 +2971,7 @@ def attach_pc16_cache_evidence(
     comparison_context: Any = None,
     classification_context: Any = None,
     request_kwargs: Any = None,
+    server_request: Any = None,
 ) -> dict[str, Any] | None:
     """Attach evidence onto session-history metadata. Never raises.
 
@@ -3041,6 +3034,7 @@ def attach_pc16_cache_evidence(
                 if isinstance(dispatch.get("session_gap_seconds"), (int, float))
                 and not isinstance(dispatch.get("session_gap_seconds"), bool)
                 else None,
+                request=server_request,
             )
         else:
             classification = _call_optional_extension(
