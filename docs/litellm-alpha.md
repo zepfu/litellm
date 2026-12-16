@@ -167,8 +167,8 @@ wait for both health endpoints before testing.
 The current alpha alias YAML exposes these test paths:
 
 - `basic` references `basic-other`, then low-effort `gpt-6-luna`. The helper
-  orders Cohere, Nous, OpenRouter, Z.AI Flash, then scheduled Alibaba
-  DeepSeek V4.1 Flash.
+  orders Cohere, Nous, OpenRouter, scheduled Alibaba DeepSeek V4.1 Flash,
+  then Z.AI Flash.
 - `work` references `work-other`, then medium-effort `gpt-6.2-sol`. The helper
   orders scheduled `sota-zai`, scheduled Alibaba DeepSeek V4.1 Flash at max
   effort, scheduled `sota-deepseek`, then `sota-moonshot` and `sota-xai`.

@@ -165,8 +165,8 @@ def test_canonical_zai_weekday_exclusion_preserves_alibaba_windows() -> None:
             "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
         ]
         assert models("basic-other", alibaba_open)[-2:] == [
-            "zai_coding_plan/glm-5.3-flash",
             "alibaba_token_plan/deepseek-v4.1-flash-1214",
+            "zai_coding_plan/glm-5.3-flash",
         ]
 
         assert "zai_coding_plan/glm-5.3-flash" not in models("auto-review-other", weekday_peak)
@@ -782,7 +782,7 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
                 ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
                 ("alibaba_token_plan/deepseek-v4-pro", 2),
             ),
-            "basic-other": (("alibaba_token_plan/deepseek-v4.1-flash-1214", 4),),
+            "basic-other": (("alibaba_token_plan/deepseek-v4.1-flash-1214", 3),),
             "expert-other": (("alibaba_token_plan/qwen3.8-max", 0),),
             "auto-review-other": (
                 ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
@@ -814,20 +814,20 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
         basic_open = snapshot_select._select_snapshot_candidates(
             "basic-other", ingress="codex", now_utc=window_start
         )
-        openrouter, zai_flash, alibaba_flash = basic_open[2:5]
+        openrouter, alibaba_flash, zai_flash = basic_open[2:5]
         assert (
             openrouter["selection_priority"],
-            zai_flash["selection_priority"],
             alibaba_flash["selection_priority"],
+            zai_flash["selection_priority"],
         ) == (150, 140, 130)
         assert (
             openrouter["provider"],
-            zai_flash["model"],
             alibaba_flash["model"],
+            zai_flash["model"],
         ) == (
             "openrouter",
-            "zai_coding_plan/glm-5.3-flash",
             "alibaba_token_plan/deepseek-v4.1-flash-1214",
+            "zai_coding_plan/glm-5.3-flash",
         )
     finally:
         snapshot_select.set_active_routing_snapshot(previous)
