@@ -114,8 +114,8 @@ Config-driven alias routing uses:
   `sota-deepseek` (110, `22:00-08:00 UTC+8`), `sota-moonshot` (90), then
   `sota-xai` (80). GLM leaves stay owned by `sota-zai`. Direct `sota-zai`
   stays always selectable.
-- `expert`: `expert-other` (priority 100) → OpenAI/Codex `gpt-6.3-astra`
-  (`codex_responses`, priority 0) with authoritative `reasoning_effort: low`
+- `expert`: `expert-other` (priority 110) → OpenAI/Codex `gpt-6.3-astra`
+  (`codex_responses`, priority 0) with authoritative `reasoning_effort: high`
 - `expert-other`: during `22:00-08:00 UTC+8`, Alibaba `alibaba_token_plan/qwen3.8-max` (100) is admitted before native xAI `xai/grok-4.7` (0)
 - `auto-review` uses `auto-review-other` (100), then low-effort
   `gpt-6-luna` (90).
