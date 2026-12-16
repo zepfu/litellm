@@ -5,18 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-
-@pytest.fixture(autouse=True)
-def _reset_zen_account_selection():
-    from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
-        _selected_zen_provider_account_hash,
-    )
-
-    previous = _selected_zen_provider_account_hash.get()
-    yield
-    _selected_zen_provider_account_hash.set(previous)
-
-
 from litellm.integrations.aawm_agent_identity.constants import (
     _AAWM_SESSION_HISTORY_METADATA_KEYS,
 )
@@ -30,6 +18,17 @@ from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     note_pc16_provider_send,
     resolve_pc16_provider,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_zen_account_selection():
+    from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
+        _selected_zen_provider_account_hash,
+    )
+
+    previous = _selected_zen_provider_account_hash.get()
+    yield
+    _selected_zen_provider_account_hash.set(previous)
 
 
 def _details(cached_tokens, *, present=True):
@@ -1024,6 +1023,10 @@ def test_token_principal_digest_and_user_id_is_not_a_principal() -> None:
 def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
     import json
 
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        mark_pc16_server_sealed_attempt,
+    )
+
     metadata = {
         "session_id": "sealed-session",
         "logical_call_id": "logical-sealed",
@@ -1070,6 +1073,8 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
             }
         },
     }
+    for entry in metadata["codex_prompt_cache_v1"]["attempts"].values():
+        mark_pc16_server_sealed_attempt(entry)
     evidence = attach_pc16_generation_evidence(
         metadata=metadata,
         kwargs={
@@ -1130,6 +1135,7 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
             }
         },
     }
+    mark_pc16_server_sealed_attempt(aborted["codex_prompt_cache_v1"]["attempts"]["1"])
     unsent = attach_pc16_generation_evidence(
         metadata=aborted,
         kwargs={
@@ -1152,3 +1158,258 @@ def test_one_sealed_primary_is_one_attempt_and_pre_send_is_unsent() -> None:
     assert unsent["attempts"]["call-aborted"]["completed_at"] is None
     assert "raw-account-label" not in json.dumps(unsent)
     assert "response_cost_usd" not in unsent
+
+
+def _attempt_counts(evidence: dict) -> dict:
+    attempts = evidence["attempts"]
+    return {
+        attempt_id: (
+            attempt.get("dispatch_kind"),
+            attempt.get("terminal_outcome"),
+            attempt.get("attempt_ordinal"),
+            attempt.get("logical_call_id"),
+            (attempt.get("input") or {}).get("count"),
+            (attempt.get("cached_read") or {}).get("count"),
+        )
+        for attempt_id, attempt in attempts.items()
+    }
+
+
+def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts() -> None:
+    metadata = {
+        "session_id": "same-call-session",
+        "logical_call_id": "logical-same",
+        "codex_prompt_cache_v1": {
+            "attempts": {
+                "1": {
+                    "ordinal": 1,
+                    "litellm_call_id": "call-same",
+                    "terminal_outcome": "completed",
+                    "dispatch_kind": "primary",
+                    "attempt_id": "forged-primary",
+                    "input_tokens": {"state": "reported", "value": 80, "source": "response.usage.input_tokens"},
+                    "cached_tokens": {
+                        "state": "reported",
+                        "value": 9,
+                        "source": "response.usage.input_tokens_details.cached_tokens",
+                    },
+                }
+            }
+        },
+        "previous_models": [
+            {
+                "model": "gpt-6-luna",
+                "custom_llm_provider": "openai",
+                "exception_type": "InternalServerError",
+                "litellm_call_id": "call-same",
+                "metadata": {"attempted_retries": 0},
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 0,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 4,
+                        "cached_tokens_field_present": True,
+                    },
+                },
+            }
+        ],
+    }
+    kwargs = {
+        "litellm_call_id": "call-same",
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+    }
+    final_usage = {
+        "prompt_tokens": 80,
+        "completion_tokens": 3,
+        "prompt_tokens_details": {
+            "cached_tokens": 9,
+            "cached_tokens_field_present": True,
+        },
+    }
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        usage=final_usage,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+    assert evidence is not None
+    attempts = evidence["attempts"]
+    primary = attempts["call-same"]
+    retry = attempts["logical-same:retry:2"]
+    assert primary["dispatch_kind"] == "primary"
+    assert primary["terminal_outcome"] == "failed"
+    assert primary["input"]["count"] == 12
+    assert primary["cached_read"]["count"] == 4
+    assert retry["dispatch_kind"] == "retry"
+    assert retry["terminal_outcome"] == "completed"
+    assert retry["input"]["count"] == 80
+    assert retry["cached_read"]["count"] == 9
+    assert retry["logical_call_id"] == primary["logical_call_id"] == "logical-same"
+    assert retry["attempt_id"] != primary["attempt_id"]
+    assert "forged-primary" not in attempts
+    assert evidence["attempt_id"] == "logical-same:retry:2"
+    replay = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        usage=final_usage,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="dev",
+    )
+    assert replay is not None
+    assert _attempt_counts(replay) == _attempt_counts(evidence)
+
+
+def test_capped_previous_models_keep_sealed_attempt_ids() -> None:
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        mark_pc16_server_sealed_attempt,
+    )
+
+    attempts = {}
+    previous_models = []
+    for ordinal, retries, prompt_tokens in ((4, 3, 40), (5, 4, 50), (6, 5, 60)):
+        sealed = {
+            "ordinal": ordinal,
+            "litellm_call_id": f"call-cap-{ordinal}",
+            "terminal_outcome": "failed",
+            "dispatch_kind": "retry",
+            "attempt_id": f"sealed-cap-{ordinal}",
+            "model": "gpt-6-luna",
+            "input_tokens": {"state": "reported", "value": 1, "source": "response.usage.input_tokens"},
+            "cached_tokens": {"state": "absent", "value": None, "source": None},
+        }
+        mark_pc16_server_sealed_attempt(sealed)
+        attempts[str(ordinal)] = sealed
+        previous_models.append(
+            {
+                "model": "gpt-6-luna",
+                "custom_llm_provider": "openai",
+                "exception_type": "InternalServerError",
+                "litellm_call_id": f"call-cap-{ordinal}",
+                "metadata": {"attempted_retries": retries},
+                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 1},
+            }
+        )
+    dropped = {
+        "ordinal": 2,
+        "litellm_call_id": "call-cap-2",
+        "terminal_outcome": "failed",
+        "dispatch_kind": "retry",
+        "attempt_id": "sealed-cap-2",
+        "model": "gpt-6-luna",
+        "input_tokens": {"state": "reported", "value": 2, "source": "response.usage.input_tokens"},
+        "cached_tokens": {"state": "absent", "value": None, "source": None},
+    }
+    mark_pc16_server_sealed_attempt(dropped)
+    attempts["2"] = dropped
+    evidence = attach_pc16_generation_evidence(
+        metadata={
+            "session_id": "cap-session",
+            "logical_call_id": "logical-cap",
+            "codex_prompt_cache_v1": {"attempts": attempts},
+            "previous_models": previous_models,
+        },
+        kwargs={
+            "litellm_call_id": "call-final",
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage={"prompt_tokens": 99, "completion_tokens": 1},
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    assert evidence is not None
+    stored = evidence["attempts"]
+    assert set(stored) == {"sealed-cap-4", "sealed-cap-5", "sealed-cap-6", "call-final"}
+    assert stored["sealed-cap-4"]["attempt_ordinal"] == 4
+    assert stored["sealed-cap-4"]["input"]["count"] == 40
+    assert stored["sealed-cap-5"]["input"]["count"] == 50
+    assert stored["sealed-cap-6"]["input"]["count"] == 60
+    assert stored["call-final"]["input"]["count"] == 99
+    assert "sealed-cap-2" not in stored
+    for fresh in ("logical-cap:retry:1", "logical-cap:retry:2", "logical-cap:retry:3"):
+        assert fresh not in stored
+
+
+def test_preflight_false_is_unsent_and_a_missing_flag_is_not() -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+    from litellm.proxy._types import ProxyException
+
+    def _kwargs(call_id: str) -> dict:
+        return {
+            "litellm_call_id": call_id,
+            "custom_llm_provider": "nous",
+            "model": "stealth/ox-alpha",
+            "response_cost": 3.5,
+            "litellm_params": {
+                "metadata": {
+                    "session_id": f"session-{call_id}",
+                    "logical_call_id": f"logical-{call_id}",
+                    "usage_input_tokens": 40,
+                    "usage_output_tokens": 8,
+                    "usage_total_tokens": 48,
+                    "response_cost": 3.5,
+                }
+            },
+            "standard_logging_object": {
+                "metadata": {},
+                "request_tags": [],
+                "response_cost": 3.5,
+                "response": {"usage": {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48}},
+            },
+        }
+
+    preflight = ProxyException(
+        message="Nous credential preflight failed.",
+        type="invalid_request_error",
+        param="model",
+        code=400,
+    )
+    preflight.attempted_provider_call = False
+    unsent_kwargs = _kwargs("preflight")
+    unsent_kwargs["exception"] = preflight
+    unsent = identity._pc16_failure_generation_record(
+        unsent_kwargs,
+        preflight,
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert unsent is not None
+    assert unsent["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
+    assert unsent["input_tokens"] == 0
+    assert unsent["output_tokens"] == 0
+    assert unsent["total_tokens"] == 0
+    assert unsent.get("response_cost_usd") in (None, 0, 0.0)
+
+    sent = ProxyException(
+        message="upstream failed",
+        type="internal_server_error",
+        param="model",
+        code=500,
+    )
+    sent_kwargs = _kwargs("sent")
+    sent_kwargs["exception"] = sent
+    billed = identity._pc16_failure_generation_record(
+        sent_kwargs,
+        {"usage": {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48}},
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert billed is not None
+    assert billed["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    assert billed["input_tokens"] == 40
+    assert billed["output_tokens"] == 8
+
+    text_kwargs = _kwargs("text")
+    text_kwargs["exception"] = RuntimeError("pre_send_aborted before the socket")
+    text_unsent = identity._pc16_failure_generation_record(
+        text_kwargs,
+        None,
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert text_unsent is not None
+    assert text_unsent["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
+    assert text_unsent["input_tokens"] == 0
+    assert text_unsent.get("response_cost_usd") in (None, 0, 0.0)
