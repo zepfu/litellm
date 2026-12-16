@@ -14,6 +14,8 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 PC16_CACHE_EVIDENCE_KEY = "pc16_cache_evidence_v1"
@@ -940,30 +942,123 @@ def _standard_status_is_incomplete(standard: Mapping[str, Any]) -> bool:
     return False
 
 
-def _process_fork_release() -> str | None:
-    """Local fork release of this process. A metadata string is not that release."""
+_CHECKOUT_PARENTS = 3
+_GIT_TEXT_LIMIT = 128
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _read_limited(path: Path) -> str | None:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.read(_GIT_TEXT_LIMIT)
+    except OSError:
+        return None
+
+
+def _sha_text(value: str | None) -> str | None:
+    if not value or not value.strip():
+        return None
+    line = value.strip().splitlines()[0].strip().lower()
+    if _GIT_SHA_RE.fullmatch(line):
+        return line
+    return None
+
+
+def _ref_file(git_dir: Path, ref: str) -> Path | None:
+    parts = ref.split("/")
+    if len(parts) < 2 or parts[0] != "refs" or any(part in {"", ".", ".."} for part in parts):
+        return None
+    candidate = git_dir.joinpath(*parts)
+    try:
+        candidate.resolve().relative_to(git_dir.resolve())
+    except (OSError, ValueError):
+        return None
+    return candidate
+
+
+def _git_dir(root: Path) -> Path | None:
+    entry = root / ".git"
+    if entry.is_dir():
+        return entry
+    if not entry.is_file():
+        return None
+    text = _read_limited(entry)
+    if text is None or not text.strip():
+        return None
+    line = text.strip().splitlines()[0].strip()
+    prefix = "gitdir:"
+    if not line.startswith(prefix):
+        return None
+    raw = line[len(prefix) :].strip()
+    if not raw or "\x00" in raw:
+        return None
+    git_dir = Path(raw)
+    if not git_dir.is_absolute():
+        git_dir = entry.parent / git_dir
+    if not git_dir.is_dir():
+        return None
+    return git_dir
+
+
+def _sha_at_ref(git_dir: Path, ref: str) -> str | None:
+    direct = _ref_file(git_dir, ref)
+    if direct is not None:
+        found = _sha_text(_read_limited(direct))
+        if found is not None:
+            return found
+    common_text = _read_limited(git_dir / "commondir")
+    if common_text is None or not common_text.strip():
+        return None
+    common = Path(common_text.strip().splitlines()[0].strip())
+    if not common.is_absolute():
+        common = git_dir / common
+    if not common.is_dir():
+        return None
+    loose = _ref_file(common, ref)
+    if loose is None:
+        return None
+    return _sha_text(_read_limited(loose))
+
+
+@lru_cache(maxsize=1)
+def _deployment_checkout_revision() -> str | None:
+    """Checkout HEAD for this process. One read. Package versions are not a revision."""
 
     try:
-        from litellm.integrations.aawm_agent_identity import (
-            _derive_fork_version,
-            _resolve_runtime_litellm_version,
-        )
-    except Exception:  # noqa: BLE001 - a missing identity helper leaves the field empty
+        root = Path(__file__).resolve().parents[_CHECKOUT_PARENTS]
+    except (IndexError, OSError):
         return None
-    return _clean_text(_derive_fork_version(_resolve_runtime_litellm_version()))
+    package = root / "litellm"
+    try:
+        owned = Path(__file__).resolve().is_relative_to(package.resolve())
+    except (OSError, ValueError):
+        return None
+    if not owned or not (package / "__init__.py").is_file():
+        return None
+    git_dir = _git_dir(root)
+    if git_dir is None:
+        return None
+    head = _read_limited(git_dir / "HEAD")
+    sha = _sha_text(head)
+    if sha is not None:
+        return sha
+    if head is None or not head.strip():
+        return None
+    line = head.strip().splitlines()[0].strip()
+    prefix = "ref:"
+    if not line.startswith(prefix):
+        return None
+    ref = line[len(prefix) :].strip()
+    if not ref.startswith("refs/"):
+        return None
+    return _sha_at_ref(git_dir, ref)
 
 
 def _revision_for_pc16(metadata: Mapping[str, Any], supplied: Any) -> str | None:
-    """PC16 revision. A caller fork version does not replace the process release."""
+    """PC16 revision from the process checkout. Caller version strings are not used."""
 
-    supplied_text = _clean_text(supplied)
-    caller_fork = _clean_text(metadata.get("litellm_fork_version"))
-    if caller_fork is None:
-        return supplied_text
-    derived = _process_fork_release()
-    if caller_fork == derived:
-        return supplied_text or derived
-    return derived
+    del metadata, supplied
+    return _deployment_checkout_revision()
 
 
 def _sealed_namespace_logical_id(metadata: Mapping[str, Any]) -> str | None:

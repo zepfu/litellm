@@ -1769,18 +1769,18 @@ def _body_flag_record(flag: dict) -> dict:
         {"aawm_logical_call_id": "forged-logical"},
         {"aawm_stream_recovery_parent_litellm_call_id": "forged-logical"},
         {"litellm_fork_version": "forged-fork-revision"},
+        {"litellm_version": "caller-fake-version"},
+        {"litellm_version": "1.2.3+fake2"},
     ],
 )
 def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
-    from litellm.integrations.aawm_agent_identity import (
-        _derive_fork_version,
-        _resolve_runtime_litellm_version,
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        _deployment_checkout_revision,
     )
 
     record = _body_flag_record(flag)
     evidence = record["metadata"]["pc16_cache_evidence_v1"]
-    version = _resolve_runtime_litellm_version()
-    derived = _derive_fork_version(version)
+    revision = evidence["deployed_revision"]
     assert evidence["dispatch_kind"] == "primary"
     assert evidence["attempt_ordinal"] == 1
     assert evidence["terminal_outcome"] == "completed"
@@ -1789,8 +1789,18 @@ def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
     assert evidence["input"]["count"] == 80
     assert evidence["cached_read"]["count"] == 9
     assert set(evidence["attempts"]) == {"call-body-primary"}
-    if "litellm_fork_version" in flag:
-        assert evidence["deployed_revision"] == derived
+    assert revision == _deployment_checkout_revision()
+    assert revision not in {
+        "caller-fake-version",
+        "fake2",
+        "1.2.3+fake2",
+        "aawm.139",
+        "1.82.3+aawm.139",
+        "forged-fork-revision",
+    }
+    if isinstance(revision, str):
+        assert len(revision) == 40
+    if flag.get("litellm_fork_version"):
         assert record["litellm_fork_version"] == "forged-fork-revision"
-    else:
-        assert evidence["deployed_revision"] == (derived or version)
+    if flag.get("litellm_version"):
+        assert record["litellm_version"] == flag["litellm_version"]
