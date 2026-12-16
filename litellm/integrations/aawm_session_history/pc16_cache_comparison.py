@@ -29,6 +29,9 @@ _COMPARISON_EXCEEDED_BOUND = "comparison_exceeded_bound"
 # Newest eligible attempts kept per session chain, plus the compaction
 # boundary that still gates them. This is not the 600-second gap convention.
 _PREDECESSOR_CHAIN_BOUND = 32
+# Distinct session keys retained in-process. Eviction uses acceptance
+# sequence, not a clock and not the ten-minute comparison convention.
+_PREDECESSOR_REGISTRY_KEY_BOUND = 128
 
 # provider_account_hash is an unkeyed SHA-256 of the selected credential, not
 # an HMAC under a proxy secret. Fall back to the deployment salt or master key
@@ -723,21 +726,46 @@ def _intervals_overlap(prior: dict, current: dict) -> bool:
     return start < prior_end and prior_start < end
 
 
+def _attempt_seq(attempt: dict) -> int:
+    seq = attempt.get("_pc16_seq")
+    if isinstance(seq, int) and not isinstance(seq, bool):
+        return seq
+    return 0
+
+
+def _stored_frontier(attempt: dict) -> float | None:
+    frontier = attempt.get("_pc16_sort_stamp")
+    if isinstance(frontier, bool) or not isinstance(frontier, (int, float)):
+        return None
+    return float(frontier)
+
+
+def _attempt_sort_key(attempt: dict) -> tuple[float, int, int]:
+    """Order by stamp. A missing stamp is the stored frontier, not +infinity.
+
+    Real stamps use placement 0. An unstamped attempt placed at the newest
+    stamp already in the chain uses placement 1 so it sorts after that stamp
+    and before any later higher stamp. Two real stamps never reorder by
+    acceptance sequence ahead of stamp order.
+    """
+
+    seq_value = _attempt_seq(attempt)
+    stamp = _dispatch_stamp(attempt)
+    if stamp is not None:
+        return (stamp, 0, seq_value)
+    frontier = _stored_frontier(attempt)
+    if frontier is None:
+        return (0.0, 0, seq_value)
+    return (frontier, 1, seq_value)
+
+
 def _dispatched_before(prior: dict, current: dict) -> bool:
     current_stamp = _as_epoch(current.get("started_at"))
     if current_stamp is None:
         return True
-    prior_stamp = _dispatch_stamp(prior)
-    if prior_stamp is None:
-        return True
-    return prior_stamp < current_stamp
-
-
-def _attempt_sort_key(attempt: dict) -> tuple:
-    stamp = _dispatch_stamp(attempt)
-    seq = attempt.get("_pc16_seq")
-    seq_value = seq if isinstance(seq, int) else 0
-    return (stamp is None, stamp or 0.0, seq_value)
+    if _dispatch_stamp(prior) is None and _stored_frontier(prior) is None:
+        return False
+    return _attempt_sort_key(prior)[0] < current_stamp
 
 
 def _remember_dispatch(attempt: dict, *, overlap: bool, first_followup: bool | None) -> None:
@@ -819,11 +847,14 @@ def lookup_pc16_registered_predecessor(
         return None, None
     key = _session_key(attempt)
     if key is None:
+        attempt["_pc16_chain_truncated"] = False
         _remember_dispatch(attempt, overlap=False, first_followup=None)
         return None, None
     with _registry_lock:
         stored = _PREDECESSOR_REGISTRY.get(key)
         attempts = [copy.deepcopy(item) for item in stored] if isinstance(stored, list) else []
+    chain_truncated = any(item.get("_pc16_chain_truncated") is True for item in attempts)
+    attempt["_pc16_chain_truncated"] = chain_truncated
     ordered = [item for item in attempts if isinstance(item, dict) and _dispatched_before(item, attempt)]
     ordered.sort(key=_attempt_sort_key)
     overlap = False
@@ -856,11 +887,15 @@ def lookup_pc16_registered_predecessor(
         break
     first_followup = None
     if isinstance(chosen, dict):
-        first_followup = _older_content_count(ordered, chosen) == 1
+        older = _older_content_count(ordered, chosen)
+        # A dropped prefix makes the oldest visible content attempt unsupported.
+        if older > 1 or (older == 1 and not chain_truncated):
+            first_followup = older == 1
     _remember_dispatch(attempt, overlap=overlap, first_followup=first_followup)
     if not isinstance(chosen, dict):
         return None, reason
-    chosen.pop("_pc16_seq", None)
+    for private in ("_pc16_seq", "_pc16_sort_stamp", "_pc16_chain_truncated"):
+        chosen.pop(private, None)
     return chosen, reason
 
 
@@ -907,7 +942,13 @@ def _acceptance_candidate(record: dict) -> dict | None:
     if kind.casefold() in _REJECTED_DISPATCH_KINDS:
         return None
     candidate = copy.deepcopy(bounded)
-    for private in ("_pc16_overlap", "_pc16_first_followup", "_pc16_seq"):
+    for private in (
+        "_pc16_overlap",
+        "_pc16_first_followup",
+        "_pc16_seq",
+        "_pc16_sort_stamp",
+        "_pc16_chain_truncated",
+    ):
         candidate.pop(private, None)
     if exceeded:
         candidate["fingerprint_exceeded_bound"] = True
@@ -926,7 +967,13 @@ def _acceptance_candidate(record: dict) -> dict | None:
 
 
 def _trim_predecessor_chain(chain: list[dict]) -> list[dict]:
-    """Keep the newest eligible attempts and the compaction boundary gating them."""
+    """Keep the newest eligible attempts and the compaction boundary gating them.
+
+    A length drop sticks on the surviving same-side attempts so the oldest
+    retained content attempt is not later treated as the first follow-up.
+    A newer compaction boundary starts a new side and does not inherit that
+    prefix loss.
+    """
 
     items = [item for item in chain if isinstance(item, dict)]
     compactions = [item for item in items if _is_compaction(item)]
@@ -935,11 +982,65 @@ def _trim_predecessor_chain(chain: list[dict]) -> list[dict]:
     if boundary is not None:
         boundary_key = _attempt_sort_key(boundary)
         eligible = [item for item in eligible if _attempt_sort_key(item) > boundary_key]
+    length_truncated = len(eligible) > _PREDECESSOR_CHAIN_BOUND
+    prefix_truncated = any(item.get("_pc16_chain_truncated") is True for item in eligible)
+    truncated = length_truncated or prefix_truncated
     eligible.sort(key=_attempt_sort_key, reverse=True)
     kept = {id(item) for item in eligible[:_PREDECESSOR_CHAIN_BOUND]}
     if boundary is not None:
         kept.add(id(boundary))
-    return [item for item in chain if isinstance(item, dict) and id(item) in kept]
+    trimmed = [item for item in chain if isinstance(item, dict) and id(item) in kept]
+    for item in trimmed:
+        if truncated:
+            item["_pc16_chain_truncated"] = True
+        else:
+            item.pop("_pc16_chain_truncated", None)
+    return trimmed
+
+
+def _place_unstamped_attempt(candidate: dict, chain: list[dict]) -> None:
+    """Pin a missing stamp at the newest stamp already accepted.
+
+    Later higher stamps still sort after it. A late flush with an older real
+    stamp sorts before it and cannot jump ahead of a newer stamped send.
+    """
+
+    if _dispatch_stamp(candidate) is not None:
+        candidate.pop("_pc16_sort_stamp", None)
+        return
+    frontier = 0.0
+    for item in chain:
+        if isinstance(item, dict):
+            frontier = max(frontier, _attempt_sort_key(item)[0])
+    candidate["_pc16_sort_stamp"] = frontier
+
+
+def _chain_acceptance_seq(chain: list) -> int:
+    newest = 0
+    if not isinstance(chain, list):
+        return newest
+    for item in chain:
+        if isinstance(item, dict):
+            newest = max(newest, _attempt_seq(item))
+    return newest
+
+
+def _evict_predecessor_registry_keys() -> None:
+    """Drop the least recently accepted session key until the key cap holds.
+
+    Acceptance order is the registry sequence already stored on attempts.
+    The cap is not a provider TTL and not the ten-minute gap convention.
+    """
+
+    while len(_PREDECESSOR_REGISTRY) > _PREDECESSOR_REGISTRY_KEY_BOUND:
+        oldest = min(
+            _PREDECESSOR_REGISTRY,
+            key=lambda registry_key: (
+                _chain_acceptance_seq(_PREDECESSOR_REGISTRY[registry_key]),
+                registry_key,
+            ),
+        )
+        _PREDECESSOR_REGISTRY.pop(oldest, None)
 
 
 def record_pc16_durable_acceptance(records: list) -> None:
@@ -949,9 +1050,12 @@ def record_pc16_durable_acceptance(records: list) -> None:
     durable set. An older flush does not replace a newer eligible attempt.
     Retries, fallbacks, parallel branches, reservations, overlap, proxy
     response-cache hits, and incomplete terminals are not stored. Compaction
-    stays in the chain so the next request cannot match across it. The chain
-    keeps the newest eligible attempts and that compaction boundary. Callers
-    must invoke this only after persist has succeeded.
+    stays in the chain so the next request cannot match across it. An
+    unstamped compaction is placed at the newest stamp already accepted, not
+    after later stamped sends. The chain keeps the newest eligible attempts
+    and that compaction boundary. The registry keeps a finite number of
+    session keys and evicts by acceptance sequence, not by a time TTL.
+    Callers must invoke this only after persist has succeeded.
     """
 
     if not isinstance(records, list):
@@ -974,5 +1078,7 @@ def record_pc16_durable_acceptance(records: list) -> None:
             attempt_id = candidate.get("attempt_id")
             chain = [item for item in chain if not isinstance(item, dict) or item.get("attempt_id") != attempt_id]
             candidate["_pc16_seq"] = _next_registry_seq()
+            _place_unstamped_attempt(candidate, chain)
             chain.append(candidate)
             _PREDECESSOR_REGISTRY[key] = _trim_predecessor_chain(chain)
+            _evict_predecessor_registry_keys()

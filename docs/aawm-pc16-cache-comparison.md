@@ -14,11 +14,21 @@ completed, with the same trusted principal, environment, session digest,
 provider, model, and account-scope digest. Building a history record does not
 advance that predecessor. It is recorded only after durable terminal
 acceptance of a completed primary. A later flush of an older attempt does not
-replace a newer eligible predecessor. A different trusted principal does not
-share that predecessor. A restart leaves the in-process registry empty. Each session chain keeps at
-most 32 newest eligible attempts and the compaction boundary that still gates
-them. Older eligible attempts are dropped. That cap is not the 600-second
-comparison gap convention.
+replace a newer eligible predecessor. Two attempts that both have dispatch
+timestamps still order by those timestamps, so a late flush of an older
+stamped attempt does not jump ahead of a newer stamped send. A compaction
+with no dispatch timestamp is placed at the newest stamp already accepted.
+It does not sort after later stamped sends. Those later sends match the
+newest post-compaction predecessor. The boundary still stops a match across
+the compaction. A different trusted principal does not share that
+predecessor. A restart leaves the in-process registry empty. Each session
+chain keeps at most 32 newest eligible attempts and the compaction boundary
+that still gates them. Older eligible attempts are dropped. The registry
+also keeps at most 128 session keys and evicts the key whose newest
+acceptance sequence is oldest. That eviction is not a time TTL. Neither cap
+is the 600-second comparison gap convention or a provider cache TTL. When
+the 32-attempt cap drops an older prefix, the oldest retained attempt is
+not reported as the first follow-up; that flag stays unknown.
 
 The verified principal is the proxy auth object's `api_key_hash` or
 `user_api_key_hash`. A caller-supplied hash, arbitrary hex, metadata field,
@@ -44,8 +54,8 @@ provider, model, environment, or session differs is not skipped in favor of
 an older match.
 Key rotation is an `account_scope_digest` change. The caller records
 `scope_mismatch` when that nearer attempt existed but failed scope. No
-baseline yields `missing_baseline` or `first_request`. There is no false
-match.
+baseline yields `missing_baseline`. This comparison does not produce
+`first_request`. There is no false match.
 
 `retention_expired` is an explicit flag supplied on the candidate. The walk
 stops at that candidate. An older attempt is not accepted in its place, and
