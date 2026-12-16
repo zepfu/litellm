@@ -576,7 +576,9 @@ window and presets `48h` and `7d`, uses 45 seconds only when
 `--statement-timeout-seconds` is omitted. A shorter window, including presets
 `1h` and `24h`, stays at 15 seconds. An explicit value, including 15, 14, or
 16, is kept. The maximum is 60 seconds. The timeout is set on a `READ ONLY`
-transaction. This report does not set the Dashboard Shell timeout, and it
+transaction. That transaction also sets `jit` off for this statement only.
+It does not change the server setting. The 15 and 45 second defaults stay
+in place. This report does not set the Dashboard Shell timeout, and it
 does not change database-wide settings or add an index. Workload and phase
 filters, including `--workload ordinary --phase warm --environment
 litellm-alpha --limit 200`, are applied after the `start_time` and
@@ -665,10 +667,16 @@ requires that match to be true. A known predecessor that does not match is
 `new` and phase `cold` apply when `comparison.reason` is `first_request`,
 when trusted `classification.session_relation` is `new_session`, or when
 this dispatch is the earliest non-null dispatch for that session and
-environment. `history_kind` `idle` and phase `cold` apply for trusted
-`idle_gap`, including when an explicit predecessor is outside the
-lookbehind, or when the gap is greater than `comparison_gap_seconds`.
-Those two relations are kept before an unresolved link is called `unknown`.
+environment. `history_kind` `idle` applies for trusted `idle_gap`,
+including when an explicit predecessor is outside the lookbehind, or when
+the gap is greater than `comparison_gap_seconds`. Phase stays `cold` for
+that idle relation
+except when the producer phase is `compaction` or `post_compaction`, or
+`comparison.reason` is `compaction_boundary`. Those stay
+`compaction` or `post_compaction` while history stays `idle`.
+`compaction_boundary` has no predecessor id, and this report does not
+invent one. `new_session` and `idle_gap` are kept before an unresolved link
+is called `unknown`.
 A missing lookbehind predecessor is otherwise `unknown`, not `new`. Phase
 `warm` and `history_kind` `continuing` apply when the gap is in
 `[0, comparison_gap_seconds]`, the route did not switch, and either there
@@ -680,12 +688,13 @@ predecessor with no trusted account does not become warm or
 accounts make phase `unknown`, `history_kind` `unknown`, and `scope_break`
 true. `identity_unavailable` forces phase and history `unknown` and
 `scope_break` false. An explicit link that is missing or not trusted is
-rejected before a producer `phase` is trusted. Otherwise a producer `phase`
-still wins over the computed phase. `first_followup` is true only for the
-first warm send after a cold or compaction send. The boundary and the
-session lag use one order: dispatch time, attempt ordinal, row id, then
-attempt id. A non-send does not move that boundary. `post_compaction` is
-false.
+rejected before a producer `warm` phase is trusted. Producer `compaction`
+and `post_compaction` stay in effect when history is `idle`. Otherwise a
+producer `phase` still wins over the computed phase. `first_followup` is
+true only for the first warm send after a cold or compaction send. The
+boundary and the session lag use one order: dispatch time, attempt
+ordinal, row id, then attempt id. A non-send does not move that boundary.
+`post_compaction` is false.
 
 Dedup keeps each dispatched attempt. The key includes the resolved
 provider, model, and endpoint, the account scope, and the session, then

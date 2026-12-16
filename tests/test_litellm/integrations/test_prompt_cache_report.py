@@ -24,6 +24,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.query_prompt_cache import (
     SQL_PATH,
+    _psql_script,
     build_report_parameters,
     fetch_prompt_cache_report,
     fetch_prompt_cache_report_text,
@@ -437,6 +438,11 @@ def test_sql_file_is_one_read_only_select() -> None:
         elif isinstance(node, ast.ImportFrom):
             imported.append(node.module or "")
     assert not any("aawm_session_history" in name or name.endswith("writer") for name in imported)
+    script = _psql_script("SELECT 1 AS report", "{}", 15)
+    assert "SET LOCAL jit = off;" in script
+    assert "SET LOCAL statement_timeout = '15s';" in script
+    assert "ALTER SYSTEM" not in script
+    assert "jit = on" not in script
 
 
 def test_cli_rejects_bad_bounds_without_querying() -> None:
@@ -2528,3 +2534,42 @@ def test_found_predecessor_without_an_account_is_not_warm(database: str) -> None
     assert detail["gap_seconds"] is None
     assert detail["timing"]["predecessor_end_time"] is None
     assert detail["predecessor"]["input_tokens"] is None
+
+
+def test_post_compaction_stays_when_history_is_idle(database: str) -> None:
+    idle_after = _evidence(
+        attempt_id="after-boundary",
+        cached_read=_count("explicit_zero"),
+        input_count=_count("positive", 4),
+        phase="post_compaction",
+        first_followup=False,
+        comparison={
+            "availability": "available",
+            "reason": "compaction_boundary",
+        },
+    )
+    idle_after["classification"]["session_relation"] = "idle_gap"
+    _insert(
+        database,
+        [
+            _row(
+                "after-boundary",
+                "compact-idle",
+                "2026-12-15T10:12:00Z",
+                metadata={"pc16_cache_evidence_v1": idle_after},
+            ),
+            _row("historical-after", "compact-hist", "2026-12-15T11:12:00Z"),
+            _row("historical-compact", "compact-hist", "2026-12-15T11:00:00Z", is_compact_summary=True),
+        ],
+    )
+    report = _report(database, details=True)
+    _assert_contract(report)
+    produced = _group(report, phase="post_compaction", history_kind="idle", estimate_quality="producer")
+    assert produced["attempts"] == 1
+    assert produced["first_followup"] is False
+    detail = next(item for item in report["details"] if item["call_id"] == "after-boundary")
+    assert detail["predecessor_call_id"] is None
+    assert detail["comparison_reason"] == "compaction_boundary"
+    historical = _group(report, phase="post_compaction", estimate_quality="historical")
+    assert historical["history_kind"] == "idle"
+    assert historical["first_followup"] is False
