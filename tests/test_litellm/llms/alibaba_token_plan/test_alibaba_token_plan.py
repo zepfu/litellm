@@ -43,6 +43,7 @@ def test_catalog_constant_is_metadata_only() -> None:
         "qwen3.7-max",
         "qwen3.8-flash",
         "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1214",
         "deepseek-v4-pro",
         "glm-5.3",
     }
@@ -244,6 +245,28 @@ def test_should_send_the_raw_provider_model_with_the_existing_key(
     assert "sota-alibaba" not in request.content.decode()
 
 
+@pytest.mark.parametrize(
+    ("model", "effort_params", "expected_wire_effort"),
+    (
+        ("deepseek-v4.1-flash", {"reasoning_effort": "high"}, "high"),
+        ("deepseek-v4.1-flash-1214", {"reasoning_effort": "max"}, "max"),
+        ("deepseek-v4.1-flash-1214", {"reasoning": {"effort": "low"}}, "low"),
+    ),
+)
+def test_should_map_deepseek_flash_reasoning_effort_from_catalog(
+    model: str, effort_params: dict, expected_wire_effort: str
+) -> None:
+    body = AlibabaTokenPlanChatConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params=effort_params,
+        litellm_params={},
+        headers={},
+    )
+    assert body["model"] == model
+    assert body["reasoning_effort"] == expected_wire_effort
+
+
 def test_should_load_all_token_plan_models_from_the_bundled_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -256,8 +279,11 @@ def test_should_load_all_token_plan_models_from_the_bundled_catalog(
         assert model_info["litellm_provider"] == "alibaba_token_plan"
         assert model_info["mode"] == "chat"
         assert model_info["supports_function_calling"] is True
+        assert model_info["supports_tool_choice"] is True
+        assert model_info["supports_reasoning"] is True
         assert model_info["supports_parallel_function_calling"] is True
         assert model_info["namespace_tool_function_adapters"]["collaboration"]
+        assert model_info["custom_tool_function_adapters"] == ["apply_patch"]
 
 
 _QWEN_TOKEN_PLAN_MODELS_WITH_MULTI_AGENT_V1 = (

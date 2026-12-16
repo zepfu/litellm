@@ -23,19 +23,21 @@ alias routes remain separate.
 - `alibaba_token_plan/qwen3.7-max`
 - `alibaba_token_plan/qwen3.8-flash`
 - `alibaba_token_plan/deepseek-v4.1-flash`
+- `alibaba_token_plan/deepseek-v4.1-flash-1214`
 - `alibaba_token_plan/deepseek-v4-pro`
 - `alibaba_token_plan/glm-5.4`
 - `alibaba_token_plan/glm-5.3`
 
-The configured DeepSeek Flash model is `deepseek-v4.1-flash`; the provider
-receives that exact unprefixed ID.
+The stable DeepSeek Flash model is `deepseek-v4.1-flash`. The dated
+`deepseek-v4.1-flash-1214` model is a separate direct model ID. The provider
+receives each exact unprefixed ID. Both are Token Plan text models with
+reasoning and visual understanding.
 
 `deepseek-v4.1-flash-1017` remains an unresolved provider identifier. Retained
-evidence does not establish exact equivalence to `deepseek-v4.1-flash`, active
-Token Plan entitlement, or a separate reference tariff. It is intentionally
-absent from this provider's model metadata and reference catalog; do not apply
-the current Flash reference rates to it until exact provider evidence is
-available.
+evidence does not establish exact equivalence to either qualified Flash ID,
+active Token Plan entitlement, or a separate reference tariff. It is
+intentionally absent from this provider's model metadata and reference
+catalog. Do not apply the current Flash reference rates to it.
 
 ## Reasoning effort
 
@@ -53,7 +55,7 @@ body. Source: the QwenCloud OpenAI chat API reference.
 | `qwen3.7-max`, `qwen3.7-plus` | `max` when set | `enable_thinking=true`. `reasoning_effort` is not a supported wire field |
 | `deepseek-v4-pro`, `glm-5.3` | `max` | `reasoning_effort=max` (native `high` or `max`; `low`/`medium` map to `high`; `xhigh` maps to `max`) |
 | `glm-5.4` | `max` | `reasoning_effort=max` (native `low`, `high`, or `max`; `medium` maps to `high`; `xhigh` maps to `max`) |
-| `deepseek-v4.1-flash` | omitted | no effort field; provider default is `high` |
+| `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214` | omitted | no effort field; provider default is `high` |
 | `qwen3.8-flash` | omitted | no effort field; provider default is unchanged |
 | `qwen3.8-max-preview` | — | reasoning effort is rejected |
 
@@ -190,10 +192,12 @@ explicit-cache-read, explicit-cache-write, and output tokens. Qwen 3.7 Max uses
 Retained Qwen 3.6 Flash reference tiers use
 `$0.25/$0.025/$0.025/$0.3125/$1.50` through 256K whole-request input tokens
 and `$1/$0.10/$0.10/$1.25/$4` through 1M. Output tokens do not select that
-tier. DeepSeek V4.1 Flash uses `$0.30/$0.03/$1.20` for input,
-implicit-cache-read, and output; GLM 5.2 and 5.3 use `$1.40/$0.28/$4.40`;
-DeepSeek V4 Pro uses `$2.40/$0.20/$4.80`. The dated
-`deepseek-v4-pro-0813` tariff is not assigned to the current alias.
+tier. DeepSeek V4.1 Flash and `deepseek-v4.1-flash-1214` use
+`$0.30/$0.006/$1.20` for input, implicit-cache-read, and output. The
+context-cache page sets that fixed standard cached-input price for both IDs
+in all regions. GLM 5.2 and 5.3 use `$1.40/$0.28/$4.40`, and DeepSeek V4 Pro
+uses `$2.40/$0.20/$4.80`. The dated `deepseek-v4-pro-0813` tariff is not
+assigned to the current alias.
 
 These direct list rates are distinct from Token Plan subscription economics and
 do not claim the subscription invoice cost. Off-peak PAYG and promotional
