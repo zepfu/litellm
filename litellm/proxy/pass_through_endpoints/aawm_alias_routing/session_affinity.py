@@ -6736,6 +6736,18 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
             and _validation_status()[0]
         )
 
+    def _owner_failure_phase(exc: BaseException) -> Optional[str]:
+        if not terminal_wire_path or not isinstance(exc, HTTPException):
+            return None
+        detail = exc.detail
+        error = detail.get("error") if isinstance(detail, Mapping) else None
+        if (
+            not isinstance(error, Mapping)
+            or error.get("code") != _SESSION_OWNER_REDISPATCH_ERROR_CODE
+        ):
+            return None
+        return str(detail.get("failure_phase") or failure_phase)[:128]
+
     def _cancelled_after_valid_terminal(cause: BaseException) -> bool:
         return (
             finalization_task is None
@@ -6797,6 +6809,26 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
         return release_result, cleanup_error
 
     async def _run_finalization(
+        success: bool,
+        cause: Optional[BaseException],
+    ) -> None:
+        try:
+            await _settle_lease(success, cause)
+        except HTTPException as exc:
+            phase = _owner_failure_phase(exc)
+            if not phase or not wire_trace.terminal_wire_committed:
+                raise
+            # Keep a delivered result distinct from a failed lease mutation.
+            wire_trace.metadata["session_owner_finalization_failure"] = phase
+            observe(
+                "finalization_task_raised",
+                error=exc,
+                requested_success=success,
+                iterator=wrapped_iterator,
+                finalization_task=finalization_task,
+            )
+
+    async def _settle_lease(
         success: bool,
         cause: Optional[BaseException],
     ) -> None:
@@ -7103,7 +7135,7 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                     finalization_task=finalization_task,
                 )
             renewal_error = _renewal_error()
-            if renewal_error is not None:
+            if renewal_error is not None and not terminal_delivered:
                 observe(
                     "renewal_failed",
                     renewal_error=renewal_error,
@@ -7128,7 +7160,7 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                     )
                     if renewal_task in done:
                         renewal_error = _renewal_error()
-                        if renewal_error is not None:
+                        if renewal_error is not None and not terminal_delivered:
                             observe(
                                 "renewal_failed",
                                 renewal_error=renewal_error,
@@ -7187,7 +7219,7 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                     await _close_original_iterator()
                 raise
             renewal_error = _renewal_error()
-            if renewal_error is not None:
+            if renewal_error is not None and not terminal_delivered:
                 observe(
                     "renewal_failed",
                     renewal_error=renewal_error,
@@ -7299,8 +7331,27 @@ def bind_deferred_session_owner_lease_to_streaming_response(  # noqa: PLR0915
                     iterator=wrapped_iterator,
                     finalization_task=finalization_task,
                 )
-                await _finalize(cancel_success, exc)
-                raise
+                phase = _owner_failure_phase(exc)
+                # A failed release can itself be the source of this rejection.
+                # Re-awaiting that task would raise again after headers.
+                if not phase or finalization_task is None:
+                    await _finalize(cancel_success, exc)
+                if not phase or not wire_trace.response_start_sent:
+                    raise
+                if not wire_trace.terminal_wire_committed:
+                    wire_trace.record_policy_failure(
+                        kind="session_owner_finalization",
+                        code=_SESSION_OWNER_REDISPATCH_ERROR_CODE,
+                        classification="ownership_finalization_failed",
+                        reason=phase,
+                    )
+                    async for chunk in wire_trace._stream_failure(
+                        _SESSION_OWNER_REDISPATCH_ERROR_CODE
+                    ):
+                        await send(
+                            {"type": "http.response.body", "body": chunk, "more_body": True}
+                        )
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
             finally:
                 await wrapped_iterator.aclose()
 
