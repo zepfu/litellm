@@ -264,6 +264,11 @@ def _apply_codex_memory_workflow_repository(
 
     metadata["workload_type"] = "agent_memory"
     metadata["workload_subtype"] = "codex_memory_writer"
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        _PC16_MEMORY_TOKEN,
+    )
+
+    metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
     metadata["source_repository"] = source_repository
     metadata["repository"] = source_repository
     metadata["memory_workload_label"] = _format_memory_repository_identity(source_repository)

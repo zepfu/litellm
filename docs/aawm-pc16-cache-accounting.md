@@ -20,7 +20,7 @@ Each actual upstream send records `logical_call_id`, `attempt_id`, `attempt_ordi
 
 `account_scope` is `{status: trustworthy|unavailable, scope_digest}`. The digest is hex only, and only when this server already produced it from a verified provider account. A caller hex `account_hash`, `provider_account_hash`, or `scope_digest` is not that digest. Raw account labels are not stored. A missing account stays `unavailable` and is not a scope switch. Prompts, credentials, full cache keys, bearer tokens, and raw account ids are not stored.
 
-The comparison body is `complete_input_dict` only after an outbound watermark marks that container as the provider send. `proxy_server_request.body` is ingress. Without the watermark the comparison reason is `final_wire_unavailable`. `prompt_cache_retention` on that send body is part of retention.
+The comparison reads bounded fingerprints taken from the prepared httpx body at the provider send. `complete_input_dict` stays the pre-call logging envelope and is not that send. `proxy_server_request.body` is ingress. A client `outbound_watermark` or `watermark_input_audit` is not a send. Without the server send receipt the comparison reason is `final_wire_unavailable`. `prompt_cache_retention` on the posted body is part of the retention digest.
 
 Codex traffic whose upstream is xAI or `grok-build` is `resolved_provider=xai`. Nous is `nous` only when the upstream send says so, not because an alias contains Nous. Solar Mini under a compatibility adapter keeps that actual upstream name.
 

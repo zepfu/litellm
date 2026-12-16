@@ -7,6 +7,7 @@ import pytest
 
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     attach_pc16_generation_evidence,
+    note_pc16_provider_send,
 )
 from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
     clear_pc16_predecessor_registry,
@@ -21,11 +22,30 @@ _ACCOUNT = "ab" * 32
 _RAW = "RAW-PC16-WIRE-do-not-store"
 
 
+def _server_account() -> str:
+    from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
+        _selected_zen_provider_account_hash,
+    )
+
+    selected = _selected_zen_provider_account_hash.get()
+    if isinstance(selected, str) and selected:
+        return selected
+    return _ACCOUNT
+
+
 @pytest.fixture(autouse=True)
 def _isolated_pc16_registry():
+    from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
+        _remember_selected_zen_provider_account_hash,
+        _selected_zen_provider_account_hash,
+    )
+
+    previous = _selected_zen_provider_account_hash.get()
+    _remember_selected_zen_provider_account_hash("pc16-wire-account")
     clear_pc16_predecessor_registry()
     yield
     clear_pc16_predecessor_registry()
+    _selected_zen_provider_account_hash.set(previous)
 
 
 def _details(cached_tokens, *, present=True):
@@ -57,9 +77,11 @@ def _kwargs(
     session="session-a",
     provider="openai",
     model="gpt-6-luna",
-    account=_ACCOUNT,
+    account=None,
     workload=None,
     is_ordinary=False,
+    memory_token=False,
+    thread_source=None,
     compaction=False,
     retries=None,
     alias=None,
@@ -70,13 +92,24 @@ def _kwargs(
 ):
     metadata = {
         "session_id": session,
-        "provider_account_hash": account,
+        "provider_account_hash": _server_account() if account is None else account,
         "logical_call_id": attempt_id,
     }
     if workload is not None:
         metadata["workload_type"] = workload
     if is_ordinary is True:
         metadata["is_ordinary"] = True
+        metadata["is_subagent"] = True
+        metadata["is_memory"] = True
+    if memory_token is True:
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            _PC16_MEMORY_TOKEN,
+        )
+
+        metadata["workload_type"] = "agent_memory"
+        metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
+    if thread_source is not None:
+        metadata["thread_source"] = thread_source
     if compaction:
         metadata["compaction"] = True
     if alias is not None:
@@ -103,13 +136,18 @@ def _kwargs(
         metadata["attempted_retries"] = retries
     if proxy_body is not None:
         kwargs["litellm_params"]["proxy_server_request"] = {"body": proxy_body, "headers": {}}
-    additional = {}
-    if body is not None:
-        additional["complete_input_dict"] = body
+    envelope = {"model": model, "messages": [{"role": "user", "content": "envelope-not-sent"}]}
+    additional: dict = {"complete_input_dict": envelope}
     if headers is not None:
         additional["headers"] = headers
-    if additional:
-        kwargs["additional_args"] = additional
+    logging = SimpleNamespace(model_call_details={"additional_args": additional})
+    if body is not None:
+        note_pc16_provider_send(
+            logging,
+            SimpleNamespace(content=json.dumps(body).encode("utf-8")),
+        )
+    kwargs["litellm_logging_obj"] = logging
+    kwargs["additional_args"] = additional
     return metadata, kwargs
 
 
@@ -143,8 +181,15 @@ def _accept(metadata, end_time=1_000.0, start_time=None):
 
 
 def _flush_ok(monkeypatch: pytest.MonkeyPatch, records):
-    async def _ok(_records):
-        return None
+    async def _ok(persisted):
+        report = {}
+        for record in persisted:
+            metadata = record.get("metadata") if isinstance(record, dict) else None
+            evidence = metadata.get("pc16_cache_evidence_v1") if isinstance(metadata, dict) else None
+            attempt_id = evidence.get("attempt_id") if isinstance(evidence, dict) else None
+            if isinstance(attempt_id, str) and attempt_id:
+                report[attempt_id] = evidence
+        return {"pc16_retained_evidence": report}
 
     monkeypatch.setattr(
         "litellm.integrations.aawm_session_history.writer._get_persist_session_history_records",
@@ -389,16 +434,32 @@ def test_validation_header_one_versus_absence_and_alias_does_not_override_provid
         workload="ordinary",
         body=_body([_message("m0")]),
     )
-    assert launched["classification"]["workload"] == "ordinary"
-    assert launched["classification"]["workload_source"] == "trusted_launch"
+    assert launched["classification"]["workload"] == "unknown"
+    assert launched["classification"]["workload_source"] == "absent"
 
     _flagged_metadata, flagged = _attach(
         "flagged-ordinary",
         is_ordinary=True,
         body=_body([_message("m0")]),
     )
-    assert flagged["classification"]["workload"] == "ordinary"
-    assert flagged["classification"]["workload_source"] == "ingress"
+    assert flagged["classification"]["workload"] == "unknown"
+    assert flagged["classification"]["workload_source"] == "absent"
+
+    _review_metadata, review = _attach(
+        "server-auto-review",
+        alias="codex-auto-review",
+        body=_body([_message("m0")]),
+    )
+    assert review["classification"]["workload"] == "auto_review"
+    assert review["classification"]["workload_source"] == "ingress"
+
+    _child_metadata, child = _attach(
+        "server-subagent",
+        thread_source="subagent",
+        body=_body([_message("m0")]),
+    )
+    assert child["classification"]["workload"] == "subagent"
+    assert child["classification"]["workload_source"] == "ingress"
 
     _other_metadata, other = _attach(
         "not-validation",
@@ -547,7 +608,7 @@ def test_session_relation_follows_durable_evidence_not_comparison_reason():
         end_time=100,
     )
     assert first["comparison"]["reason"] == "missing_baseline"
-    assert first["classification"]["session_relation"] == "new_session"
+    assert first["classification"]["session_relation"] == "unknown"
     assert first["classification"]["phase"] == "cold"
     _accept(first_metadata, start_time=90, end_time=100)
 
@@ -721,15 +782,30 @@ def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.Monke
     assert "validation_marker" not in grok_body["litellm_metadata"]
 
     for marker_metadata in (cohere_metadata, opencode_metadata, grok_body["litellm_metadata"]):
-        metadata, kwargs = _kwargs(
-            "validation-survives",
+        copied, copied_kwargs = _kwargs(
+            "validation-copied",
             body=_body([_message("m0")]),
             headers={},
         )
-        metadata[PC16_SERVER_VALIDATION_MARKER] = marker_metadata[PC16_SERVER_VALIDATION_MARKER]
+        copied[PC16_SERVER_VALIDATION_MARKER] = marker_metadata[PC16_SERVER_VALIDATION_MARKER]
+        copied_evidence = attach_pc16_generation_evidence(
+            metadata=copied,
+            kwargs=copied_kwargs,
+            resolved_provider="openai",
+            wire_model="gpt-6-luna",
+            environment="alpha",
+        )
+        assert copied_evidence["classification"]["validation_marker"] == "absent"
+
+        live, live_kwargs = _kwargs(
+            "validation-stamped",
+            body=_body([_message("m0")]),
+            headers={},
+        )
+        live.update(marker_metadata)
         evidence = attach_pc16_generation_evidence(
-            metadata=metadata,
-            kwargs=kwargs,
+            metadata=live,
+            kwargs=live_kwargs,
             resolved_provider="openai",
             wire_model="gpt-6-luna",
             environment="alpha",
@@ -738,7 +814,7 @@ def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.Monke
         assert evidence["classification"]["workload"] == "validation"
         assert evidence["classification"]["workload_source"] == "ingress"
         assert "x-aawm-cache-validation" not in json.dumps(evidence)
-        assert evidence is metadata["pc16_cache_evidence_v1"]
+        assert evidence is live["pc16_cache_evidence_v1"]
 
     forged_metadata, forged_kwargs = _kwargs(
         "validation-forged",
@@ -761,13 +837,21 @@ def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.Monke
     assert forged["classification"]["validation_marker"] == "absent"
     assert forged["classification"]["workload"] != "validation"
 
-    _memory_metadata, memory = _attach(
-        "agent-memory",
+    _caller_memory_metadata, caller_memory = _attach(
+        "caller-agent-memory",
         workload="agent_memory",
         body=_body([_message("m0")]),
     )
+    assert caller_memory["classification"]["workload"] == "unknown"
+    assert caller_memory["classification"]["workload_source"] == "absent"
+
+    _memory_metadata, memory = _attach(
+        "agent-memory",
+        memory_token=True,
+        body=_body([_message("m0")]),
+    )
     assert memory["classification"]["workload"] == "memory"
-    assert memory["classification"]["workload_source"] == "trusted_launch"
+    assert memory["classification"]["workload_source"] == "ingress"
 
 
 def test_caller_supplied_evidence_is_discarded_even_when_attach_raises(
@@ -856,6 +940,120 @@ def test_out_of_order_flush_does_not_replace_a_newer_predecessor(
     assert follow["comparison"]["predecessor_attempt_id"] == newer["attempt_id"]
     assert follow["comparison"]["predecessor_attempt_id"] != older["attempt_id"]
     assert follow["comparison"]["append_only"] is True
+
+
+def _handler_logging(envelope):
+    additional = {"complete_input_dict": dict(envelope), "outbound_watermark": {"upstream_sent": True}}
+    return SimpleNamespace(model_call_details={"additional_args": additional}), additional
+
+
+async def _post_through_handler(body, logging):
+    import httpx
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        HttpPassThroughEndpointHelpers,
+    )
+
+    observed = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        observed["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"id": "upstream"})
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 9),
+        "server": ("example.test", 443),
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        response = await HttpPassThroughEndpointHelpers.non_streaming_http_request_handler(
+            request=Request(scope),
+            async_client=client,
+            url=httpx.URL("https://example.test/v1/chat/completions"),
+            headers={"content-type": "application/json"},
+            _parsed_body=body,
+            prefer_stream_for_unknown_content=True,
+            logging_obj=logging,
+        )
+        await response.aclose()
+    return observed
+
+
+@pytest.mark.asyncio
+async def test_passthrough_handler_stamps_a_receipt_and_keeps_the_envelope():
+    """The production non-streaming send stamps the receipt. A helper call is not this proof."""
+
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        _PC16_PROVIDER_SEND,
+        _PC16_SEND_TOKEN,
+    )
+
+    envelope = {"model": "gpt-6-luna", "messages": [{"role": "user", "content": "envelope-not-sent"}]}
+    first_body = _body([_message("m0")])
+    later_body = _body([_message("m0"), _message("m1")])
+    first_logging, first_additional = _handler_logging(envelope)
+    later_logging, later_additional = _handler_logging(envelope)
+    first_observed = await _post_through_handler(first_body, first_logging)
+    later_observed = await _post_through_handler(later_body, later_logging)
+
+    assert first_observed["body"]["messages"] == first_body["messages"]
+    assert later_observed["body"]["messages"] == later_body["messages"]
+    assert first_additional["complete_input_dict"] == envelope
+    assert later_additional["complete_input_dict"] == envelope
+    receipt = first_additional[_PC16_PROVIDER_SEND]
+    assert receipt["_token"] is _PC16_SEND_TOKEN
+    assert receipt["upstream_sent"] is True
+    rendered_receipt = json.dumps({key: value for key, value in receipt.items() if key != "_token"})
+    assert _RAW not in rendered_receipt
+    assert "envelope-not-sent" not in rendered_receipt
+    assert "m0" not in rendered_receipt
+
+    forged_metadata, forged_kwargs = _kwargs("handler-forged", body=None)
+    forged_kwargs["additional_args"][_PC16_PROVIDER_SEND] = {
+        "upstream_sent": True,
+        "message_fingerprint": receipt["message_fingerprint"],
+        "_token": object(),
+    }
+    forged_kwargs["additional_args"]["outbound_watermark"] = {"upstream_sent": True}
+    forged = attach_pc16_generation_evidence(
+        metadata=forged_metadata,
+        kwargs=forged_kwargs,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="alpha",
+    )
+    assert forged["comparison"]["reason"] == "final_wire_unavailable"
+
+    def _evidence(attempt_id, logging, additional, start, end):
+        metadata, kwargs = _kwargs(attempt_id, body=None, start_time=start, end_time=end)
+        kwargs["litellm_logging_obj"] = logging
+        kwargs["additional_args"] = additional
+        return metadata, attach_pc16_generation_evidence(
+            metadata=metadata,
+            kwargs=kwargs,
+            resolved_provider="openai",
+            wire_model="gpt-6-luna",
+            environment="alpha",
+        )
+
+    first_metadata, first = _evidence("handler-first", first_logging, first_additional, 10, 20)
+    assert first["comparison"]["reason"] != "final_wire_unavailable"
+    assert first["bounded_attempt"]["final_wire"] is True
+    _accept(first_metadata, start_time=10, end_time=20)
+    _later_metadata, later = _evidence("handler-later", later_logging, later_additional, 30, 40)
+    assert later["comparison"]["predecessor_attempt_id"] == first["attempt_id"]
+    assert later["comparison"]["append_only"] is True
+    assert later["classification"]["phase"] == "warm"
+    assert later["classification"]["first_followup"] is True
 
 
 def test_scope_switch_is_not_bridged(monkeypatch: pytest.MonkeyPatch):

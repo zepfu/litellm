@@ -423,7 +423,9 @@ def derive_pc16_session_relation(current: dict, priors: list[dict]) -> tuple[str
         return "unknown", None
     durable = [item for item in priors if isinstance(item, dict)]
     if not durable:
-        return "new_session", None
+        # An empty in-process registry is not a proven first session.
+        # Restart and eviction look the same.
+        return "unknown", None
     nearest = durable[-1]
     if _scope_token(nearest, "principal_digest") != _scope_token(current, "principal_digest") or _scope_token(
         nearest, "session_digest"

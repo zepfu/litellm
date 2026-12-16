@@ -46,10 +46,16 @@ and is not validation. A missing or other header does not select
 ## Workload
 
 `workload` is `ordinary`, `subagent`, `auto_review`, `memory`,
-`validation`, `synthetic`, or `unknown`. `workload_type`
-`agent_memory` is workload `memory`, source `trusted_launch`.
-An ingress `is_memory` flag without that launch is the same
-workload from source `ingress`.
+`validation`, `synthetic`, or `unknown`. Caller `workload_type`,
+including `agent_memory`, is not a launch label. The shipped
+accounting path ignores caller `is_ordinary`, `is_subagent`,
+`is_auto_review`, `is_memory`, and `is_synthetic`. Memory is the
+in-process token from the Codex memory workflow, source `ingress`.
+Subagent comes from the Codex subagent context. Auto-review is the
+server alias `codex-auto-review`, `chatgpt/codex-auto-review`, or
+`auto-review`. The builder still treats an explicit `launch_workload`
+argument as `trusted_launch` and one explicit ingress flag as
+`ingress`.
 
 `workload_source` is `trusted_launch`, `ingress`, `inferred`, or
 `absent`. `workload_confidence` is `high` or `low` for `inferred`
@@ -126,7 +132,7 @@ wire derives it from the trusted principal, session digest, and
 durable predecessor:
 
 - No durable prior attempt for that principal and session digest:
-  `new_session`.
+  `unknown`. An empty in-process registry does not prove a first session.
 - Same principal, session digest, provider, model, and account,
   with `gap_seconds` strictly greater than 600: `idle_gap`.
   600 seconds is only the comparison convention, not a provider TTL.

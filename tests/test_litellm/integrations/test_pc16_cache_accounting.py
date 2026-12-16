@@ -5,6 +5,18 @@ from types import SimpleNamespace
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _reset_zen_account_selection():
+    from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
+        _selected_zen_provider_account_hash,
+    )
+
+    previous = _selected_zen_provider_account_hash.get()
+    yield
+    _selected_zen_provider_account_hash.set(previous)
+
+
 from litellm.integrations.aawm_agent_identity.constants import (
     _AAWM_SESSION_HISTORY_METADATA_KEYS,
 )
@@ -15,6 +27,7 @@ from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     build_pc16_attempt_identity,
     generation_route_inventory,
     normalize_pc16_native_counts,
+    note_pc16_provider_send,
     resolve_pc16_provider,
 )
 
@@ -697,13 +710,32 @@ def test_failure_handler_keeps_a_cancelled_attempt(monkeypatch: pytest.MonkeyPat
     assert record["provider_error_observations"][0]["error_class"] == "cancelled"
 
 
-def _pc16_record_kwargs(call_id, *, body, session="pc16-compaction-session", provider="openai", model="gpt-6-luna"):
-    from types import SimpleNamespace
+def _logged_send(body: dict):
+    """Stamp the posted JSON. The logging envelope stays a different object."""
 
+    import json
+
+    envelope = {"model": "gpt-6-luna", "messages": [{"role": "user", "content": "envelope-not-sent"}]}
+    additional = {"complete_input_dict": envelope}
+    logging = SimpleNamespace(model_call_details={"additional_args": additional})
+    note_pc16_provider_send(logging, SimpleNamespace(content=json.dumps(body).encode("utf-8")))
+    return logging
+
+
+def _trusted_record_account() -> str:
+    from litellm.proxy.pass_through_endpoints.providers.opencode_zen.runtime import (
+        _remember_selected_zen_provider_account_hash,
+    )
+
+    return _remember_selected_zen_provider_account_hash("pc16-record-account")
+
+
+def _pc16_record_kwargs(call_id, *, body, session="pc16-compaction-session", provider="openai", model="gpt-6-luna"):
+    logging = _logged_send(body)
     metadata = {
         "session_id": session,
         "logical_call_id": call_id,
-        "provider_account_hash": "ab" * 32,
+        "provider_account_hash": _trusted_record_account(),
         "litellm_environment": "alpha",
         "client_name": "codex-tui",
         "passthrough_route_family": "codex_responses",
@@ -720,7 +752,8 @@ def _pc16_record_kwargs(call_id, *, body, session="pc16-compaction-session", pro
         "litellm_params": {"metadata": metadata},
         "standard_logging_object": {"metadata": {}, "request_tags": []},
         "passthrough_logging_payload": {"request_body": body},
-        "additional_args": {"complete_input_dict": body},
+        "litellm_logging_obj": logging,
+        "additional_args": logging.model_call_details["additional_args"],
     }
 
 
@@ -798,7 +831,12 @@ def test_stored_evidence_distinguishes_first_and_later_warm_followups() -> None:
         kwargs = _pc16_record_kwargs(call_id, body=_body(texts), session="pc16-followup-session")
         kwargs["start_time"] = start
         kwargs["end_time"] = end
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            _PC16_MEMORY_TOKEN,
+        )
+
         kwargs["litellm_params"]["metadata"]["workload_type"] = "agent_memory"
+        kwargs["litellm_params"]["metadata"]["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
         record = _build_session_history_record(
             kwargs=kwargs,
             result={"id": call_id, "model": "gpt-6-luna", "usage": {"prompt_tokens": 3, "completion_tokens": 1}},
@@ -810,7 +848,7 @@ def test_stored_evidence_distinguishes_first_and_later_warm_followups() -> None:
 
     first = _send("follow-1", ["m0"], 10, 20)
     assert first["metadata"]["pc16_cache_evidence_v1"]["classification"]["workload"] == "memory"
-    assert first["metadata"]["pc16_cache_evidence_v1"]["classification"]["workload_source"] == "trusted_launch"
+    assert first["metadata"]["pc16_cache_evidence_v1"]["classification"]["workload_source"] == "ingress"
     record_pc16_durable_acceptance([first])
     second = _send("follow-2", ["m0", "m1"], 30, 40)
     stored = second["metadata"]["pc16_cache_evidence_v1"]
@@ -910,10 +948,7 @@ def test_token_principal_digest_and_user_id_is_not_a_principal() -> None:
     kwargs = {
         "litellm_call_id": "call-principal",
         "user_api_key_dict": SimpleNamespace(token="hashed-proxy-token"),
-        "additional_args": {
-            "complete_input_dict": _send_body(),
-            "outbound_watermark": {"upstream_sent": True},
-        },
+        "litellm_logging_obj": _logged_send(_send_body()),
         "standard_logging_object": {"metadata": {}, "request_tags": []},
     }
     evidence = attach_pc16_generation_evidence(
@@ -947,8 +982,12 @@ def test_token_principal_digest_and_user_id_is_not_a_principal() -> None:
             "litellm_call_id": "call-user",
             "user_api_key_dict": SimpleNamespace(user_id="user-only"),
             "additional_args": {
-                "complete_input_dict": _send_body(),
+                "complete_input_dict": {"messages": [{"role": "user", "content": "envelope-not-sent"}]},
                 "outbound_watermark": {"upstream_sent": True},
+                "pc16_provider_send": {
+                    "upstream_sent": True,
+                    "message_fingerprint": ["a" * 64],
+                },
             },
             "standard_logging_object": {"metadata": {}, "request_tags": []},
             "litellm_params": {

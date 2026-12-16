@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import json
 import re
 from collections.abc import Mapping
 from datetime import datetime
@@ -974,6 +975,10 @@ def _count_metadata_for_side_channel(
 _PC16_LAUNCH_WORKLOADS = frozenset({"ordinary", "subagent", "auto_review", "memory", "validation", "synthetic"})
 _PC16_VALIDATION_HEADER = "x-aawm-cache-validation"
 PC16_SERVER_VALIDATION_MARKER = "pc16_server_validation_marker"
+_PC16_VALIDATION_TOKEN = object()
+_PC16_MEMORY_TOKEN = object()
+_PC16_SEND_TOKEN = object()
+_PC16_PROVIDER_SEND = "pc16_provider_send"
 _PC16_SESSION_RELATIONS = frozenset({"new_session", "idle_gap", "scope_change", "same_session", "unknown"})
 _CALLER_VALIDATION_KEYS = (
     "validation_marker",
@@ -1144,7 +1149,16 @@ def stamp_pc16_server_validation_marker(metadata: Any, headers: Any) -> bool:
     if not saw_header:
         return False
     metadata[PC16_SERVER_VALIDATION_MARKER] = "present"
+    metadata["_pc16_validation_token"] = _PC16_VALIDATION_TOKEN
     return True
+
+
+def _accept_server_validation_marker(metadata: dict[str, Any]) -> None:
+    """Drop a client-merged marker. Keep one this process stamped from the header."""
+
+    if metadata.get("_pc16_validation_token") is not _PC16_VALIDATION_TOKEN:
+        metadata.pop(PC16_SERVER_VALIDATION_MARKER, None)
+    metadata.pop("_pc16_validation_token", None)
 
 
 def _classification_headers(kwargs: Any, metadata: Any) -> dict[str, Any] | None:
@@ -1167,52 +1181,116 @@ def _validation_headers(kwargs: Any) -> dict[str, Any] | None:
     return None
 
 
-def _outbound_watermark(container: Mapping[str, Any]) -> bool:
-    """True when this container's body is the provider send, not ingress."""
-
-    mark = container.get("outbound_watermark")
-    if mark is True:
-        return True
-    if isinstance(mark, Mapping) and mark.get("upstream_sent") is not None:
-        return True
-    audit = container.get("watermark_input_audit")
-    return isinstance(audit, Mapping) and "upstream_sent" in audit
-
-
-def _watermarked_send_body(container: Any) -> Mapping[str, Any] | None:
-    if not isinstance(container, Mapping) or not _outbound_watermark(container):
-        return None
-    body = container.get("complete_input_dict")
-    if isinstance(body, Mapping) and len(body) > 0:
-        return body
-    return None
-
-
-def _final_outbound_body(kwargs: Any) -> Mapping[str, Any] | None:
-    """Provider-send body. Ingress is not egress.
-
-    ``complete_input_dict`` is final only when the same container carries an
-    outbound watermark. ``proxy_server_request.body`` is the original ingress
-    copy and is never the send body. Absence is ``final_wire_unavailable``.
-    """
-
+def _additional_arg_containers(kwargs: Any) -> list[Mapping[str, Any]]:
     if not isinstance(kwargs, Mapping):
-        return None
-    containers: list[Any] = []
+        return []
+    containers: list[Mapping[str, Any]] = []
     additional = kwargs.get("additional_args")
     if isinstance(additional, Mapping):
         containers.append(additional)
     for logging_key in ("litellm_logging_obj", "logging_obj"):
         details = getattr(kwargs.get(logging_key), "model_call_details", None)
         if isinstance(details, Mapping):
-            containers.append(details.get("additional_args"))
+            nested = details.get("additional_args")
+            if isinstance(nested, Mapping):
+                containers.append(nested)
     details = kwargs.get("model_call_details")
     if isinstance(details, Mapping):
-        containers.append(details.get("additional_args"))
-    for container in containers:
-        body = _watermarked_send_body(container)
-        if body is not None:
-            return body
+        nested = details.get("additional_args")
+        if isinstance(nested, Mapping):
+            containers.append(nested)
+    return containers
+
+
+def _receipt_from_posted_body(body: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Digest the posted JSON. The logging envelope is not an input or output."""
+
+    bound = _load_pc16_function(
+        "litellm.integrations.aawm_session_history.pc16_cache_comparison",
+        "bound_pc16_request",
+    )
+    if bound is None:
+        return None
+    messages = _message_parts(body)
+    if not messages:
+        return None
+    bounded = bound(
+        {
+            "attempt_id": "provider-send",
+            "messages": messages,
+            "outbound": messages,
+            "instructions": body.get("system") if body.get("system") is not None else body.get("instructions"),
+            "tools": body.get("tools"),
+            "cache_key": _cache_key(body),
+            "settings": _selected_settings(body),
+            "retention": _retention(body),
+        }
+    )
+    if not isinstance(bounded, dict):
+        return None
+    fingerprints = bounded.get("message_fingerprint")
+    if not isinstance(fingerprints, list) or not fingerprints:
+        return None
+    receipt: dict[str, Any] = {
+        "upstream_sent": True,
+        "message_fingerprint": fingerprints,
+        "outbound_fingerprint": bounded.get("outbound_fingerprint") or fingerprints,
+        "instruction_digest": bounded.get("instruction_digest"),
+        "tools_digest": bounded.get("tools_digest"),
+        "cache_key_digest": bounded.get("cache_key_digest"),
+        "settings_digest": bounded.get("settings_digest"),
+        "retention_digest": bounded.get("retention_digest"),
+    }
+    if bounded.get("fingerprint_exceeded_bound") is True:
+        receipt["fingerprint_exceeded_bound"] = True
+    return receipt
+
+
+def note_pc16_provider_send(logging_obj: Any, prepared_request: Any) -> None:
+    """Record bounded digests of the httpx body this process is posting.
+
+    Does not read or write ``complete_input_dict``. That envelope stays the
+    pre-call payload for capture and tracing. A client marker is not a send.
+    Failure returns without raising.
+    """
+
+    try:
+        content = getattr(prepared_request, "content", None)
+        if isinstance(content, str):
+            raw = content.encode("utf-8")
+        elif isinstance(content, bytes):
+            raw = content
+        else:
+            return
+        decoded = json.loads(raw)
+        if not isinstance(decoded, dict) or not decoded:
+            return
+        details = getattr(logging_obj, "model_call_details", None)
+        if not isinstance(details, dict):
+            return
+        additional = details.get("additional_args")
+        if not isinstance(additional, dict):
+            return
+        receipt = _receipt_from_posted_body(decoded)
+        if receipt is None:
+            return
+        receipt["_token"] = _PC16_SEND_TOKEN
+        additional[_PC16_PROVIDER_SEND] = receipt
+    except Exception:  # noqa: BLE001 - a diagnostic must not break the provider send
+        return
+
+
+def _server_send_receipt(kwargs: Any) -> dict[str, Any] | None:
+    """Receipt written by ``note_pc16_provider_send``. Client dicts do not match."""
+
+    for container in _additional_arg_containers(kwargs):
+        receipt = container.get(_PC16_PROVIDER_SEND)
+        if not isinstance(receipt, Mapping) or receipt.get("_token") is not _PC16_SEND_TOKEN:
+            continue
+        if receipt.get("upstream_sent") is not True:
+            continue
+        visible = {key: value for key, value in receipt.items() if key != "_token"}
+        return visible
     return None
 
 
@@ -1285,18 +1363,14 @@ def _compaction_requested(metadata: Any, identity: Mapping[str, Any]) -> bool:
 
 
 def _launch_workload(metadata: Any) -> str | None:
-    if not isinstance(metadata, Mapping):
-        return None
-    workload = metadata.get("workload_type")
-    if workload == "agent_memory":
-        return "memory"
-    if isinstance(workload, str) and workload in _PC16_LAUNCH_WORKLOADS:
-        return workload
+    """Client ``workload_type`` is not a launch label."""
+
+    del metadata
     return None
 
 
-def _server_workload_flags(metadata: Any) -> dict[str, bool]:
-    """Ingress flags only when the server already set them. Never invented."""
+def _server_workload_flags(metadata: Any, kwargs: Any = None) -> dict[str, bool]:
+    """Server workload evidence only. Caller flags stay unknown."""
 
     flags = {
         "is_ordinary": False,
@@ -1305,28 +1379,30 @@ def _server_workload_flags(metadata: Any) -> dict[str, bool]:
         "is_memory": False,
         "is_synthetic": False,
     }
-    if not isinstance(metadata, Mapping):
-        return flags
-    workload = metadata.get("workload_type")
-    if workload == "subagent":
-        flags["is_subagent"] = True
-    elif workload == "auto_review":
-        flags["is_auto_review"] = True
-    elif workload in {"memory", "agent_memory"}:
+    if isinstance(metadata, dict) and metadata.pop("_pc16_memory_token", None) is _PC16_MEMORY_TOKEN:
         flags["is_memory"] = True
-    elif workload == "synthetic":
-        flags["is_synthetic"] = True
-    # Ordinary is not the unlabeled default. A server flag must say so.
-    if metadata.get("is_ordinary") is True:
-        flags["is_ordinary"] = True
-    if metadata.get("is_subagent") is True:
+    call = dict(kwargs) if isinstance(kwargs, Mapping) else {}
+    meta = metadata if isinstance(metadata, dict) else {}
+    is_subagent = False
+    try:
+        from litellm.integrations.aawm_agent_identity.agent_context import (
+            _is_codex_subagent_context,
+        )
+
+        is_subagent = bool(_is_codex_subagent_context(call, meta))
+    except Exception:  # noqa: BLE001 - a missing classifier is unknown, not a failure
+        is_subagent = False
+    if is_subagent:
         flags["is_subagent"] = True
-    if metadata.get("is_auto_review") is True:
-        flags["is_auto_review"] = True
-    if metadata.get("is_memory") is True or metadata.get("agent_memory") is True:
-        flags["is_memory"] = True
-    if metadata.get("is_synthetic") is True or metadata.get("aawm_stream_synthetic_terminal") is True:
-        flags["is_synthetic"] = True
+    if isinstance(metadata, Mapping):
+        for key in ("requested_model_alias", "inbound_model_alias"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip().casefold() in {
+                "codex-auto-review",
+                "chatgpt/codex-auto-review",
+                "auto-review",
+            }:
+                flags["is_auto_review"] = True
     return flags
 
 
@@ -1517,9 +1593,9 @@ def _shipped_comparison(
     principal = _authenticated_principal(kwargs, metadata)
     if principal is None or digest is None or bound is None or lookup is None:
         return _named_unavailable(build, attempt_id, "identity_unavailable"), None, empty_dispatch
-    body = _final_outbound_body(kwargs)
-    outbound = _message_parts(body)
-    if body is None or not outbound:
+    receipt = _server_send_receipt(kwargs)
+    fingerprints = receipt.get("message_fingerprint") if isinstance(receipt, Mapping) else None
+    if not isinstance(fingerprints, list) or not fingerprints:
         return _named_unavailable(build, attempt_id, "final_wire_unavailable"), None, empty_dispatch
     account_digest = _trusted_account_digest(identity)
     ingress = _ingress_messages(kwargs)
@@ -1535,13 +1611,13 @@ def _shipped_comparison(
         "session": _session_text(kwargs, metadata),
         "principal_digest": digest(principal, scope="principal"),
         "account_scope_digest": account_digest,
-        "messages": outbound,
-        "outbound": outbound,
-        "instructions": body.get("system") or body.get("instructions"),
-        "tools": body.get("tools"),
-        "cache_key": _cache_key(body),
-        "settings": _selected_settings(body),
-        "retention": _retention(body),
+        "message_fingerprint": fingerprints,
+        "outbound_fingerprint": receipt.get("outbound_fingerprint") or fingerprints,
+        "instruction_digest": receipt.get("instruction_digest"),
+        "tools_digest": receipt.get("tools_digest"),
+        "cache_key_digest": receipt.get("cache_key_digest"),
+        "settings_digest": receipt.get("settings_digest"),
+        "retention_digest": receipt.get("retention_digest"),
         "session_headers": session_headers,
         "compaction": _compaction_requested(metadata, identity),
         "started_at": _comparison_clock(identity, kwargs, "started_at", "start_time"),
@@ -1613,7 +1689,7 @@ def _shipped_classification(
 ) -> dict[str, Any]:
     compaction = _compaction_requested(metadata, identity)
     reason = comparison.get("reason")
-    flags = _server_workload_flags(metadata)
+    flags = _server_workload_flags(metadata, kwargs)
     relation = dispatch_relation if dispatch_relation in _PC16_SESSION_RELATIONS else "unknown"
     # missing_baseline is not the same session, and scope_mismatch is not a
     # different session. Phase still uses the derived relation, not the reason.
@@ -2013,6 +2089,7 @@ def attach_pc16_generation_evidence(
     if not isinstance(metadata, dict):
         return None
     _discard_caller_pc16_metadata(metadata)
+    _accept_server_validation_marker(metadata)
     call = kwargs if isinstance(kwargs, Mapping) else {}
     try:
         route = metadata.get("passthrough_route_family") or metadata.get("route_family")

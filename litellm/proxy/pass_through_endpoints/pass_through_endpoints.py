@@ -7347,6 +7347,19 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         return response
 
     @staticmethod
+    def _note_pc16_provider_send(logging_obj: Any, prepared_request: Any) -> None:
+        """Stamp bounded send evidence. Never changes the logging envelope."""
+
+        try:
+            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                note_pc16_provider_send,
+            )
+
+            note_pc16_provider_send(logging_obj, prepared_request)
+        except Exception:  # noqa: BLE001 - send evidence must not break the provider call
+            return
+
+    @staticmethod
     async def non_streaming_http_request_handler(  # noqa: PLR0915
         request: Request,
         async_client: httpx.AsyncClient,
@@ -7361,6 +7374,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         send_request_fn: Optional[
             Callable[[httpx.Request, bool], Awaitable[httpx.Response]]
         ] = None,
+        logging_obj: Any = None,
     ) -> httpx.Response:
         """
         Handle non-streaming HTTP requests
@@ -7388,10 +7402,16 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             if validate_request_fn is not None:
                 validate_request_fn(req)
             if send_request_fn is not None:
+                HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                    logging_obj, req
+                )
                 return await send_request_fn(req, send_stream)
             send_kwargs: dict[str, Any] = {"stream": send_stream}
             if follow_redirects is not None:
                 send_kwargs["follow_redirects"] = follow_redirects
+            HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                logging_obj, req
+            )
             return await wait_for(
                 "upstream_response", async_client.send(req, **send_kwargs)
             )
@@ -11572,6 +11592,9 @@ async def pass_through_request(  # noqa: PLR0915
                         reservation=reservation,
                         prepared_request=prepared_request,
                     )
+                    HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                        logging_obj, prepared_request
+                    )
                     try:
                         response = await wait_for(
                             "upstream_response",
@@ -11676,6 +11699,9 @@ async def pass_through_request(  # noqa: PLR0915
                     route_family=(
                         expected_target_family or egress_credential_family
                     ),
+                )
+                HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                    logging_obj, prepared_request
                 )
                 response = await wait_for(
                     "upstream_response",
@@ -11881,6 +11907,9 @@ async def pass_through_request(  # noqa: PLR0915
                     if send_request_fn is not None:
                         if validate_prepared_request_fn is not None:
                             validate_prepared_request_fn(req)
+                        HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                            logging_obj, req
+                        )
                         response = await send_request_fn(req, stream)
                     else:
                         if validate_prepared_request_fn is not None:
@@ -11888,6 +11917,9 @@ async def pass_through_request(  # noqa: PLR0915
                         send_kwargs: dict[str, Any] = {"stream": stream}
                         if managed_xai_oauth_egress or openai_bound_egress:
                             send_kwargs["follow_redirects"] = False
+                        HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                            logging_obj, req
+                        )
                         response = await wait_for(
                             "upstream_response", async_client.send(req, **send_kwargs)
                         )
@@ -12446,6 +12478,7 @@ async def pass_through_request(  # noqa: PLR0915
                         ),
                         validate_request_fn=validate_prepared_request_fn,
                         send_request_fn=send_request_fn,
+                        logging_obj=logging_obj,
                     )
                 )
                 raw_response = response
