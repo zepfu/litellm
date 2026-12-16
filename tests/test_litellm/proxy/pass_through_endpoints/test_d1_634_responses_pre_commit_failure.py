@@ -10057,6 +10057,180 @@ async def test_responses_asgi_disconnect_preserves_transport_origin(abort):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("commitment", "provider"),
+    [
+        ("before_start", "xai"),
+        ("after_start_before_terminal", "xai"),
+        ("after_delivered_completion", "xai"),
+        ("after_delivered_completion", "opencode_go"),
+    ],
+)
+async def test_deferred_owner_renewal_failure_respects_response_commitment(
+    monkeypatch,
+    commitment,
+    provider,
+):
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
+        OpenAIResponsesStreamingResponse,
+        wrap_openai_responses_stream,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+        session_affinity as sa,
+    )
+
+    renewal = asyncio.get_running_loop().create_future()
+
+    def fail_renewal():
+        renewal.set_exception(
+            sa.SessionOwnerLeaseRenewalError(
+                session_identity="session-renewal",
+                reason="reservation renewal failed",
+            )
+        )
+
+    async def source():
+        yield _response_event(
+            "response.created",
+            1,
+            response_id="resp_owner_renewal",
+            status="in_progress",
+        )
+        if commitment == "after_start_before_terminal":
+            fail_renewal()
+            await asyncio.Event().wait()
+        if commitment == "after_delivered_completion":
+            yield _response_event(
+                "response.completed",
+                2,
+                response_id="resp_owner_renewal",
+                status="completed",
+            )
+
+    processed_chunks, trace = wrap_openai_responses_stream(source())
+    delivered = AsyncMock()
+    trace.register_post_finalization_callback(delivered)
+    response = OpenAIResponsesStreamingResponse(
+        processed_chunks,
+        wire_trace=trace,
+        media_type="text/event-stream",
+    )
+    if commitment == "after_delivered_completion":
+        response._aawm_responses_validation_state = {
+            "complete": True,
+            "valid": True,
+            "terminal_seen": True,
+            "terminal_status": "completed",
+        }
+    request = _responses_request({"model": "gpt-5.4"})
+    request.state.aawm_openai_candidate_context = {
+        "provider": provider,
+        "route_family": (
+            "codex_grok_native_responses_adapter"
+            if provider == "xai"
+            else "codex_opencode_go_adapter"
+        ),
+    }
+    lease = sa.SessionOwnerLease(
+        session_identity="session-renewal",
+        cache_key="owner-renewal",
+        reservation_token="reservation-token",
+        held_reservation=True,
+        decision=sa.SessionOwnerGuardDecision.UNOWNED_RESERVED.value,
+        attributes=request.state.aawm_openai_candidate_context,
+    )
+    released = sa.SessionOwnerMutationResult(
+        outcome=sa.SessionOwnerMutationOutcome.RELEASED,
+        session_identity=lease.session_identity,
+        cache_key=lease.cache_key,
+        reservation_token=lease.reservation_token,
+    )
+    release = AsyncMock(return_value=released)
+    success_finalizer = AsyncMock()
+    monkeypatch.setattr(sa, "start_session_owner_lease_renewal", lambda _: renewal)
+    monkeypatch.setattr(sa, "finalize_session_owner_lease_on_failure", release)
+    monkeypatch.setattr(
+        sa,
+        "_emit_session_owner_redispatch_observability",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        sa,
+        "_register_session_owner_inbound_access_log_replacement",
+        lambda _request: None,
+    )
+    assert sa.bind_deferred_session_owner_lease_to_streaming_response(
+        response,
+        request=request,
+        lease=lease,
+        success_finalizer=success_finalizer,
+    )
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+        body = message.get("body", b"")
+        if commitment == "after_delivered_completion" and b"event: response.completed" in body:
+            fail_renewal()
+
+    if commitment == "before_start":
+        fail_renewal()
+    error = None
+    try:
+        await asyncio.wait_for(
+            response({"type": "http", "asgi": {"spec_version": "2.4"}}, AsyncMock(), send),
+            timeout=2,
+        )
+    except HTTPException as exc:
+        error = exc
+
+    body = b"".join(message.get("body", b"") for message in messages)
+    starts = [
+        message for message in messages if message["type"] == "http.response.start"
+    ]
+    success_finalizer.assert_not_awaited()
+    release.assert_awaited_once()
+    if commitment == "before_start":
+        assert isinstance(error, HTTPException)
+        assert error.status_code == 409
+        assert error.detail["error"]["code"] == (
+            "aawm_session_owner_redispatch_required"
+        )
+        assert starts == []
+        assert body == b""
+        return
+
+    assert error is None
+    assert len(starts) == 1
+    delivered.assert_awaited_once()
+    snapshot = delivered.await_args.args[0]
+    assert snapshot["terminal_sent"] and snapshot["done_sent"]
+    assert snapshot["disposition"] == (
+        "failed" if commitment == "after_start_before_terminal" else "completed"
+    )
+    payloads = _responses_sse_payloads(body)
+    terminals = [
+        payload
+        for payload in payloads
+        if payload.get("type")
+        in {"response.completed", "response.failed", "response.incomplete"}
+    ]
+    assert body.count(b"data: [DONE]") == 1
+    if commitment == "after_start_before_terminal":
+        assert [payload["type"] for payload in terminals] == ["response.failed"]
+        assert terminals[0]["response"]["error"]["code"] == (
+            "aawm_session_owner_redispatch_required"
+        )
+        return
+
+    assert [payload["type"] for payload in terminals] == ["response.completed"]
+    assert trace.disposition.value == "completed"
+    assert trace.metadata["session_owner_finalization_failure"] == (
+        "session_owner_reservation_renewal"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("prefix", "split"),
     [
         (b": keepalive\n\n", False),

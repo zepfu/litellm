@@ -566,6 +566,14 @@ completed valid validation with terminal status `completed`; terminal delivery
 and iterator EOF retain their own success decisions. Cancellation before that
 valid completed terminal remains an ownership failure.
 
+Ownership renewal and finalization errors before ASGI headers retain their
+structured HTTP rejection. After headers and before terminal delivery, the
+proxy emits one `response.failed` terminal through the Responses wire
+coordinator. After delivery, cleanup still runs once. The proxy records a
+failed lease mutation separately in deferred-stream observations and wire
+metadata. It preserves the delivered completion without replay or a second
+terminal event.
+
 `provider_terminal_error` and `candidate_unavailable` alias cooldowns are
 durable per-candidate cooldowns because those outcomes are reusable across
 requests. They prevent repeated retry/log spam for the same terminal or

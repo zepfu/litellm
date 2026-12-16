@@ -81,6 +81,7 @@ class OpenAIResponsesWireTrace:
 
     state: OpenAIResponsesWireState = OpenAIResponsesWireState.NEW
     response_start_sent: bool = False
+    owner_stopping_pull: bool = False
     first_body_sent: bool = False
     commitment: str = "none"
     terminal_event_type: Optional[str] = None
@@ -104,6 +105,11 @@ class OpenAIResponsesWireTrace:
     _finalize_prefetch_abort: Optional[
         Callable[[OpenAIResponsesWireDisposition], Awaitable[None]]
     ] = field(default=None, repr=False, compare=False)
+    _stream_failure: Optional[Callable[[str], AsyncIterator[bytes]]] = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
     _background_owner: Optional[Callable[[], Awaitable[None]]] = field(
         default=None,
         repr=False,
@@ -1020,6 +1026,12 @@ class OpenAIResponsesWireCoordinator:
         ):
             yield emitted
 
+    def _stream_failure(self, reason: str) -> AsyncIterator[bytes]:
+        return self._emit_synthetic_terminal(
+            disposition=OpenAIResponsesWireDisposition.FAILED,
+            reason=reason,
+        )
+
     async def _validate_terminal_before_emit(
         self,
         block: bytes,
@@ -1223,6 +1235,12 @@ class OpenAIResponsesWireCoordinator:
             await _await_shielded(self._close_source())
         except asyncio.CancelledError:
             self._discard_partial_buffer()
+            # The owner stopped this pull to send a failed terminal. Freeze
+            # delivery only when that terminal has actually reached ASGI.
+            if self.trace.owner_stopping_pull and not self.trace.metadata.get(
+                "cancellation_origin"
+            ):
+                raise
             try:
                 client_disconnected = (
                     self.trace.metadata.get("cancellation_origin") == "client_disconnect"
@@ -1501,4 +1519,5 @@ def wrap_openai_responses_stream(
     )
     trace._finalize_transport = coordinator.finalize_transport
     trace._finalize_prefetch_abort = coordinator.finalize_prefetch_abort
+    trace._stream_failure = coordinator._stream_failure
     return coordinator.__aiter__(), trace
