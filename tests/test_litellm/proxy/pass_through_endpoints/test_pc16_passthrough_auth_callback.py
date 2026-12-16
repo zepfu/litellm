@@ -13,7 +13,7 @@ import litellm
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     _authenticated_principal,
 )
-from litellm.integrations.aawm_session_history.record import (
+from litellm.integrations.aawm_agent_identity import (
     _build_session_history_record,
 )
 from litellm.integrations.custom_logger import CustomLogger
