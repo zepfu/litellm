@@ -164,6 +164,19 @@ class _GatewayRouteKwargs(dict[str, object]):
     pass
 
 
+class _NativeMuseUsage(dict):
+    """Terminal usage. Native cached-token presence is an instance attribute."""
+
+
+class _MuseProviderSendLogging:
+    """Container ``note_pc16_provider_send`` already writes. Not the client envelope."""
+
+    __slots__ = ("model_call_details",)
+
+    def __init__(self) -> None:
+        self.model_call_details: dict[str, Any] = {"additional_args": {}}
+
+
 class _NativeMuseUsageObserver:
     """Retain only a bounded terminal usage event from an unchanged SSE body."""
 
@@ -237,6 +250,8 @@ class _NativeMuseUsageObserver:
                 )
                 normalized_prompt_details["cached_tokens"] = cached_tokens
                 normalized_usage["prompt_tokens_details"] = normalized_prompt_details
+                normalized_usage = _NativeMuseUsage(normalized_usage)
+                normalized_usage._aawm_cached_tokens_field_present = True
         self._terminal = {
             "usage": normalized_usage,
             "response_id": response.get("id"),
@@ -399,6 +414,33 @@ def _response_output_items_from_sse(chunks: bytes) -> list[dict[str, Any]]:
     return []
 
 
+def _request_user_api_key_dict(request: Request) -> Any:
+    """Principal already on the request. This does not authenticate."""
+
+    state = getattr(request, "state", None)
+    found = getattr(state, "user_api_key_dict", None)
+    if found is not None:
+        return found
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict):
+        return scope.get("user_api_key_dict")
+    return None
+
+
+def _attach_muse_callback_context(
+    kwargs: dict[str, Any],
+    *,
+    logging_obj: Any | None,
+    user_api_key_dict: Any | None,
+) -> None:
+    """Hand the send receipt to the durable handler. Do not copy the body."""
+
+    if logging_obj is not None:
+        kwargs["litellm_logging_obj"] = logging_obj
+    if user_api_key_dict is not None:
+        kwargs["user_api_key_dict"] = user_api_key_dict
+
+
 def _codex_body_session_id(provider_bound_body: dict[str, Any] | None) -> str:
     """Session id Codex puts in the body when it does not send ``session_id``."""
 
@@ -425,6 +467,8 @@ async def _record_adapted_muse_tool_activity(
     start_time: datetime,
     end_time: datetime,
     provider_bound_body: dict[str, Any] | None = None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     """Store Codex function calls that the Muse stream actually carried."""
 
@@ -460,6 +504,11 @@ async def _record_adapted_muse_tool_activity(
             "custom_llm_provider": "muse_code",
         },
     }
+    _attach_muse_callback_context(
+        kwargs,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+    )
     result = type(
         "_AdaptedMuseToolResult",
         (),
@@ -496,6 +545,8 @@ async def _record_native_muse_session_history_success(
     upstream_request_id: str | None,
     start_time: datetime,
     end_time: datetime,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     kwargs = _build_native_muse_session_history_kwargs(
         request=request,
@@ -505,6 +556,11 @@ async def _record_native_muse_session_history_success(
     )
     if kwargs is None:
         return
+    _attach_muse_callback_context(
+        kwargs,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+    )
     response_id = _bounded_native_identity(terminal.get("response_id"))
     response_model = _bounded_native_identity(terminal.get("response_model"))
     result = {
@@ -545,6 +601,8 @@ async def _record_adapted_muse_session_history_success(
     output_chunks: bytes,
     record_tool_activity: bool,
     inbound_model_alias: str | None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     kwargs = _build_native_muse_session_history_kwargs(
         request=request,
@@ -555,6 +613,11 @@ async def _record_adapted_muse_session_history_success(
     )
     if kwargs is None:
         return
+    _attach_muse_callback_context(
+        kwargs,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+    )
     attribution = muse_code_adapted_client_attribution(request)
     metadata = kwargs["litellm_params"]["metadata"]
     tags = ["route:muse_code", "muse-code", "codex-cli"]
@@ -620,6 +683,8 @@ async def _record_adapted_muse_session_history_success(
         start_time=start_time,
         end_time=end_time,
         provider_bound_body=provider_bound_body,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
     )
 
 
@@ -1642,6 +1707,8 @@ async def _stream_response(  # noqa: PLR0915
     capture_native_usage: bool = False,
     capture_adapted_tool_activity: bool = False,
     inbound_model_alias: str | None = None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> AsyncIterator[bytes]:
     body_iterator: Any = response.aiter_raw()
     adapted_usage_recorded = False
@@ -1687,6 +1754,8 @@ async def _stream_response(  # noqa: PLR0915
             output_chunks=chunks,
             record_tool_activity=capture_tool_activity,
             inbound_model_alias=inbound_model_alias,
+            logging_obj=logging_obj,
+            user_api_key_dict=user_api_key_dict,
         )
         adapted_usage_recorded = True
 
@@ -1761,6 +1830,8 @@ async def _stream_response(  # noqa: PLR0915
                         upstream_request_id=upstream_request_id,
                         start_time=start_time,
                         end_time=end_time,
+                        logging_obj=logging_obj,
+                        user_api_key_dict=user_api_key_dict,
                     )
         if capture_adapted_tool_activity:
             await _record_adapted_usage(bytes(tool_activity_chunks or b""))
@@ -1778,6 +1849,8 @@ async def _stream_response(  # noqa: PLR0915
                 start_time=start_time,
                 end_time=datetime.now(UTC),
                 provider_bound_body=provider_bound_body,
+                logging_obj=logging_obj,
+                user_api_key_dict=user_api_key_dict,
             )
         record_aawm_route_rollup_turn(route_kwargs)
     finally:
@@ -1902,6 +1975,8 @@ async def _record_nonstream_adapted_muse_tool_activity(
     session_id: str,
     response_body: bytes,
     provider_bound_body: dict[str, Any] | None,
+    logging_obj: Any | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> None:
     """Store function calls from a non-streaming adapted Muse response."""
 
@@ -1915,6 +1990,8 @@ async def _record_nonstream_adapted_muse_tool_activity(
         start_time=recorded_at,
         end_time=recorded_at,
         provider_bound_body=provider_bound_body,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
     )
 
 
@@ -1999,6 +2076,8 @@ async def _proxy_muse_code_request(
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8")
+    provider_send_logging = _MuseProviderSendLogging()
+    callback_principal = _request_user_api_key_dict(request)
     try:
         client, upstream_response = await _send_upstream_with_transient_retry(
             request=request,
@@ -2007,6 +2086,7 @@ async def _proxy_muse_code_request(
             request_payload=request_payload,
             session_id=session_id,
             provider_bound_body=provider_bound_body,
+            logging_obj=provider_send_logging,
         )
     except httpx.HTTPError as copilot_exc:
         detail = "Muse Code gateway upstream request failed."
@@ -2057,6 +2137,8 @@ async def _proxy_muse_code_request(
                     not catalog
                     and not _is_muse_client_identity(request)
                 ),
+                logging_obj=provider_send_logging,
+                user_api_key_dict=callback_principal,
             ),
             status_code=upstream_response.status_code,
             headers=response_headers,
@@ -2115,6 +2197,8 @@ async def _proxy_muse_code_request(
             session_id=session_id,
             response_body=response_body,
             provider_bound_body=provider_bound_body,
+            logging_obj=provider_send_logging,
+            user_api_key_dict=callback_principal,
         )
     response = Response(
         content=response_body,
