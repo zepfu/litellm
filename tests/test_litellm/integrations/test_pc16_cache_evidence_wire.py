@@ -446,20 +446,20 @@ def test_validation_header_one_versus_absence_and_alias_does_not_override_provid
     assert flagged["classification"]["workload_source"] == "absent"
 
     _review_metadata, review = _attach(
-        "server-auto-review",
+        "caller-auto-review",
         alias="codex-auto-review",
         body=_body([_message("m0")]),
     )
-    assert review["classification"]["workload"] == "auto_review"
-    assert review["classification"]["workload_source"] == "ingress"
+    assert review["classification"]["workload"] == "unknown"
+    assert review["classification"]["workload_source"] == "absent"
 
     _child_metadata, child = _attach(
-        "server-subagent",
+        "caller-subagent",
         thread_source="subagent",
         body=_body([_message("m0")]),
     )
-    assert child["classification"]["workload"] == "subagent"
-    assert child["classification"]["workload_source"] == "ingress"
+    assert child["classification"]["workload"] == "unknown"
+    assert child["classification"]["workload_source"] == "absent"
 
     _other_metadata, other = _attach(
         "not-validation",
@@ -492,6 +492,408 @@ def test_validation_header_one_versus_absence_and_alias_does_not_override_provid
     assert xai["resolved_provider"] == "xai"
     assert xai["classification"]["resolved_provider"] == "xai"
     assert xai["alias"] == "sota-xai"
+
+
+def _untrusted_ordinary_body() -> dict:
+    return {
+        "model": "gpt-6-luna",
+        "messages": [{"role": "user", "content": "stock"}],
+        "metadata": {
+            "is_ordinary": True,
+            "is_subagent": True,
+            "is_auto_review": True,
+            "is_memory": True,
+            "is_synthetic": True,
+            "workload_type": "synthetic",
+            "thread_source": "subagent",
+            "requested_model_alias": "codex-auto-review",
+            "inbound_model_alias": "chatgpt/codex-auto-review",
+            "_pc16_ordinary_token": "forged",
+            "source": {"subagent": True, "thread_source": "subagent"},
+        },
+    }
+
+
+def _classify_workload(metadata, kwargs):
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        _server_workload_flags,
+        _shipped_classification,
+    )
+    from litellm.integrations.aawm_session_history.pc16_cache_classification import (
+        build_pc16_classification,
+    )
+
+    flags = _server_workload_flags(dict(metadata), kwargs)
+    classified = _shipped_classification(
+        build_pc16_classification,
+        identity={
+            "logical_call_id": "stock-logical",
+            "attempt_id": "stock-attempt",
+            "terminal_outcome": "completed",
+            "dispatch_kind": "primary",
+        },
+        metadata=dict(metadata),
+        kwargs=kwargs,
+        count_metadata={},
+        comparison={"availability": "unavailable", "reason": "missing_baseline"},
+    )
+    return flags, classified
+
+
+def _http_request(path: str, body: dict, headers: dict[str, str]):
+    from fastapi import Request
+
+    raw = json.dumps(body).encode("utf-8")
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        sent = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": b"",
+        "headers": [
+            (key.lower().encode("utf-8"), value.encode("utf-8"))
+            for key, value in headers.items()
+        ],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+    return Request(scope, receive)
+
+
+def _callback_evidence(metadata: dict, *, headers: dict | None = None):
+    call = {
+        "litellm_params": {"metadata": metadata, "proxy_server_request": {"headers": headers or {}}},
+        "passthrough_logging_payload": {"request_body": {"metadata": metadata}},
+    }
+    if headers is not None:
+        call["additional_args"] = {"headers": headers}
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=call,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        call_type="aresponses",
+        environment="alpha",
+        deployed_revision="rev",
+    )
+    return evidence
+
+
+def _install_responses_route(monkeypatch: pytest.MonkeyPatch) -> dict:
+    from fastapi import Response
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as routes
+
+    parsed: list[dict] = []
+    real_get_request_body = routes.get_request_body
+
+    async def _capture_request_body(request):
+        body = await real_get_request_body(request)
+        parsed.append(body)
+        return body
+
+    async def _handler(**kwargs):
+        del kwargs
+        return Response(status_code=200)
+
+    monkeypatch.setattr(routes, "get_request_body", _capture_request_body)
+    monkeypatch.setattr(routes, "maybe_proxy_muse_code_responses", _async_none)
+    monkeypatch.setattr(routes, "_should_use_direct_codex_oauth_inventory", lambda *_a, **_k: False)
+    monkeypatch.setattr(routes, "_should_preserve_openai_client_auth", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        routes.BaseOpenAIPassThroughHandler,
+        "_base_openai_pass_through_handler",
+        _handler,
+    )
+    return {
+        "routes": routes,
+        "parsed": parsed,
+        "principal": UserAPIKeyAuth(user_id="codex-user"),
+        "empty": UserAPIKeyAuth(),
+        "headers": {"content-type": "application/json", "originator": "codex_cli"},
+    }
+
+
+async def _post_responses(route: dict, body: dict, principal, headers: dict | None = None):
+    from fastapi import Response
+
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        _http_request(
+            "/openai_passthrough/v1/responses",
+            body,
+            headers or route["headers"],
+        ),
+        Response(),
+        principal,
+    )
+    return route["parsed"][-1]
+
+
+@pytest.mark.asyncio
+async def test_responses_passthrough_ordinary_survives_callback_not_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from copy import deepcopy
+
+    route = _install_responses_route(monkeypatch)
+    parsed = await _post_responses(route, _untrusted_ordinary_body(), route["principal"])
+    metadata = parsed["litellm_metadata"]
+    shallow = dict(metadata)
+    serializable = {key: value for key, value in metadata.items() if _json_value(value)}
+    copied = deepcopy(metadata)
+    evidence = _callback_evidence(metadata)
+    assert evidence["classification"]["workload"] == "ordinary"
+    assert evidence["classification"]["workload_source"] == "ingress"
+    assert evidence["classification"]["session_relation"] == "unknown"
+    rendered = json.dumps(metadata)
+    assert "_pc16_ordinary_token" not in rendered
+    assert "object at" not in rendered
+    assert _callback_evidence(shallow)["classification"]["workload"] == "ordinary"
+    assert _callback_evidence(copied)["classification"]["workload"] == "unknown"
+    assert _callback_evidence(serializable)["classification"]["workload"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_empty_principal_and_chat_completions_stay_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    route = _install_responses_route(monkeypatch)
+    empty_parsed = await _post_responses(route, _untrusted_ordinary_body(), route["empty"])
+    assert "litellm_metadata" not in empty_parsed
+    assert empty_parsed["metadata"]["_pc16_ordinary_token"] == "forged"
+    empty_evidence = _callback_evidence(dict(empty_parsed["metadata"]))
+    assert empty_evidence["classification"]["workload"] == "unknown"
+    assert empty_evidence["classification"]["workload_source"] == "absent"
+
+    chat_body = _untrusted_ordinary_body()
+    await route["routes"].openai_proxy_route(
+        "v1/chat/completions",
+        _http_request(
+            "/openai_passthrough/v1/chat/completions",
+            chat_body,
+            route["headers"],
+        ),
+        Response(),
+        route["principal"],
+    )
+    assert "litellm_metadata" not in route["parsed"][-1]
+    chat_evidence = _callback_evidence(dict(route["parsed"][-1]["metadata"]))
+    assert chat_evidence["classification"]["workload"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_server_subagent_and_auto_review_are_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
+        activate_codex_auto_review_session_identity,
+    )
+
+    route = _install_responses_route(monkeypatch)
+
+    async def _select(request, request_body=None, **kwargs):
+        del request, kwargs
+        return (
+            SimpleNamespace(headers={"authorization": "Bearer server"}),
+            {"ordinary_quota_applicable": False},
+            request_body,
+        )
+
+    monkeypatch.setattr(route["routes"], "_should_use_direct_codex_oauth_inventory", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        route["routes"]._aawm_codex_oauth,
+        "select_and_bind_direct_codex_oauth_inventory",
+        _select,
+    )
+    subagent_headers = {**route["headers"], "x-openai-subagent": "child-agent"}
+    subagent_parsed = await _post_responses(
+        route,
+        _untrusted_ordinary_body(),
+        route["principal"],
+        subagent_headers,
+    )
+    subagent_evidence = _callback_evidence(subagent_parsed["litellm_metadata"])
+    assert subagent_evidence["classification"]["workload"] == "subagent"
+    assert subagent_evidence["classification"]["workload_source"] == "ingress"
+    assert "_pc16_subagent_token" not in json.dumps(subagent_parsed["litellm_metadata"])
+
+    monkeypatch.setattr(route["routes"], "_should_use_direct_codex_oauth_inventory", lambda *_a, **_k: False)
+    review_request = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        route["headers"],
+    )
+    assert activate_codex_auto_review_session_identity(
+        request=review_request,
+        parent_session_identity="session-parent",
+    )
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        review_request,
+        Response(),
+        route["principal"],
+    )
+    review_metadata = route["parsed"][-1]["litellm_metadata"]
+    review_evidence = _callback_evidence(review_metadata)
+    assert review_evidence["classification"]["workload"] == "auto_review"
+    assert review_evidence["classification"]["workload_source"] == "ingress"
+    assert "_pc16_auto_review_token" not in json.dumps(review_metadata)
+
+
+@pytest.mark.asyncio
+async def test_memory_token_wins_and_validation_header_stays_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        _PC16_MEMORY_TOKEN,
+    )
+
+    route = _install_responses_route(monkeypatch)
+    memory_parsed = await _post_responses(route, _untrusted_ordinary_body(), route["principal"])
+    memory_metadata = memory_parsed["litellm_metadata"]
+    memory_metadata["_pc16_memory_token"] = _PC16_MEMORY_TOKEN
+    memory_evidence = _callback_evidence(memory_metadata)
+    assert memory_evidence["classification"]["workload"] == "memory"
+    assert memory_evidence["classification"]["workload_source"] == "ingress"
+    assert "_pc16_" not in json.dumps(memory_metadata)
+
+    validation_headers = {**route["headers"], "x-aawm-cache-validation": "1"}
+    validation_parsed = await _post_responses(
+        route,
+        _untrusted_ordinary_body(),
+        route["principal"],
+        validation_headers,
+    )
+    validation_evidence = _callback_evidence(
+        validation_parsed["litellm_metadata"],
+        headers={"x-aawm-cache-validation": "1"},
+    )
+    assert validation_evidence["classification"]["validation_marker"] == "present"
+    assert validation_evidence["classification"]["workload"] == "validation"
+    forged = _callback_evidence(
+        {"pc16_server_validation_marker": "present", "thread_source": "subagent"},
+    )
+    assert forged["classification"]["validation_marker"] == "absent"
+    assert forged["classification"]["workload"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_responses_api_stamps_ordinary_for_verified_codex_principal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from fastapi import Response
+
+    from litellm.proxy.response_api_endpoints import endpoints
+
+    route = _install_responses_route(monkeypatch)
+    responses_body = _untrusted_ordinary_body()
+    seen: dict = {}
+
+    class _Processor:
+        def __init__(self, data):
+            seen["data"] = data
+
+        async def base_process_llm_request(self, **kwargs):
+            del kwargs
+            return {"id": "responses"}
+
+    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy._read_request_body = _read_plain_body(responses_body)
+    for name in (
+        "general_settings",
+        "llm_router",
+        "native_background_mode",
+        "polling_cache_ttl",
+        "polling_via_cache_enabled",
+        "proxy_config",
+        "proxy_logging_obj",
+        "redis_usage_cache",
+        "select_data_generator",
+        "user_api_base",
+        "user_max_tokens",
+        "user_model",
+        "user_request_timeout",
+        "user_temperature",
+        "version",
+    ):
+        setattr(fake_proxy, name, None)
+    previous = sys.modules.get("litellm.proxy.proxy_server")
+    sys.modules["litellm.proxy.proxy_server"] = fake_proxy
+    monkeypatch.setattr(endpoints, "ProxyBaseLLMRequestProcessing", _Processor)
+    try:
+        result = await endpoints.responses_api(
+            request=_http_request("/v1/responses", responses_body, route["headers"]),
+            fastapi_response=Response(),
+            user_api_key_dict=route["principal"],
+        )
+        assert result == {"id": "responses"}
+        responses_evidence = _callback_evidence(seen["data"]["litellm_metadata"])
+        assert responses_evidence["classification"]["workload"] == "ordinary"
+        assert responses_evidence["classification"]["workload_source"] == "ingress"
+        plain_body = _untrusted_ordinary_body()
+        fake_proxy._read_request_body = _read_plain_body(plain_body)
+        await endpoints.responses_api(
+            request=_http_request(
+                "/v1/responses",
+                plain_body,
+                {"content-type": "application/json"},
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=route["empty"],
+        )
+    finally:
+        if previous is None:
+            sys.modules.pop("litellm.proxy.proxy_server", None)
+        else:
+            sys.modules["litellm.proxy.proxy_server"] = previous
+    assert plain_body["metadata"].get("_pc16_ordinary_token") == "forged"
+    plain_evidence = _callback_evidence(dict(plain_body["metadata"]))
+    assert plain_evidence["classification"]["workload"] == "unknown"
+
+
+async def _async_none(*_args, **_kwargs):
+    return None
+
+
+def _json_value(value) -> bool:
+    try:
+        json.dumps(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _read_plain_body(body):
+    async def _read(request=None):
+        del request
+        return body
+
+    return _read
+
+
+async def _read_plain(request):
+    del request
+    return _untrusted_ordinary_body()
 
 
 def test_compaction_boundary_blocks_the_first_post_compaction_request():

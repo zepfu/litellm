@@ -49,13 +49,24 @@ and is not validation. A missing or other header does not select
 `validation`, `synthetic`, or `unknown`. Caller `workload_type`,
 including `agent_memory`, is not a launch label. The shipped
 accounting path ignores caller `is_ordinary`, `is_subagent`,
-`is_auto_review`, `is_memory`, and `is_synthetic`. Memory is the
-in-process token from the Codex memory workflow, source `ingress`.
-Subagent comes from the Codex subagent context. Auto-review is the
-server alias `codex-auto-review`, `chatgpt/codex-auto-review`, or
-`auto-review`. The builder still treats an explicit `launch_workload`
-argument as `trusted_launch` and one explicit ingress flag as
-`ingress`.
+`is_auto_review`, `is_memory`, and `is_synthetic`. Ordinary is the
+in-process token `responses_api` and the OpenAI `/v1/responses`
+passthrough stamp for a verified principal on a Codex-native
+request or after the server binds Codex Responses inventory.
+Source is `ingress`, not `trusted_launch`. An empty
+`UserAPIKeyAuth`, `/v1/chat/completions`, a caller boolean, a
+body alias, or `thread_source` cannot set that token. Auto-review
+uses its own token after the server resolves that alias or sets
+the server-only auto-review session identity. Subagent uses its
+own token only when that passthrough already forwards a
+non-memory `x-openai-subagent` header for a quota-exempt Codex
+Responses request. The memory token wins alone, so a memory
+request does not become ordinary or ambiguous when another
+workload token is also present. A copied metadata dict that does
+not carry the same token object stays unknown, and matched tokens
+are removed before persisted JSON. The builder still treats an
+explicit `launch_workload` argument as `trusted_launch` and one
+explicit ingress flag as `ingress`.
 
 `workload_source` is `trusted_launch`, `ingress`, `inferred`, or
 `absent`. `workload_confidence` is `high` or `low` for `inferred`

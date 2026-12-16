@@ -6820,6 +6820,17 @@ async def openai_proxy_route(  # noqa: PLR0915
         is_codex_auto_agent_alias_request = (
             resolved_codex_auto_agent_alias is not None
         )
+        if _is_openai_responses_endpoint(endpoint):
+            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                note_pc16_codex_responses_ingress,
+            )
+
+            note_pc16_codex_responses_ingress(
+                request_body,
+                request=request,
+                user_api_key_dict=user_api_key_dict,
+                resolved_alias=resolved_codex_auto_agent_alias,
+            )
 
     base_target_url = _get_openai_passthrough_target_base(
         request=request,
@@ -6923,6 +6934,29 @@ async def openai_proxy_route(  # noqa: PLR0915
                     subagent = request.headers.get("x-openai-subagent")
                     if subagent is not None and extra_headers is not None:
                         extra_headers["x-openai-subagent"] = subagent
+                        if str(subagent).strip().casefold() != "memory_consolidation":
+                            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                                note_pc16_codex_responses_ingress,
+                            )
+
+                            note_pc16_codex_responses_ingress(
+                                request_body,
+                                request=request,
+                                user_api_key_dict=user_api_key_dict,
+                                server_established=True,
+                                subagent_header=subagent,
+                            )
+                elif direct_codex_selection_state is not None:
+                    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                        note_pc16_codex_responses_ingress,
+                    )
+
+                    note_pc16_codex_responses_ingress(
+                        request_body,
+                        request=request,
+                        user_api_key_dict=user_api_key_dict,
+                        server_established=True,
+                    )
                 _aawm_dev_fault_plan.note_direct_openai_managed_attempt(
                     request,
                     request_body,
