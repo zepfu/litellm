@@ -1416,6 +1416,123 @@ def test_partial_cache_hit_with_positive_reads_is_a_hit(database: str) -> None:
     assert group["token_reuse"] == 0.64
 
 
+def test_xai_writer_partial_hit_uses_column_when_native_read_is_absent(database: str) -> None:
+    evidence = _evidence(
+        attempt_id="writer-partial-xai",
+        provider="xai",
+        model="grok-4",
+        cached_read=_count("absent"),
+        input_count=_count("positive", 999),
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "writer-partial-xai",
+                "xai-writer",
+                "2026-12-15T14:05:00Z",
+                provider="xai",
+                model="grok-4",
+                input_tokens=200,
+                cache_read_input_tokens=128,
+                provider_cache_status="hit",
+                provider_cache_miss=True,
+                provider_cache_miss_reason="partial_cache_hit",
+                metadata={"pc16_cache_evidence_v1": evidence},
+            )
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    group = _group(report, provider="xai")
+    assert report["summary"]["hits"] == 1
+    assert report["summary"]["misses"] == 0
+    assert report["summary"]["unknown"] == 0
+    assert report["summary"]["measured"] == 1
+    assert group["input_tokens"] == 200
+    assert group["cached_tokens"] == 128
+    assert group["token_reuse"] == 0.64
+
+
+def test_xai_partial_reason_does_not_promote_other_cache_shapes(database: str) -> None:
+    def absent_row(
+        call_id: str,
+        *,
+        provider: str = "xai",
+        status: str,
+        miss: bool,
+        reason: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        evidence = _evidence(
+            attempt_id=call_id,
+            provider=provider,
+            model="grok-4",
+            cached_read=_count("absent"),
+            input_count=_count("positive", 999),
+        )
+        return _row(
+            call_id,
+            "xai-guards",
+            "2026-12-15T14:10:00Z",
+            provider=provider,
+            model="grok-4",
+            input_tokens=200,
+            cache_read_input_tokens=128,
+            provider_cache_status=status,
+            provider_cache_miss=miss,
+            provider_cache_miss_reason=reason,
+            metadata=metadata if metadata is not None else {"pc16_cache_evidence_v1": evidence},
+        )
+
+    sibling = _evidence(
+        attempt_id="writer-map-b",
+        provider="xai",
+        model="grok-4",
+        cached_read=_count("absent"),
+        input_count=_count("positive", 999),
+    )
+    primary = _evidence(
+        attempt_id="writer-map-a",
+        provider="xai",
+        model="grok-4",
+        cached_read=_count("absent"),
+        input_count=_count("positive", 999),
+    )
+    _insert(
+        database,
+        [
+            absent_row("writer-other-reason", status="hit", miss=True, reason="missing"),
+            absent_row("writer-status-miss", status="miss", miss=True, reason="partial_cache_hit"),
+            absent_row("writer-miss-false", status="hit", miss=False, reason="partial_cache_hit"),
+            absent_row(
+                "writer-not-xai",
+                provider="openai",
+                status="hit",
+                miss=True,
+                reason="partial_cache_hit",
+            ),
+            absent_row(
+                "writer-map",
+                status="hit",
+                miss=True,
+                reason="partial_cache_hit",
+                metadata={
+                    "pc16_cache_evidence_v1": {
+                        "schema_version": 1,
+                        "attempts": {"writer-map-a": primary, "writer-map-b": sibling},
+                    }
+                },
+            ),
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert report["summary"]["hits"] == 0
+    assert report["summary"]["measured"] == 0
+    assert report["summary"]["unknown"] == 6
+
+
 def test_upsert_attempt_object_counts_each_dispatch_once(database: str) -> None:
     primary = _evidence(
         attempt_id="logical-merged:primary:1",

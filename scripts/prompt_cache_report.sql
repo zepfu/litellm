@@ -822,7 +822,6 @@ classed AS (
             ) OR features.cached_state = 'explicit_zero'
             THEN 'native'
             WHEN COALESCE(features.attempt_map_size, 0) <= 1
-             AND features.provider_cache_status = 'partial_cache_hit'
              AND COALESCE(features.cache_read_input_tokens, 0) > 0
              AND lower(COALESCE(
                 NULLIF(features.evidence->>'resolved_provider', ''),
@@ -832,6 +831,14 @@ classed AS (
              AND features.cached_count IS NULL
              AND COALESCE(features.cached_state, 'missing') IN ('missing', 'absent')
              AND COALESCE(features.cached_presence, 'missing') IN ('missing', 'absent')
+             AND (
+                features.provider_cache_status = 'partial_cache_hit'
+                OR (
+                    features.provider_cache_status = 'hit'
+                    AND features.provider_cache_miss IS TRUE
+                    AND features.provider_cache_miss_reason = 'partial_cache_hit'
+                )
+             )
             THEN 'column'
             ELSE NULL
         END AS token_source
