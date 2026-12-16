@@ -107,6 +107,7 @@ from litellm.proxy._types import (
     PassThroughGenericEndpoint,
     ProxyException,
     UserAPIKeyAuth,
+    aawm_check_api_key_rewrote_credential,
     hash_token,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -7200,14 +7201,10 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
 
         if HttpPassThroughEndpointHelpers._prompt_cache_auth_unverified(request):
             return None
-        server_hashed = getattr(
-            user_api_key_dict, "_aawm_server_hashed_credential", False
-        )
-        if server_hashed is not True:
+        if not aawm_check_api_key_rewrote_credential(user_api_key_dict):
             return None
         token = getattr(user_api_key_dict, "token", None)
-        api_key = getattr(user_api_key_dict, "api_key", None)
-        if not isinstance(token, str) or token == "" or token != api_key:
+        if not isinstance(token, str) or token == "":
             return None
         if token.startswith("sk-") or token.lower().startswith("bearer "):
             return None
@@ -7217,12 +7214,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             digest = token
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             return None
-        return {
-            "token": token,
-            "api_key": token,
-            "api_key_hash": token,
-            "user_api_key_hash": token,
-        }
+        return {"token": token}
 
     @staticmethod
     def get_response_headers(
@@ -7733,7 +7725,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         }
         if principal is not None:
             kwargs["user_api_key_dict"] = principal
-            litellm_params["user_api_key_dict"] = principal
 
         logging_obj.model_call_details[
             "passthrough_logging_payload"

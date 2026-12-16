@@ -1,5 +1,6 @@
 import enum
 import json
+import weakref
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Union
 
@@ -9,7 +10,6 @@ from pydantic import (
     ConfigDict,
     Field,
     Json,
-    PrivateAttr,
     field_validator,
     model_validator,
 )
@@ -216,6 +216,28 @@ def hash_token(token: str):
     hashed_token = hashlib.sha256(token.encode()).hexdigest()
 
     return hashed_token
+
+
+# Instances ``UserAPIKeyAuth.check_api_key`` rewrote. Not a model field.
+# ``UserAPIKeyAuth`` is unhashable, so this cannot be a ``WeakSet``.
+_aawm_server_hashed_credentials: dict[int, weakref.ReferenceType] = {}
+
+
+def _remember_server_hashed_credential(auth: object) -> None:
+    ident = id(auth)
+
+    def _drop(ref: weakref.ReferenceType, ident: int = ident) -> None:
+        if _aawm_server_hashed_credentials.get(ident) is ref:
+            _aawm_server_hashed_credentials.pop(ident, None)
+
+    _aawm_server_hashed_credentials[ident] = weakref.ref(auth, _drop)
+
+
+def aawm_check_api_key_rewrote_credential(auth: object) -> bool:
+    """True when ``check_api_key`` hashed this instance's ``sk-`` key or JWT."""
+
+    ref = _aawm_server_hashed_credentials.get(id(auth))
+    return ref is not None and ref() is auth
 
 
 class KeyManagementRoutes(str, enum.Enum):
@@ -2590,27 +2612,20 @@ class UserAPIKeyAuth(
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    # Set only when this validator hashes an ``sk-`` key or a JWT.
-    # A caller-supplied 64-hex string does not set it.
-    _aawm_server_hashed_credential: bool = PrivateAttr(default=False)
-
     @model_validator(mode="wrap")
     @classmethod
     def check_api_key(cls, values, handler):
-        # If values is already an instance (not a dict), return it as-is
-        if not isinstance(values, dict):
-            return values
-        original = values.get("api_key")
-        server_hashed = False
-        if original is not None:
+        rewritten = False
+        if isinstance(values, dict) and values.get("api_key") is not None:
+            original = values.get("api_key")
             hashed = cls._safe_hash_litellm_api_key(original)
-            values["token"] = hashed
+            values.update({"token": hashed})
             if isinstance(original, str):
-                values["api_key"] = hashed
-                server_hashed = hashed != original
+                values.update({"api_key": hashed})
+                rewritten = hashed != original
         model = handler(values)
-        if server_hashed:
-            model._aawm_server_hashed_credential = True
+        if rewritten:
+            _remember_server_hashed_credential(model)
         return model
 
     @classmethod

@@ -32,10 +32,11 @@ not the first follow-up; that flag stays unknown. The first tool-result
 follow-up is a distinct flag from a later turn. Registry eviction or the
 32-attempt cap is not that first follow-up and is not a new session.
 
-The callback carries a server-built projection only when
-`UserAPIKeyAuth.check_api_key` itself hashed an `sk-` key or a JWT.
-`token`, `api_key`, `api_key_hash`, and `user_api_key_hash` then each hold
-that stored hash. A hash-shaped token is not sufficient.
+The callback carries one server-built digest, the hashed `token`, only
+when `UserAPIKeyAuth.check_api_key` itself hashed an `sk-` key or a JWT.
+That digest is not also stored as `api_key`, `api_key_hash`, or
+`user_api_key_hash`, and it is not copied into both callback kwargs and
+`litellm_params`. A hash-shaped token is not sufficient.
 `_authenticated_principal` reads that object's `token` first, then
 `api_key`, then those two hash fields. It ignores metadata. A
 caller-supplied hex string, a `hashed-jwt-` prefix, or a metadata hash is
@@ -43,7 +44,8 @@ not provenance. The unverified pass-through flag omits the projection even
 when the echoed bearer hashes to 64 hex. Any other raw string is not a
 principal, and the projection is omitted. Anonymous and unverified auth
 are `identity_unavailable`. Provider account scope stays a separate
-verified digest, not this principal.
+verified digest, not this principal. Logging metadata stays distinct from
+this principal.
 
 Overlap, proxy response-cache hits, and incomplete terminals are not
 predecessors. After a scope switch, a later return to the old route does not

@@ -5,6 +5,9 @@ import types
 from datetime import datetime
 from typing import Optional
 
+import pytest
+from pydantic import ValidationError
+
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     _authenticated_principal,
     build_pc16_attempt_evidence,
@@ -125,8 +128,14 @@ def test_passthrough_kwargs_keep_the_authenticated_principal():
     metadata = kwargs["litellm_params"]["metadata"]
 
     assert user.token == user.api_key
-    assert "user_id" not in kwargs["user_api_key_dict"]
-    assert "team_id" not in kwargs["user_api_key_dict"]
+    principal = kwargs["user_api_key_dict"]
+    assert principal.get("token") == user.token
+    assert "api_key" not in principal
+    assert "api_key_hash" not in principal
+    assert "user_api_key_hash" not in principal
+    assert "user_api_key_dict" not in kwargs["litellm_params"]
+    assert "user_id" not in principal
+    assert "team_id" not in principal
     assert _authenticated_principal(kwargs, metadata) == user.token
     assert _authenticated_principal(kwargs, metadata) != forged
     assert metadata["user_api_key"] == user.api_key
@@ -185,6 +194,9 @@ def test_passthrough_kwargs_skip_raw_and_missing_principals():
     jwt_kwargs = _passthrough_kwargs(jwt_user)
     jwt_metadata = jwt_kwargs["litellm_params"]["metadata"]
     assert _authenticated_principal(jwt_kwargs, jwt_metadata) == jwt_user.token
+    assert jwt_kwargs["user_api_key_dict"].get("token") == jwt_user.token
+    assert "api_key" not in jwt_kwargs["user_api_key_dict"]
+    assert "user_api_key_dict" not in jwt_kwargs["litellm_params"]
     assert "user_id" not in jwt_kwargs["user_api_key_dict"]
     assert "team_id" not in jwt_kwargs["user_api_key_dict"]
 
@@ -231,6 +243,17 @@ def test_passthrough_kwargs_skip_unverified_and_synthetic_hex():
     jwt_shaped_metadata = jwt_shaped_kwargs["litellm_params"]["metadata"]
     assert _authenticated_principal(jwt_shaped_kwargs, jwt_shaped_metadata) is None
     assert synthetic_jwt not in _principal_field_values(jwt_shaped_kwargs)
+
+
+@pytest.mark.parametrize("value", [None, "not-a-model", 1, []])
+def test_user_api_key_auth_model_validate_rejects_non_dicts(value):
+    with pytest.raises(ValidationError):
+        UserAPIKeyAuth.model_validate(value)
+
+
+def test_user_api_key_auth_model_dump_round_trip_stays_equal():
+    user = UserAPIKeyAuth(api_key="sk-pc16-round-trip")
+    assert user == UserAPIKeyAuth.model_validate(user.model_dump())
 
 
 def _seed_record(call_id: str, evidence: dict) -> dict:

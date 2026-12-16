@@ -132,11 +132,15 @@ def _install_proxy_logging_stub() -> None:
 
 def _metadata(kwargs: dict, verified_hash: str) -> dict:
     litellm_params = kwargs["litellm_params"]
-    for carrier in (kwargs, litellm_params):
-        principal = carrier["user_api_key_dict"]
-        assert not isinstance(principal, UserAPIKeyAuth)
-        assert "user_id" not in principal
-        assert "team_id" not in principal
+    principal = kwargs["user_api_key_dict"]
+    assert not isinstance(principal, UserAPIKeyAuth)
+    assert principal.get("token") == verified_hash
+    assert "api_key" not in principal
+    assert "api_key_hash" not in principal
+    assert "user_api_key_hash" not in principal
+    assert "user_id" not in principal
+    assert "team_id" not in principal
+    assert "user_api_key_dict" not in litellm_params
     metadata = litellm_params["metadata"]
     assert isinstance(metadata, dict)
     assert _authenticated_principal(kwargs, metadata) == verified_hash
