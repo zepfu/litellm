@@ -30492,7 +30492,7 @@
             }
         }
     },
-    "nvidia_nim/openai/gpt-oss-20b": {
+"nvidia_nim/openai/gpt-oss-20b": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30525,7 +30525,7 @@
             }
         }
     },
-    "nvidia_nim/deepseek-ai/deepseek-v4-flash-0731": {
+"nvidia_nim/deepseek-ai/deepseek-v4-flash-0731": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30558,7 +30558,7 @@
             }
         }
     },
-    "nvidia_nim/nvidia/nemotron-3-super-120b-a12b": {
+"nvidia_nim/nvidia/nemotron-3-super-120b-a12b": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30591,7 +30591,7 @@
             }
         }
     },
-    "nvidia_nim/minimaxai/minimax-m3": {
+"nvidia_nim/minimaxai/minimax-m3": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30624,7 +30624,7 @@
             }
         }
     },
-    "nvidia_nim/openai/gpt-oss-120b": {
+"nvidia_nim/openai/gpt-oss-120b": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30657,7 +30657,7 @@
             }
         }
     },
-    "nvidia_nim/nvidia/openai/gpt-oss-20b": {
+"nvidia_nim/nvidia/openai/gpt-oss-20b": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30690,7 +30690,7 @@
             }
         }
     },
-    "nvidia_nim/nvidia/deepseek-ai/deepseek-v4-flash-0731": {
+"nvidia_nim/nvidia/deepseek-ai/deepseek-v4-flash-0731": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30723,7 +30723,7 @@
             }
         }
     },
-    "nvidia_nim/nvidia/nvidia/nemotron-3-super-120b-a12b": {
+"nvidia_nim/nvidia/nvidia/nemotron-3-super-120b-a12b": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30818,7 +30818,7 @@
             "web_search"
         ]
     },
-    "nvidia_nim/nvidia/minimaxai/minimax-m3": {
+"nvidia_nim/nvidia/minimaxai/minimax-m3": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {
@@ -30851,7 +30851,7 @@
             }
         }
     },
-    "nvidia_nim/nvidia/openai/gpt-oss-120b": {
+"nvidia_nim/nvidia/openai/gpt-oss-120b": {
         "litellm_provider": "nvidia_nim",
         "mode": "chat",
         "provider_specific_entry": {

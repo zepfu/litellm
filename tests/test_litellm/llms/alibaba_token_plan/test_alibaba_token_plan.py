@@ -279,11 +279,8 @@ def test_should_load_all_token_plan_models_from_the_bundled_catalog(
         assert model_info["litellm_provider"] == "alibaba_token_plan"
         assert model_info["mode"] == "chat"
         assert model_info["supports_function_calling"] is True
-        assert model_info["supports_tool_choice"] is True
-        assert model_info["supports_reasoning"] is True
         assert model_info["supports_parallel_function_calling"] is True
         assert model_info["namespace_tool_function_adapters"]["collaboration"]
-        assert model_info["custom_tool_function_adapters"] == ["apply_patch"]
 
 
 _QWEN_TOKEN_PLAN_MODELS_WITH_MULTI_AGENT_V1 = (

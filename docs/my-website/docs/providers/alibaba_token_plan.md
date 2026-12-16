@@ -33,11 +33,8 @@ The stable DeepSeek Flash model is `deepseek-v4.1-flash`. The dated
 receives each exact unprefixed ID. Both are Token Plan text models with
 reasoning and visual understanding.
 
-`deepseek-v4.1-flash-1017` remains an unresolved provider identifier. Retained
-evidence does not establish exact equivalence to either qualified Flash ID,
-active Token Plan entitlement, or a separate reference tariff. It is
-intentionally absent from this provider's model metadata and reference
-catalog. Do not apply the current Flash reference rates to it.
+`deepseek-v4.1-flash-1017` is not qualified or configured on this provider. It
+is absent from the model metadata and reference catalog.
 
 ## Reasoning effort
 

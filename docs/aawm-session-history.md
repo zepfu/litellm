@@ -1195,11 +1195,8 @@ creation rate.
 
 The stable Alibaba Flash route is `deepseek-v4.1-flash`.
 `deepseek-v4.1-flash-1214` is a separate direct model with the same standard
-reference tariff. No retained evidence establishes that
-`deepseek-v4.1-flash-1017` is exactly equivalent, entitled under Token Plan,
-or separately reference-priced. That identifier remains absent from the
-provider metadata and catalog. The current Flash reference tariff is not
-assigned to it.
+reference tariff. `deepseek-v4.1-flash-1017` is not qualified or configured.
+It remains absent from the provider metadata and catalog.
 
 Managed Kimi Code uses the same non-invoice semantics. Callback observers may
 persist its provenance metadata, but they do not turn its reference total into
