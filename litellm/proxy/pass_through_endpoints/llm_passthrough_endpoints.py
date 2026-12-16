@@ -6790,6 +6790,7 @@ async def openai_proxy_route(  # noqa: PLR0915
     request_body: dict[str, Any] = {}
     is_oa_xai_request = False
     is_grok_native_oauth_request = False
+    direct_nous_adapter_model: Optional[str] = None
     direct_zai_coding_plan_model: Optional[str] = None
     is_codex_auto_agent_alias_request = False
     if request.method == "POST":
@@ -6803,6 +6804,11 @@ async def openai_proxy_route(  # noqa: PLR0915
             request_body
         )
         if httpx.URL(endpoint).path.strip("/") in ("responses", "v1/responses"):
+            direct_nous_adapter_model = (
+                _resolve_codex_nous_chat_completions_adapter_model(
+                    request_body, endpoint=endpoint
+                )
+            )
             direct_zai_coding_plan_model = _resolve_codex_zai_coding_plan_adapter_model(
                 request_body, endpoint=endpoint
             )
@@ -6832,10 +6838,14 @@ async def openai_proxy_route(  # noqa: PLR0915
     direct_zai_coding_plan_request = direct_zai_coding_plan_model is not None and (
         use_direct_codex_oauth_inventory or _request_uses_codex_native_auth(request)
     )
+    direct_nous_request = direct_nous_adapter_model is not None and (
+        use_direct_codex_oauth_inventory or _request_uses_codex_native_auth(request)
+    )
     if (
         is_oa_xai_request
         or is_grok_native_oauth_request
         or is_codex_auto_agent_alias_request
+        or direct_nous_request
         or direct_zai_coding_plan_request
     ):
         use_direct_codex_oauth_inventory = False
@@ -6860,7 +6870,11 @@ async def openai_proxy_route(  # noqa: PLR0915
         base_target_url = os.getenv("LITELLM_XAI_OAUTH_API_BASE") or XAI_API_BASE
     elif is_grok_native_oauth_request:
         base_target_url = _get_grok_passthrough_target_base()
-    elif is_codex_auto_agent_alias_request or direct_zai_coding_plan_request:
+    elif (
+        is_codex_auto_agent_alias_request
+        or direct_nous_request
+        or direct_zai_coding_plan_request
+    ):
         base_target_url = os.getenv("CHATGPT_API_BASE") or CHATGPT_API_BASE
     elif use_direct_codex_oauth_inventory:
         # OPENAI-006: bind inventory before handler fallthrough so D1-612 and
@@ -6925,6 +6939,7 @@ async def openai_proxy_route(  # noqa: PLR0915
                 extra_headers=extra_headers,
                 forward_headers=forward_headers,
                 direct_zai_coding_plan_request=direct_zai_coding_plan_request,
+                direct_nous_request=direct_nous_request,
             )
             if use_direct_codex_oauth_inventory:
                 _aawm_dev_fault_plan.note_direct_openai_managed_success(

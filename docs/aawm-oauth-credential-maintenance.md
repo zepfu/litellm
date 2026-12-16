@@ -84,6 +84,10 @@ refresh-required message). It must not refresh, seed, or rewrite these
 credentials on the request path. Direct Nous inference reads
 `providers.nous` then `credential_pool.nous`. Request loading, refresh
 defaults, sidecar configuration, and passive health share one auth file.
+Direct `nous/...` Responses requests use the Nous adapter without selecting
+OpenAI Codex OAuth inventory or an OpenAI API key. Their route and session
+history remain attributed to Nous, including when Codex OAuth inventory is
+enabled.
 Precedence is an explicit non-default path, then
 `AAWM_NOUS_OAUTH_AUTH_FILE`, `LITELLM_NOUS_OAUTH_AUTH_FILE`,
 `LITELLM_HERMES_AUTH_FILE`, `AAWM_HERMES_AUTH_FILE`, else

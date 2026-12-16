@@ -479,8 +479,13 @@ class BaseOpenAIPassThroughHandler:
         credential_family: Optional[litellm.LlmProviders] = None,
         forward_headers: bool = False,
         direct_zai_coding_plan_request: bool = False,
+        direct_nous_request: bool = False,
     ):
         rt = BaseOpenAIPassThroughHandler._get_runtime()
+        direct_nous_request = (
+            direct_nous_request
+            and custom_llm_provider == litellm.LlmProviders.OPENAI
+        )
         direct_zai_coding_plan_request = (
             direct_zai_coding_plan_request
             and custom_llm_provider == litellm.LlmProviders.OPENAI
@@ -576,6 +581,7 @@ class BaseOpenAIPassThroughHandler:
             is_codex_responses_request = (
                 (rt.request_uses_codex_native_auth_fn(request) and is_responses_endpoint)
                 or bound_codex_oauth_identity is not None
+                or direct_nous_request
                 or direct_zai_coding_plan_request
             )
             codex_auto_agent_alias_model = (
@@ -591,6 +597,7 @@ class BaseOpenAIPassThroughHandler:
             if (
                 is_codex_responses_request
                 and codex_auto_agent_alias_model is None
+                and not direct_nous_request
                 and not direct_zai_coding_plan_request
                 and not (is_responses_endpoint and is_grok_native_model)
             ):
@@ -630,7 +637,13 @@ class BaseOpenAIPassThroughHandler:
                 )
             if is_codex_responses_request:
                 route_family = "codex_responses"
-                if direct_zai_coding_plan_request:
+                if direct_nous_request:
+                    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.adapter_config import (
+                        CODEX_NOUS_CHAT_COMPLETIONS,
+                    )
+
+                    route_family = CODEX_NOUS_CHAT_COMPLETIONS.route_family
+                elif direct_zai_coding_plan_request:
                     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.adapter_config import (
                         CODEX_ZAI_CODING_PLAN,
                     )
@@ -841,6 +854,11 @@ class BaseOpenAIPassThroughHandler:
                         raise
                     if dispatched_response is not None:
                         return dispatched_response
+                    if direct_nous_request:
+                        raise HTTPException(
+                            status_code=502,
+                            detail="Nous adapter did not handle the direct request.",
+                        )
                     if direct_zai_coding_plan_request:
                         raise HTTPException(
                             status_code=502,

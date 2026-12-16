@@ -170,6 +170,8 @@ def _session_history_provider_from_route_family(route_family: Any) -> Optional[s
         "anthropic_zai_coding_plan_chat_completions_adapter",
     }:
         return "zai_coding_plan"
+    if route_lower == "codex_nous_chat_completions_adapter":
+        return "nous"
     if "codex" in route_lower or "openai" in route_lower:
         return "openai"
     if "anthropic" in route_lower:
