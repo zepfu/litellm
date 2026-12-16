@@ -1929,6 +1929,10 @@ Session-owner HTTP 409 responses with error code
 precedence over timeout or other incidental message text because these failures
 require a fresh dispatch and do not establish a provider failure.
 
+Status-less HTTPX `ConnectError` observations use `error_class=network_error`.
+This classification does not change timeout or unrelated adapter-error
+classification.
+
 For Grok native alias probes, the specific upstream 403
 `permission-denied` response that says access to the chat endpoint is denied is
 recorded as a candidate-unavailable condition, allowing the alias to progress to

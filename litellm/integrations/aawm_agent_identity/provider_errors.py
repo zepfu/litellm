@@ -447,6 +447,8 @@ def _classify_provider_error(
         return "provider_5xx"
     if any(marker in normalized for marker in ("timeout", "timed out", "deadline")):
         return "provider_timeout"
+    if status_code is None and error_type == "ConnectError":
+        return "network_error"
     if any(
         marker in normalized
         for marker in (
