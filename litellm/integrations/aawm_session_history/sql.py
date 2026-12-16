@@ -1592,15 +1592,30 @@ _PC16_CACHE_EVIDENCE_STORED = "session_history.metadata -> 'pc16_cache_evidence_
 _PC16_CACHE_EVIDENCE_INCOMING = "EXCLUDED.metadata -> 'pc16_cache_evidence_v1'"
 
 
+def _pc16_jsonb_side(side: str) -> str:
+    """Parenthesize ``side`` and cast it to jsonb before ``->`` or ``?``.
+
+    Binary ``-`` binds tighter than those operators. Without the parentheses
+    PostgreSQL parses the following key literal as ``unknown - unknown``.
+    """
+    return "((" + side + ")::jsonb)"
+
+
 def _pc16_cache_evidence_attempts_sql(side: str) -> str:
-    """Normalize one evidence value to an attempts object keyed by attempt id."""
+    """Normalize one evidence value to an attempts object keyed by attempt id.
+
+    The removed-key expression is ``(((side)::jsonb - 'attempts'::text) -
+    'conflicts'::text)`` with ``side`` parenthesized before the cast.
+    """
+    value = _pc16_jsonb_side(side)
+    removed = "(((" + side + ")::jsonb - 'attempts'::text) - 'conflicts'::text)"
     return (
         "CASE "
-        "WHEN jsonb_typeof(" + side + ") IS DISTINCT FROM 'object' THEN '{}'::jsonb "
-        "WHEN jsonb_typeof(" + side + " -> 'attempts') = 'object' THEN " + side + " -> 'attempts' "
-        "WHEN jsonb_typeof(" + side + " -> 'attempt_id') = 'string' "
-        "AND " + side + " ? 'terminal_outcome' "
-        "THEN jsonb_build_object(" + side + " ->> 'attempt_id', (" + side + " - 'attempts') - 'conflicts') "
+        "WHEN jsonb_typeof(" + value + ") IS DISTINCT FROM 'object' THEN '{}'::jsonb "
+        "WHEN jsonb_typeof(" + value + " -> 'attempts'::text) = 'object' THEN " + value + " -> 'attempts'::text "
+        "WHEN jsonb_typeof(" + value + " -> 'attempt_id'::text) = 'string' "
+        "AND " + value + " ? 'terminal_outcome'::text "
+        "THEN jsonb_build_object(" + value + " ->> 'attempt_id'::text, " + removed + ") "
         "ELSE '{}'::jsonb END"
     )
 
@@ -1657,10 +1672,12 @@ PC16_CACHE_EVIDENCE_CONFLICTS_MERGE_SQL = """
 
 
 def _pc16_conflicts_sql(side: str) -> str:
+    value = _pc16_jsonb_side(side)
+    conflicts = value + " -> 'conflicts'::text"
     return (
-        "CASE WHEN jsonb_typeof(" + side + ") = 'object' "
-        "AND jsonb_typeof(" + side + " -> 'conflicts') = 'object' "
-        "THEN " + side + " -> 'conflicts' ELSE '{}'::jsonb END"
+        "CASE WHEN jsonb_typeof(" + value + ") = 'object' "
+        "AND jsonb_typeof(" + conflicts + ") = 'object' "
+        "THEN " + conflicts + " ELSE '{}'::jsonb END"
     )
 
 
