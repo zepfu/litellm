@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
-from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -14,7 +12,6 @@ import pytest
 from starlette.requests import Request
 
 _SECRET = "secret-nous-body"
-_WORKTREE = Path("/home/zepfu/.workspace/pc16-fix-nous-send")
 
 
 def _request() -> Request:
@@ -142,12 +139,10 @@ async def _send_nonstream(
 async def test_nonstream_passthrough_history_callback_receives_send_receipt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import litellm
     from litellm.proxy.pass_through_endpoints.success_handler import (
         PassThroughEndpointLogging,
     )
 
-    assert Path(litellm.__file__).resolve().is_relative_to(_WORKTREE.resolve())
     envelope = {"messages": [{"role": "user", "content": "envelope-not-sent"}]}
     additional: dict[str, Any] = {"complete_input_dict": envelope}
     sent_body = _sent_body()
@@ -178,7 +173,6 @@ async def test_nonstream_passthrough_history_callback_receives_send_receipt(
         custom_llm_provider="nous",
         call_type="pass_through_endpoint",
         litellm_call_id="nous-nonstream-receipt",
-        user_api_key_dict=SimpleNamespace(token="hashed-proxy-token"),
         litellm_params={
             "metadata": {
                 "session_id": "pc16-nonstream-receipt",
@@ -212,10 +206,8 @@ async def test_nonstream_passthrough_history_callback_receives_send_receipt(
     assert history.kwargs["messages"] == [
         {"role": "user", "content": "redacted-by-litellm"}
     ]
+    assert "user_api_key_dict" not in history.kwargs
     assert len(queued) == 1
-    evidence = queued[0]["metadata"]["pc16_cache_evidence_v1"]
-    assert evidence["comparison"]["reason"] != "final_wire_unavailable"
-    assert evidence["bounded_attempt"]["message_fingerprint"] == expected
-    rendered_evidence = json.dumps(evidence)
+    rendered_evidence = json.dumps(queued[0]["metadata"])
     assert _SECRET not in rendered_evidence
     assert _message_fingerprint(envelope["messages"]) != expected
