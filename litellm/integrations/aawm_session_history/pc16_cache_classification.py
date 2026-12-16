@@ -27,9 +27,7 @@ _WORKLOADS = frozenset(
         "unknown",
     }
 )
-_TRUSTED_SPECIAL_WORKLOADS = frozenset(
-    {"subagent", "auto_review", "memory", "synthetic"}
-)
+_TRUSTED_SPECIAL_WORKLOADS = frozenset({"subagent", "auto_review", "memory", "synthetic"})
 _SOURCES = frozenset({"trusted_launch", "ingress", "inferred", "absent"})
 _CONFIDENCE = frozenset({"high", "low"})
 _INGRESS_FLAGS = (
@@ -133,21 +131,14 @@ def classify_pc16_historical(row: dict) -> dict:
     reason = row.get("workload_reason")
     if reason is None:
         reason = row.get("reason")
-    if (
-        isinstance(workload, str)
-        and workload in _WORKLOADS
-        and isinstance(reason, str)
-        and reason.strip()
-    ):
+    if isinstance(workload, str) and workload in _WORKLOADS and isinstance(reason, str) and reason.strip():
         source = row.get("workload_source")
         confidence = row.get("workload_confidence")
         return {
             "workload": workload,
             "workload_source": source if source in _SOURCES else "absent",
             "workload_reason": reason,
-            "workload_confidence": (
-                confidence if confidence in _CONFIDENCE else None
-            ),
+            "workload_confidence": (confidence if confidence in _CONFIDENCE else None),
         }
     return _insufficient_historical()
 
@@ -193,9 +184,7 @@ def _ingress_workloads(
         "is_memory": is_memory,
         "is_synthetic": is_synthetic,
     }
-    return tuple(
-        workload for name, workload in _INGRESS_FLAGS if flags[name]
-    )
+    return tuple(workload for name, workload in _INGRESS_FLAGS if flags[name])
 
 
 def _classify_workload(
@@ -208,11 +197,7 @@ def _classify_workload(
     terminal_outcome: object,
     is_side_channel: bool,
 ) -> tuple[str, str, str | None, str | None]:
-    trusted = (
-        launch_workload
-        if launch_workload in _WORKLOADS and launch_workload != "unknown"
-        else None
-    )
+    trusted = launch_workload if launch_workload in _WORKLOADS and launch_workload != "unknown" else None
     if is_side_channel:
         # Timing-only. Not a cache miss and not a workload label.
         decision = ("unknown", "absent", None, None)
@@ -297,11 +282,7 @@ def _classify_phase(
         return "post_compaction"
     if overlap:
         return "overlap"
-    if (
-        scope_changed
-        or not same_session
-        or _gap_exceeds_convention(gap_seconds)
-    ):
+    if scope_changed or not same_session or _gap_exceeds_convention(gap_seconds):
         return "cold"
     if has_predecessor and append_only is True:
         return "warm"

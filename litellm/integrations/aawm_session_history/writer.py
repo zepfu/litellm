@@ -414,7 +414,7 @@ async def _drop_aawm_session_history_pools_for_current_loop() -> int:
     return len(pools_to_drop)
 
 
-def _record_pc16_durable_acceptance(records: List[Dict[str, Any]]) -> None:
+def _record_pc16_durable_acceptance(records: list[dict[str, Any]]) -> None:
     """Advance PC16 predecessors only after this flush has persisted."""
 
     try:
@@ -423,7 +423,7 @@ def _record_pc16_durable_acceptance(records: List[Dict[str, Any]]) -> None:
         )
 
         record_pc16_durable_acceptance(records)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - acceptance must not fail a persisted flush
         verbose_logger.warning(
             "AawmAgentIdentity: skipped pc16 predecessor acceptance after "
             "session_history persist: %s",

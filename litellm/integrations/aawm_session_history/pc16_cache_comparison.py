@@ -14,8 +14,8 @@ import os
 import re
 import secrets
 import threading
-from datetime import datetime, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime
+from typing import Any
 
 _DIGEST_DOMAIN = "aawm-pc16-cache-comparison-v1"
 _KEY_DOMAIN = b"aawm-pc16-cache-comparison-v1"
@@ -70,15 +70,15 @@ _SECRET_KEY = re.compile(
     re.IGNORECASE,
 )
 
-_hmac_key_cache: Optional[bytes] = None
-_hmac_key_pid: Optional[int] = None
+_hmac_key_cache: bytes | None = None
+_hmac_key_pid: int | None = None
 _registry_lock = threading.Lock()
 # In-process only. A restart leaves this empty, which is missing_baseline,
 # not a match. Record builds do not write it.
 _PREDECESSOR_REGISTRY: dict[tuple[str, ...], dict[str, Any]] = {}
 
 
-def _deployment_secret() -> Optional[bytes]:
+def _deployment_secret() -> bytes | None:
     for name in _SECRET_ENV_NAMES:
         value = os.environ.get(name)
         if isinstance(value, str) and value.strip():
@@ -109,7 +109,7 @@ def digest_pc16_text(value: str, *, scope: str) -> str:
         raise TypeError("pc16 digest value must be a string")
     if not isinstance(scope, str) or not scope.strip():
         raise ValueError("pc16 digest scope must be a non-empty string")
-    payload = "\0".join((_DIGEST_DOMAIN, scope.strip(), value)).encode("utf-8")
+    payload = "\0".join((_DIGEST_DOMAIN, scope.strip(), value)).encode("utf-8")  # noqa: FLY002
     return hmac.new(_hmac_key(), payload, hashlib.sha256).hexdigest()
 
 
@@ -117,7 +117,7 @@ def _is_hex_digest(value: Any) -> bool:
     return isinstance(value, str) and _HEX_DIGEST.fullmatch(value) is not None
 
 
-def _plain_text(value: Any) -> Optional[str]:
+def _plain_text(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
@@ -134,7 +134,7 @@ def _as_bool(value: Any) -> bool:
     return False
 
 
-def _as_epoch(value: Any) -> Optional[float]:
+def _as_epoch(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
@@ -179,7 +179,7 @@ def _redact(value: Any) -> Any:
     return value
 
 
-def _digest_structured(value: Any, *, scope: str) -> Optional[str]:
+def _digest_structured(value: Any, *, scope: str) -> str | None:
     if value is None:
         return None
     if isinstance(value, str):
@@ -200,7 +200,7 @@ def _first_digest(
     scope: str,
     digest_keys: tuple[str, ...],
     raw_keys: tuple[str, ...],
-) -> Optional[str]:
+) -> str | None:
     for key in digest_keys:
         if key not in parts:
             continue
@@ -230,7 +230,7 @@ def _fingerprint(
     scope: str,
     keys: tuple[str, ...],
     required: bool,
-) -> Optional[list]:
+) -> list | None:
     for key in keys:
         if key not in parts:
             continue
@@ -332,8 +332,7 @@ def bound_pc16_request(parts: dict) -> dict:
             required=True,
         ),
         "completed_at": _as_epoch(parts.get("completed_at")),
-        "compaction": _as_bool(parts.get("compaction"))
-        or _plain_text(parts.get("dispatch_kind")) == "compaction",
+        "compaction": _as_bool(parts.get("compaction")) or _plain_text(parts.get("dispatch_kind")) == "compaction",
         "ingress_fingerprint": _fingerprint(
             parts,
             scope="ingress",
@@ -352,7 +351,7 @@ def bound_pc16_request(parts: dict) -> dict:
     return bounded
 
 
-def _scope_token(attempt: dict, key: str) -> Optional[str]:
+def _scope_token(attempt: dict, key: str) -> str | None:
     value = attempt.get(key)
     if not isinstance(value, str):
         return None
@@ -381,14 +380,10 @@ def _is_content_predecessor(attempt: dict) -> bool:
     if outcome is None or outcome.casefold() != "completed":
         return False
     kind = _plain_text(attempt.get("dispatch_kind")) or "primary"
-    if kind.casefold() in _REJECTED_DISPATCH_KINDS:
-        return False
-    return True
+    return kind.casefold() not in _REJECTED_DISPATCH_KINDS
 
 
-def select_pc16_predecessor(
-    attempts: list[dict], current_attempt_id: str
-) -> dict | None:
+def select_pc16_predecessor(attempts: list[dict], current_attempt_id: str) -> dict | None:
     """Return the nearest accepted completed primary in the same scope.
 
     Retries, fallbacks, parallel branches, reservations, and non-completed
@@ -446,17 +441,14 @@ def _classify_field(current_value: Any, prior_value: Any) -> str:
 
 
 def _field_map(current: dict, predecessor: dict) -> dict:
-    return {
-        name: _classify_field(current.get(source), predecessor.get(source))
-        for name, source in _FIELD_SOURCES
-    }
+    return {name: _classify_field(current.get(source), predecessor.get(source)) for name, source in _FIELD_SOURCES}
 
 
 def _empty_fields() -> dict:
     return {name: None for name, _source in _FIELD_SOURCES}
 
 
-def _sequence_mismatch(left: list, right: list) -> Optional[int]:
+def _sequence_mismatch(left: list, right: list) -> int | None:
     overlap = min(len(left), len(right))
     for index in range(overlap):
         if left[index] != right[index]:
@@ -466,7 +458,7 @@ def _sequence_mismatch(left: list, right: list) -> Optional[int]:
     return None
 
 
-def _prefix_comparison(prior: list, current: list) -> tuple[bool, Optional[int], int]:
+def _prefix_comparison(prior: list, current: list) -> tuple[bool, int | None, int]:
     # Two empty fingerprints are not an append-only prefix match.
     if len(prior) == 0 and len(current) == 0:
         return False, None, 0
@@ -484,7 +476,7 @@ def _message_comparison(current: dict, predecessor: dict) -> tuple[Any, Any, Any
     return _prefix_comparison(prior, current_messages)
 
 
-def _ingress_outbound(current: dict) -> Optional[dict]:
+def _ingress_outbound(current: dict) -> dict | None:
     ingress = current.get("ingress_fingerprint")
     outbound = current.get("outbound_fingerprint")
     if not isinstance(ingress, list) or not isinstance(outbound, list):
@@ -495,7 +487,7 @@ def _ingress_outbound(current: dict) -> Optional[dict]:
     return {"relation": "changed", "first_changed_position": mismatch}
 
 
-def _provider_reported_cause(current: Any) -> Optional[str]:
+def _provider_reported_cause(current: Any) -> str | None:
     if not isinstance(current, dict):
         return None
     cause = current.get("provider_reported_cause")
@@ -513,7 +505,7 @@ def _observed_difference(
     *,
     append_only: Any,
     first_changed_position: Any,
-) -> Optional[str]:
+) -> str | None:
     if any(_status_differs(fields.get(name)) for name in ("provider", "account", "model")):
         return "identity_changed"
     prefix_changed = append_only is False or first_changed_position is not None
@@ -521,15 +513,12 @@ def _observed_difference(
         return "prefix_changed"
     if any(_status_differs(fields.get(name)) for name in ("tools", "cache_key")):
         return "tool_or_key_changed"
-    if any(
-        _status_differs(fields.get(name))
-        for name in ("settings", "session_headers", "retention")
-    ):
+    if any(_status_differs(fields.get(name)) for name in ("settings", "session_headers", "retention")):
         return "settings_changed"
     return None
 
 
-def _gap_seconds(current: dict, predecessor: dict) -> Optional[float]:
+def _gap_seconds(current: dict, predecessor: dict) -> float | None:
     current_at = current.get("completed_at")
     prior_at = predecessor.get("completed_at")
     if isinstance(current_at, bool) or isinstance(prior_at, bool):
@@ -539,7 +528,7 @@ def _gap_seconds(current: dict, predecessor: dict) -> Optional[float]:
     return None
 
 
-def _unavailable(reason: str, *, cause: Optional[str]) -> dict:
+def _unavailable(reason: str, *, cause: str | None) -> dict:
     return {
         "availability": "unavailable",
         "reason": reason,
@@ -561,9 +550,9 @@ def _unavailability_reason(
     *,
     scope_ok: bool,
     predecessor: Any,
-    nearer_rejected_reason: Optional[str],
+    nearer_rejected_reason: str | None,
     current: dict,
-) -> Optional[str]:
+) -> str | None:
     if isinstance(current, dict) and _is_compaction(current):
         return "compaction_boundary"
     if isinstance(predecessor, dict) and _is_compaction(predecessor):
@@ -609,9 +598,7 @@ def build_pc16_comparison(
     if reason is not None or not isinstance(predecessor, dict):
         return _unavailable(reason or "missing_baseline", cause=cause)
 
-    append_only, first_changed_position, matched_prior_length = _message_comparison(
-        current, predecessor
-    )
+    append_only, first_changed_position, matched_prior_length = _message_comparison(current, predecessor)
     fields = _field_map(current, predecessor)
     return {
         "availability": "available",
@@ -634,7 +621,7 @@ def build_pc16_comparison(
     }
 
 
-def _registry_key(attempt: dict) -> Optional[tuple[str, ...]]:
+def _registry_key(attempt: dict) -> tuple[str, ...] | None:
     tokens = []
     for key in _SCOPE_FIELDS:
         token = _scope_token(attempt, key)
@@ -644,7 +631,7 @@ def _registry_key(attempt: dict) -> Optional[tuple[str, ...]]:
     return tuple(tokens)
 
 
-def _epoch_from_record(value: Any) -> Optional[float]:
+def _epoch_from_record(value: Any) -> float | None:
     epoch = _as_epoch(value)
     if epoch is not None:
         return epoch
@@ -658,7 +645,7 @@ def _epoch_from_record(value: Any) -> Optional[float]:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     try:
         return float(parsed.timestamp())
     except (TypeError, ValueError, OSError):
@@ -674,7 +661,7 @@ def clear_pc16_predecessor_registry() -> None:
 
 def lookup_pc16_registered_predecessor(
     attempt: dict,
-) -> tuple[Optional[dict], Optional[str]]:
+) -> tuple[dict | None, str | None]:
     """Read a durable predecessor. Does not register the current attempt."""
 
     if not isinstance(attempt, dict):
@@ -694,7 +681,7 @@ def lookup_pc16_registered_predecessor(
         return copy.deepcopy(predecessor), None
 
 
-def _evidence_mapping(record: dict) -> Optional[dict]:
+def _evidence_mapping(record: dict) -> dict | None:
     metadata = record.get("metadata")
     if not isinstance(metadata, dict):
         metadata = record
@@ -704,7 +691,7 @@ def _evidence_mapping(record: dict) -> Optional[dict]:
     return None
 
 
-def _acceptance_candidate(record: dict) -> Optional[dict]:
+def _acceptance_candidate(record: dict) -> dict | None:
     evidence = _evidence_mapping(record)
     if evidence is None:
         return None

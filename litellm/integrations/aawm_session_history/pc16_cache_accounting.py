@@ -10,21 +10,16 @@ from __future__ import annotations
 import importlib
 import inspect
 import re
-from typing import Any, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any
 
 PC16_CACHE_EVIDENCE_KEY = "pc16_cache_evidence_v1"
 PC16_CACHE_EVIDENCE_SCHEMA_VERSION = 1
 
-_TERMINAL_OUTCOMES = frozenset(
-    {"completed", "failed", "cancelled", "incomplete", "error", "unsent"}
-)
-_DISPATCH_KINDS = frozenset(
-    {"primary", "retry", "fallback", "parallel_branch", "reservation"}
-)
+_TERMINAL_OUTCOMES = frozenset({"completed", "failed", "cancelled", "incomplete", "error", "unsent"})
+_DISPATCH_KINDS = frozenset({"primary", "retry", "fallback", "parallel_branch", "reservation"})
 _PRESENCE = frozenset({"present", "missing", "invalid"})
-_SEMANTIC_SOURCES = frozenset(
-    {"provider_usage", "normalized_litellm", "client_visible", "absent"}
-)
+_SEMANTIC_SOURCES = frozenset({"provider_usage", "normalized_litellm", "client_visible", "absent"})
 _COUNT_STATES = frozenset(
     {
         "explicit_zero",
@@ -65,9 +60,7 @@ _SECRET_KEY_RE = re.compile(
     r"raw_account|user_api_key|id_token)",
     re.IGNORECASE,
 )
-_DROPPED_VALUE_KEYS = frozenset(
-    {"prompt", "prompts", "messages", "input_text", "content", "tools"}
-)
+_DROPPED_VALUE_KEYS = frozenset({"prompt", "prompts", "messages", "input_text", "content", "tools"})
 _HEX_DIGEST_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
 _PROVIDER_NAMES = {
     "grok": "xai",
@@ -116,7 +109,7 @@ def _maybe(obj: Any, key: str) -> Any:
     return getattr(obj, key, None)
 
 
-def _fields_set(obj: Any) -> Optional[set]:
+def _fields_set(obj: Any) -> set | None:
     fields = getattr(obj, "model_fields_set", None)
     if fields is None:
         fields = getattr(obj, "__fields_set__", None)
@@ -136,7 +129,7 @@ def _field_is_set(obj: Any, key: str) -> bool:
     return hasattr(obj, key)
 
 
-def _exact_int(value: Any) -> Optional[int]:
+def _exact_int(value: Any) -> int | None:
     """Return an int that was already an int. Bools and other types are not counts."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -144,7 +137,7 @@ def _exact_int(value: Any) -> Optional[int]:
 
 
 def _count(
-    count: Optional[int],
+    count: int | None,
     presence: str,
     semantic_source: str,
     state: str,
@@ -182,14 +175,14 @@ def _from_int(value: int, semantic_source: str, *, write: bool = False) -> dict[
     return _count(value, "present", semantic_source, state)
 
 
-def _first_explicit(obj: Any, keys: tuple[str, ...]) -> Optional[tuple[str, Any]]:
+def _first_explicit(obj: Any, keys: tuple[str, ...]) -> tuple[str, Any] | None:
     for key in keys:
         if _field_is_set(obj, key):
             return key, _maybe(obj, key)
     return None
 
 
-def _semantic_source(usage: Any, metadata: Optional[Mapping[str, Any]]) -> str:
+def _semantic_source(usage: Any, metadata: Mapping[str, Any] | None) -> str:
     requested = None
     if isinstance(metadata, Mapping):
         requested = metadata.get("usage_semantic_source")
@@ -198,16 +191,14 @@ def _semantic_source(usage: Any, metadata: Optional[Mapping[str, Any]]) -> str:
     if requested in {"provider_usage", "normalized_litellm", "client_visible"}:
         return str(requested)
     if isinstance(usage, Mapping) and (
-        "prompt_tokens" in usage
-        and (
-            "cache_read_input_tokens" in usage
-            or "cache_creation_input_tokens" in usage
-        )
+        "prompt_tokens" in usage and ("cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage)
     ):
         return "normalized_litellm"
     fields = _fields_set(usage)
-    if fields is not None and "prompt_tokens" in fields and (
-        "cache_read_input_tokens" in fields or "cache_creation_input_tokens" in fields
+    if (
+        fields is not None
+        and "prompt_tokens" in fields
+        and ("cache_read_input_tokens" in fields or "cache_creation_input_tokens" in fields)
     ):
         return "normalized_litellm"
     return "provider_usage"
@@ -257,7 +248,7 @@ def _presence(usage: Any) -> dict[str, Any]:
     }
 
 
-def _grok_timing_side_channel(metadata: Optional[Mapping[str, Any]]) -> bool:
+def _grok_timing_side_channel(metadata: Mapping[str, Any] | None) -> bool:
     if not isinstance(metadata, Mapping):
         return False
     if metadata.get("grok_side_channel") is True:
@@ -277,7 +268,7 @@ def _interpret_explicit(raw: Any, semantic_source: str, *, write: bool = False) 
     return _from_int(value, semantic_source, write=write)
 
 
-def _cached_read(usage: Any, metadata: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     if _grok_timing_side_channel(metadata):
         # Timing side channels are not provider reads, even if a nested
         # metadata blob carries a token-shaped number.
@@ -329,7 +320,7 @@ def _cached_read(usage: Any, metadata: Optional[Mapping[str, Any]]) -> dict[str,
     return _from_int(distinct.pop(), semantic, write=False)
 
 
-def _input_count(usage: Any, metadata: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def _input_count(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     if usage is None:
         return _missing()
     found = _first_explicit(usage, _INPUT_KEYS)
@@ -338,7 +329,7 @@ def _input_count(usage: Any, metadata: Optional[Mapping[str, Any]]) -> dict[str,
     return _interpret_explicit(found[1], _semantic_source(usage, metadata))
 
 
-def _cache_write(usage: Any, metadata: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def _cache_write(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     if usage is None:
         return _missing()
     found = _first_explicit(usage, _WRITE_KEYS)
@@ -412,7 +403,7 @@ def _account_scope(raw: Any) -> dict[str, Any]:
     return {"status": "trustworthy", "scope_digest": digest.lower()}
 
 
-def _clean_text(value: Any) -> Optional[str]:
+def _clean_text(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     stripped = value.strip()
@@ -489,7 +480,7 @@ def build_pc16_attempt_evidence(
     return evidence
 
 
-def _normalize_provider_name(value: Any) -> Optional[str]:
+def _normalize_provider_name(value: Any) -> str | None:
     text = _clean_text(value)
     if text is None:
         return None
@@ -499,25 +490,21 @@ def _normalize_provider_name(value: Any) -> Optional[str]:
     return _PROVIDER_NAMES.get(lowered, lowered)
 
 
-def _xai_upstream(upstream: Optional[str], model: Any, route: Any) -> bool:
+def _xai_upstream(upstream: str | None, model: Any, route: Any) -> bool:
     if upstream in {"xai", "grok", "oa_xai"}:
         return True
     model_text = str(model or "").strip().lower()
     route_text = str(route or "").strip().lower()
     if "grok-build" in model_text or model_text.startswith("grok"):
         return True
-    if "grok" in route_text or "xai" in route_text:
-        return True
-    return False
+    return bool("grok" in route_text or "xai" in route_text)
 
 
-def _nous_upstream(upstream: Optional[str], route: Any) -> bool:
+def _nous_upstream(upstream: str | None, route: Any) -> bool:
     if upstream == "nous" or (upstream or "").startswith("nous/"):
         return True
     route_text = str(route or "").strip().lower()
-    if route_text in _NOUS_ROUTES or "nousresearch" in route_text:
-        return True
-    return False
+    return bool(route_text in _NOUS_ROUTES or "nousresearch" in route_text)
 
 
 def resolve_pc16_provider(
@@ -552,13 +539,13 @@ def resolve_pc16_provider(
     return "unknown"
 
 
-def _int_or_none(value: Any) -> Optional[int]:
+def _int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
 
 
-def _first_int(*values: Any) -> Optional[int]:
+def _first_int(*values: Any) -> int | None:
     for value in values:
         parsed = _int_or_none(value)
         if parsed is not None:
@@ -581,14 +568,8 @@ def _dispatch_and_ordinal(
         or metadata.get("failover") is True
         or bool(metadata.get("fallback_model_group"))
     )
-    parallel = (
-        metadata.get("parallel_branch") is True
-        or metadata.get("is_parallel_request") is True
-    )
-    reservation = (
-        metadata.get("reservation") is True
-        or metadata.get("unsent_reservation") is True
-    )
+    parallel = metadata.get("parallel_branch") is True or metadata.get("is_parallel_request") is True
+    reservation = metadata.get("reservation") is True or metadata.get("unsent_reservation") is True
     if isinstance(explicit, str) and explicit in _DISPATCH_KINDS:
         kind = explicit
     elif reservation:
@@ -609,7 +590,7 @@ def _dispatch_and_ordinal(
     return kind, 1
 
 
-def _alias_name(metadata: Mapping[str, Any], inbound_alias: Any, wire_model: Optional[str]) -> Optional[str]:
+def _alias_name(metadata: Mapping[str, Any], inbound_alias: Any, wire_model: str | None) -> str | None:
     for key in (
         "requested_model_alias",
         "model_alias_label",
@@ -633,8 +614,8 @@ def _scope_from_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
 
 def build_pc16_attempt_identity(
     *,
-    metadata: Optional[Mapping[str, Any]] = None,
-    kwargs: Optional[Mapping[str, Any]] = None,
+    metadata: Mapping[str, Any] | None = None,
+    kwargs: Mapping[str, Any] | None = None,
     resolved_provider: Any = None,
     wire_model: Any = None,
     route: Any = None,
@@ -663,9 +644,7 @@ def build_pc16_attempt_identity(
         attempt_id = supplied_attempt or logical_call_id
     elif supplied_attempt is not None:
         attempt_id = supplied_attempt
-    elif dispatch_kind == "primary" and attempt_ordinal == 1:
-        attempt_id = call_id
-    elif call_id is not None and call_id != logical_call_id:
+    elif dispatch_kind == "primary" and attempt_ordinal == 1 or call_id is not None and call_id != logical_call_id:
         attempt_id = call_id
     else:
         attempt_id = f"{logical_call_id or call_id}:{dispatch_kind}:{attempt_ordinal}"
@@ -729,9 +708,7 @@ def _digest_extension_context(context: Any) -> dict[str, Any]:
             value.lower().startswith("bearer ") or value.startswith("sk-") or _SECRET_KEY_RE.search(key)
         ):
             continue
-        if key == "scope_digest" and not (
-            isinstance(value, str) and _HEX_DIGEST_RE.fullmatch(value)
-        ):
+        if key == "scope_digest" and not (isinstance(value, str) and _HEX_DIGEST_RE.fullmatch(value)):
             continue
         digested[key] = value
     scope = context.get("account_scope")
@@ -747,7 +724,7 @@ def _call_optional_extension(
     function_name: str,
     context: Any,
     failure: dict[str, Any],
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     try:
         module = importlib.import_module(module_name)
     except ImportError:
@@ -761,7 +738,7 @@ def _call_optional_extension(
             result = function(digested)
         except TypeError:
             result = function(**digested)
-    except Exception:
+    except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return dict(failure)
     if not isinstance(result, Mapping):
         return dict(failure)
@@ -800,9 +777,7 @@ def _count_metadata_for_side_channel(
     return {**dict(metadata), "grok_side_channel": True}
 
 
-_PC16_LAUNCH_WORKLOADS = frozenset(
-    {"ordinary", "subagent", "auto_review", "memory", "validation", "synthetic"}
-)
+_PC16_LAUNCH_WORKLOADS = frozenset({"ordinary", "subagent", "auto_review", "memory", "validation", "synthetic"})
 _PC16_VALIDATION_HEADER = "x-aawm-cache-validation"
 _PC16_PRINCIPAL_FIELDS = ("api_key_hash", "user_api_key_hash")
 _PC16_SETTINGS_KEYS = (
@@ -847,7 +822,7 @@ def _attr(obj: Any, key: str) -> Any:
     return getattr(obj, key, None)
 
 
-def _authenticated_principal(kwargs: Any, metadata: Any) -> Optional[str]:
+def _authenticated_principal(kwargs: Any, metadata: Any) -> str | None:
     """HMAC input from auth-populated hashes. Headers and x-principal are ignored."""
 
     objects = []
@@ -890,7 +865,7 @@ def _authenticated_principal(kwargs: Any, metadata: Any) -> Optional[str]:
     return None
 
 
-def _session_text(kwargs: Any, metadata: Any) -> Optional[str]:
+def _session_text(kwargs: Any, metadata: Any) -> str | None:
     sources = []
     if isinstance(metadata, Mapping):
         sources.append(metadata)
@@ -929,7 +904,7 @@ def _header_maps(kwargs: Any) -> list[Any]:
     return found
 
 
-def _validation_headers(kwargs: Any) -> Optional[dict[str, Any]]:
+def _validation_headers(kwargs: Any) -> dict[str, Any] | None:
     for headers in _header_maps(kwargs):
         if not isinstance(headers, Mapping):
             continue
@@ -939,7 +914,7 @@ def _validation_headers(kwargs: Any) -> Optional[dict[str, Any]]:
     return None
 
 
-def _final_outbound_body(kwargs: Any) -> Optional[Mapping[str, Any]]:
+def _final_outbound_body(kwargs: Any) -> Mapping[str, Any] | None:
     """Body the completion logger holds after transform.
 
     ``additional_args.complete_input_dict`` is the post-transform logical
@@ -983,11 +958,7 @@ def _message_parts(body: Any) -> list[Any]:
     for key in ("messages", "input", "contents"):
         value = body.get(key)
         if isinstance(value, list):
-            present = [
-                item
-                for item in value
-                if item is not None and not (isinstance(item, str) and not item.strip())
-            ]
+            present = [item for item in value if item is not None and not (isinstance(item, str) and not item.strip())]
             if present:
                 return present
         if key == "input" and isinstance(value, str) and value.strip():
@@ -995,7 +966,7 @@ def _message_parts(body: Any) -> list[Any]:
     return []
 
 
-def _ingress_messages(kwargs: Any) -> Optional[list[Any]]:
+def _ingress_messages(kwargs: Any) -> list[Any] | None:
     if not isinstance(kwargs, Mapping):
         return None
     messages = kwargs.get("messages")
@@ -1009,7 +980,7 @@ def _ingress_messages(kwargs: Any) -> Optional[list[Any]]:
     return None
 
 
-def _selected_settings(body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+def _selected_settings(body: Mapping[str, Any]) -> dict[str, Any] | None:
     settings = {}
     for key in _PC16_SETTINGS_KEYS:
         if key in body and body.get(key) is not None:
@@ -1026,7 +997,7 @@ def _cache_key(body: Mapping[str, Any]) -> Any:
     return None
 
 
-def _retention(body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+def _retention(body: Mapping[str, Any]) -> dict[str, Any] | None:
     kept = {}
     for key in ("store", "retention", "expires_at"):
         if key in body:
@@ -1034,7 +1005,7 @@ def _retention(body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return kept or None
 
 
-def _session_headers(kwargs: Any) -> Optional[Mapping[str, Any]]:
+def _session_headers(kwargs: Any) -> Mapping[str, Any] | None:
     for headers in _header_maps(kwargs):
         if isinstance(headers, Mapping) and headers:
             return headers
@@ -1049,7 +1020,7 @@ def _compaction_requested(metadata: Any, identity: Mapping[str, Any]) -> bool:
     return identity.get("dispatch_kind") == "compaction"
 
 
-def _launch_workload(metadata: Any) -> Optional[str]:
+def _launch_workload(metadata: Any) -> str | None:
     if not isinstance(metadata, Mapping):
         return None
     workload = metadata.get("workload_type")
@@ -1086,7 +1057,7 @@ def _named_unavailable(build: Any, attempt_id: Any, reason: str) -> dict[str, An
             predecessor=None,
             nearer_rejected_reason=reason,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return {"availability": "unavailable", "reason": "diagnostic_failure"}
     if isinstance(result, dict):
         return result
@@ -1102,7 +1073,7 @@ def _shipped_comparison(
     identity: Mapping[str, Any],
     metadata: Any,
     kwargs: Any,
-) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     attempt_id = identity.get("attempt_id")
     principal = _authenticated_principal(kwargs, metadata)
     if principal is None or digest is None or bound is None or lookup is None:
@@ -1119,8 +1090,7 @@ def _shipped_comparison(
     session_headers = _session_headers(kwargs)
     parts = {
         "attempt_id": attempt_id if isinstance(attempt_id, str) else None,
-        "accepted": identity.get("terminal_outcome") == "completed"
-        and identity.get("dispatch_kind") == "primary",
+        "accepted": identity.get("terminal_outcome") == "completed" and identity.get("dispatch_kind") == "primary",
         "dispatch_kind": identity.get("dispatch_kind"),
         "terminal_outcome": identity.get("terminal_outcome"),
         "provider": identity.get("resolved_provider"),
@@ -1143,7 +1113,7 @@ def _shipped_comparison(
         parts["ingress"] = ingress
     try:
         bounded = bound(parts)
-    except Exception:
+    except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
     if not isinstance(bounded, dict):
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
@@ -1160,7 +1130,7 @@ def _shipped_comparison(
             predecessor=predecessor,
             nearer_rejected_reason=nearer_reason,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
     if not isinstance(comparison, dict):
         return {"availability": "unavailable", "reason": "diagnostic_failure"}, None
@@ -1189,11 +1159,7 @@ def _shipped_classification(
             is_compaction=compaction,
             prior_was_compaction=reason == "compaction_boundary" and not compaction,
             has_predecessor=isinstance(comparison.get("predecessor_attempt_id"), str),
-            append_only=(
-                comparison.get("append_only")
-                if comparison.get("availability") == "available"
-                else None
-            ),
+            append_only=(comparison.get("append_only") if comparison.get("availability") == "available" else None),
             gap_seconds=(
                 comparison.get("gap_seconds")
                 if isinstance(comparison.get("gap_seconds"), (int, float))
@@ -1210,7 +1176,7 @@ def _shipped_classification(
             model=_clean_text(identity.get("wire_model")),
             alias=_clean_text(identity.get("alias")),
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return {"workload": "unknown"}
     if isinstance(result, dict):
         return result
@@ -1220,7 +1186,7 @@ def _shipped_classification(
 def attach_pc16_generation_evidence(
     *,
     metadata: Any,
-    kwargs: Optional[Mapping[str, Any]] = None,
+    kwargs: Mapping[str, Any] | None = None,
     usage: Any = None,
     resolved_provider: Any = None,
     wire_model: Any = None,
@@ -1228,7 +1194,7 @@ def attach_pc16_generation_evidence(
     call_type: Any = None,
     environment: Any = None,
     deployed_revision: Any = None,
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Attach evidence for one generation attempt. Diagnostic failures stay local."""
     if not isinstance(metadata, dict):
         return None
@@ -1269,7 +1235,7 @@ def attach_pc16_generation_evidence(
             classification_context=extension_context,
             request_kwargs=call,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return None
 
 
@@ -1283,7 +1249,7 @@ def attach_pc16_cache_evidence(
     comparison_context: Any = None,
     classification_context: Any = None,
     request_kwargs: Any = None,
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Attach evidence onto session-history metadata. Never raises.
 
     The current attempt is not registered here. Predecessor advance happens
@@ -1293,18 +1259,10 @@ def attach_pc16_cache_evidence(
         return None
     try:
         safe_identity = identity if isinstance(identity, Mapping) else {}
-        comparison_module = (
-            "litellm.integrations.aawm_session_history.pc16_cache_comparison"
-        )
-        classification_module = (
-            "litellm.integrations.aawm_session_history.pc16_cache_classification"
-        )
-        build_comparison = _load_pc16_function(
-            comparison_module, "build_pc16_comparison"
-        )
-        build_classification = _load_pc16_function(
-            classification_module, "build_pc16_classification"
-        )
+        comparison_module = "litellm.integrations.aawm_session_history.pc16_cache_comparison"
+        classification_module = "litellm.integrations.aawm_session_history.pc16_cache_classification"
+        build_comparison = _load_pc16_function(comparison_module, "build_pc16_comparison")
+        build_classification = _load_pc16_function(classification_module, "build_pc16_classification")
         bounded = None
         failure = {"availability": "unavailable", "reason": "diagnostic_failure"}
         if _keyword_only(build_comparison, "current"):
@@ -1312,9 +1270,7 @@ def attach_pc16_cache_evidence(
                 build=build_comparison,
                 bound=_load_pc16_function(comparison_module, "bound_pc16_request"),
                 digest=_load_pc16_function(comparison_module, "digest_pc16_text"),
-                lookup=_load_pc16_function(
-                    comparison_module, "lookup_pc16_registered_predecessor"
-                ),
+                lookup=_load_pc16_function(comparison_module, "lookup_pc16_registered_predecessor"),
                 identity=safe_identity,
                 metadata=metadata,
                 kwargs=request_kwargs if isinstance(request_kwargs, Mapping) else {},
@@ -1358,7 +1314,7 @@ def attach_pc16_cache_evidence(
             evidence["bounded_attempt"] = bounded
         metadata[PC16_CACHE_EVIDENCE_KEY] = evidence
         return evidence
-    except Exception:
+    except Exception:  # noqa: BLE001 - evidence failures stay diagnostic and must not raise
         return None
 
 

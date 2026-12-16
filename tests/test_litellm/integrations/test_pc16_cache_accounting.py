@@ -26,12 +26,8 @@ def _details(cached_tokens, *, present=True):
 
 
 def test_explicit_zero_cached_tokens_and_cache_read_stay_explicit() -> None:
-    openai = normalize_pc16_native_counts(
-        SimpleNamespace(prompt_tokens=11, prompt_tokens_details=_details(0))
-    )
-    anthropic = normalize_pc16_native_counts(
-        {"input_tokens": 4, "cache_read_input_tokens": 0}
-    )
+    openai = normalize_pc16_native_counts(SimpleNamespace(prompt_tokens=11, prompt_tokens_details=_details(0)))
+    anthropic = normalize_pc16_native_counts({"input_tokens": 4, "cache_read_input_tokens": 0})
 
     assert openai["input_normalized"] is True
     assert openai["cached_read"] == {
@@ -60,9 +56,7 @@ def test_missing_terminal_usage_and_unset_counter_are_missing() -> None:
 
 
 def test_historical_cached_tokens_zero_without_presence_is_unknown() -> None:
-    historical = normalize_pc16_native_counts(
-        {"prompt_tokens": 8, "cached_tokens": 0}
-    )
+    historical = normalize_pc16_native_counts({"prompt_tokens": 8, "cached_tokens": 0})
     detail_without_flag = normalize_pc16_native_counts(
         {"prompt_tokens": 8, "prompt_tokens_details": {"cached_tokens": 0}}
     )
@@ -74,12 +68,8 @@ def test_historical_cached_tokens_zero_without_presence_is_unknown() -> None:
 
 
 def test_cache_creation_and_cache_write_are_not_reads() -> None:
-    created = normalize_pc16_native_counts(
-        {"input_tokens": 20, "cache_creation_input_tokens": 6}
-    )
-    written = normalize_pc16_native_counts(
-        {"prompt_tokens": 20, "cache_write_tokens": 3}
-    )
+    created = normalize_pc16_native_counts({"input_tokens": 20, "cache_creation_input_tokens": 6})
+    written = normalize_pc16_native_counts({"prompt_tokens": 20, "cache_write_tokens": 3})
 
     assert created["cached_read"]["state"] == "missing"
     assert created["cache_write"] == {
@@ -107,12 +97,8 @@ def test_proxy_response_cache_is_not_a_provider_read() -> None:
 
 
 def test_positive_read_is_normalized_once_across_provider_shapes() -> None:
-    openai = normalize_pc16_native_counts(
-        SimpleNamespace(prompt_tokens=20, prompt_tokens_details=_details(5))
-    )
-    anthropic = normalize_pc16_native_counts(
-        {"input_tokens": 20, "cache_read_input_tokens": 5}
-    )
+    openai = normalize_pc16_native_counts(SimpleNamespace(prompt_tokens=20, prompt_tokens_details=_details(5)))
+    anthropic = normalize_pc16_native_counts({"input_tokens": 20, "cache_read_input_tokens": 5})
     normalized = normalize_pc16_native_counts(
         {
             "prompt_tokens": 20,
@@ -136,9 +122,7 @@ def test_positive_read_is_normalized_once_across_provider_shapes() -> None:
 
 
 def test_non_integer_cache_counter_is_invalid() -> None:
-    invalid = normalize_pc16_native_counts(
-        {"input_tokens": 3, "cache_read_input_tokens": "nope"}
-    )
+    invalid = normalize_pc16_native_counts({"input_tokens": 3, "cache_read_input_tokens": "nope"})
 
     assert invalid["cached_read"]["state"] == "invalid"
     assert invalid["cached_read"]["presence"] == "invalid"
@@ -195,10 +179,7 @@ def test_solar_mini_compatibility_adapter_uses_actual_upstream() -> None:
         == "nous"
     )
     assert resolve_pc16_provider("openai", "grok-build", "codex_responses", None) == "xai"
-    assert (
-        resolve_pc16_provider("openai", "grok-4.7", "codex_xai_oauth_responses_adapter", "sota-xai")
-        == "xai"
-    )
+    assert resolve_pc16_provider("openai", "grok-4.7", "codex_xai_oauth_responses_adapter", "sota-xai") == "xai"
 
 
 def test_attempt_evidence_keeps_sibling_keys_and_strips_secrets() -> None:
@@ -308,17 +289,13 @@ def test_extension_failure_does_not_raise_from_attach(monkeypatch: pytest.Monkey
     import sys
     import types
 
-    comparison = types.ModuleType(
-        "litellm.integrations.aawm_session_history.pc16_cache_comparison"
-    )
+    comparison = types.ModuleType("litellm.integrations.aawm_session_history.pc16_cache_comparison")
 
     def build_pc16_comparison(_context):
         raise RuntimeError("comparison failed")
 
     comparison.build_pc16_comparison = build_pc16_comparison
-    classification = types.ModuleType(
-        "litellm.integrations.aawm_session_history.pc16_cache_classification"
-    )
+    classification = types.ModuleType("litellm.integrations.aawm_session_history.pc16_cache_classification")
 
     def build_pc16_classification(_context):
         raise RuntimeError("classification failed")
@@ -481,11 +458,7 @@ def test_generation_route_inventory_covers_enabled_families() -> None:
     grok_notes = " ".join(row["note"] for row in rows if row["provider_family"] == "xai")
     assert "grok_side_channel" in grok_notes
     assert "side_channel" in grok_notes
-    muse_alias = [
-        row
-        for row in rows
-        if row["provider_family"] == "muse" and row["route_kind"] == "managed_alias"
-    ]
+    muse_alias = [row for row in rows if row["provider_family"] == "muse" and row["route_kind"] == "managed_alias"]
     assert muse_alias and "sota-meta" in muse_alias[0]["note"]
     assert any(row["cache_usage"] == "unobserved" for row in rows)
 

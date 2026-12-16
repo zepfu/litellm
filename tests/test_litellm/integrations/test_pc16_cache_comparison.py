@@ -110,14 +110,20 @@ def test_tool_cache_key_and_identity_differences():
     assert account_comparison["observed_difference"] == "identity_changed"
     assert settings_comparison["fields"]["settings"] == "changed"
     assert settings_comparison["observed_difference"] == "settings_changed"
-    assert build_pc16_comparison(
-        current=_attempt("added", messages=["m0"], session_headers_digest=None),
-        predecessor=prior,
-    )["fields"]["session_headers"] == "missing"
-    assert build_pc16_comparison(
-        current=_attempt("fresh", messages=["m0"], cache_key_digest="cache-new"),
-        predecessor=_attempt("old", messages=["m0"], cache_key_digest=None),
-    )["fields"]["cache_key"] == "new"
+    assert (
+        build_pc16_comparison(
+            current=_attempt("added", messages=["m0"], session_headers_digest=None),
+            predecessor=prior,
+        )["fields"]["session_headers"]
+        == "missing"
+    )
+    assert (
+        build_pc16_comparison(
+            current=_attempt("fresh", messages=["m0"], cache_key_digest="cache-new"),
+            predecessor=_attempt("old", messages=["m0"], cache_key_digest=None),
+        )["fields"]["cache_key"]
+        == "new"
+    )
 
 
 def test_unavailable_scope_does_not_false_match_a_different_account_or_session():

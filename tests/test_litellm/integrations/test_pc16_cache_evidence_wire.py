@@ -120,9 +120,7 @@ def _message(text):
 
 
 def _accept(metadata, end_time=1_000.0):
-    record_pc16_durable_acceptance(
-        [{"metadata": metadata, "end_time": end_time}]
-    )
+    record_pc16_durable_acceptance([{"metadata": metadata, "end_time": end_time}])
 
 
 def test_attach_persists_native_cache_counts_on_the_evidence_object():

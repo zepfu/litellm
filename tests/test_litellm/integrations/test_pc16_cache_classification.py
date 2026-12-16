@@ -301,9 +301,7 @@ def test_should_keep_inferred_reason_and_confidence() -> None:
 
 
 def test_should_leave_missing_evidence_unknown() -> None:
-    incomplete = build_pc16_classification(
-        inferred={"workload": "memory", "reason": "caller_note"}
-    )
+    incomplete = build_pc16_classification(inferred={"workload": "memory", "reason": "caller_note"})
     empty = build_pc16_classification()
     assert incomplete["workload"] == "unknown"
     assert incomplete["workload_source"] == "absent"
