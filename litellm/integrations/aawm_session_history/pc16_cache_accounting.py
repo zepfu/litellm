@@ -896,6 +896,60 @@ def _scope_from_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     return _account_scope({"status": "trustworthy", "scope_digest": digest})
 
 
+_CALLER_IDENTITY_KEYS = frozenset(
+    {
+        "mirrored_observation",
+        "duplicate_observation",
+        "attempt_id",
+        "mirrored_attempt_id",
+        "dispatch_kind",
+        "pc16_dispatch_kind",
+        "terminal_outcome",
+        "pc16_terminal_outcome",
+        "attempt_ordinal",
+    }
+)
+
+
+def _recorded_exception_was_cancelled(value: Any) -> bool:
+    if value is None or isinstance(value, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+        return False
+    return _cancelled_dispatch(value)
+
+
+def _exception_was_not_dispatched(value: Any) -> bool:
+    """Server exception fact. A caller string or metadata flag is not one."""
+
+    if value is None or isinstance(value, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+        return False
+    if getattr(value, "attempted_provider_call", None) is False:
+        return True
+    text = f"{type(value).__name__} {getattr(value, 'message', '')} {value}".lower()
+    return "pre_send_aborted" in text or "pre-send aborted" in text
+
+
+def _outcome_from_server_facts(
+    call: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    dispatch_kind: str,
+) -> str:
+    """Outcome from sealed-independent server facts. Caller outcome strings are not facts."""
+
+    current = call.get("exception")
+    original = call.get("original_exception")
+    if _exception_was_not_dispatched(current) or _exception_was_not_dispatched(original):
+        return "unsent"
+    if _recorded_exception_was_cancelled(current) or _recorded_exception_was_cancelled(original):
+        return "cancelled"
+    if current is not None or original is not None:
+        return "failed"
+    if metadata.get("aawm_stream_incomplete_reason"):
+        return "incomplete"
+    if dispatch_kind == "reservation":
+        return "unsent"
+    return "completed"
+
+
 def build_pc16_attempt_identity(
     *,
     metadata: Mapping[str, Any] | None = None,
@@ -908,43 +962,28 @@ def build_pc16_attempt_identity(
     deployed_revision: Any = None,
     inbound_alias: Any = None,
 ) -> dict[str, Any]:
-    """Identity for one upstream attempt. Mirrored rows reuse the original attempt."""
+    """Identity for one upstream attempt. Caller flags cannot rename or mirror it."""
     meta = metadata if isinstance(metadata, Mapping) else {}
     call = kwargs if isinstance(kwargs, Mapping) else {}
     standard = call.get("standard_logging_object")
     if not isinstance(standard, Mapping):
         standard = {}
-    mirrored = meta.get("mirrored_observation") is True or meta.get("duplicate_observation") is True
-    dispatch_kind, attempt_ordinal = _dispatch_and_ordinal(meta, standard)
+    # merged request metadata can carry these. Sealed attempts and recorded
+    # exceptions are applied by the caller of this helper, not by these keys.
+    server_meta = {key: value for key, value in meta.items() if key not in _CALLER_IDENTITY_KEYS}
+    dispatch_kind, attempt_ordinal = _dispatch_and_ordinal(server_meta, standard)
     logical_call_id = _clean_text(
-        meta.get("logical_call_id")
-        or meta.get("aawm_logical_call_id")
-        or meta.get("aawm_stream_recovery_parent_litellm_call_id")
+        server_meta.get("logical_call_id")
+        or server_meta.get("aawm_logical_call_id")
+        or server_meta.get("aawm_stream_recovery_parent_litellm_call_id")
         or call.get("litellm_call_id")
     )
     call_id = _clean_text(call.get("litellm_call_id")) or logical_call_id
-    supplied_attempt = _clean_text(meta.get("attempt_id") or meta.get("mirrored_attempt_id"))
-    if mirrored:
-        attempt_id = supplied_attempt or logical_call_id
-    elif supplied_attempt is not None:
-        attempt_id = supplied_attempt
-    elif dispatch_kind == "primary" and attempt_ordinal == 1 or call_id is not None and call_id != logical_call_id:
+    if dispatch_kind == "primary" and attempt_ordinal == 1 or call_id is not None and call_id != logical_call_id:
         attempt_id = call_id
     else:
         attempt_id = f"{logical_call_id or call_id}:{dispatch_kind}:{attempt_ordinal}"
-    explicit_outcome = meta.get("terminal_outcome") or meta.get("pc16_terminal_outcome")
-    if isinstance(explicit_outcome, str) and explicit_outcome in _TERMINAL_OUTCOMES:
-        terminal_outcome = explicit_outcome
-    elif meta.get("cancelled") is True:
-        terminal_outcome = "cancelled"
-    elif meta.get("aawm_stream_incomplete_reason"):
-        terminal_outcome = "incomplete"
-    elif call.get("exception") is not None or call.get("original_exception") is not None:
-        terminal_outcome = "failed"
-    elif dispatch_kind == "reservation":
-        terminal_outcome = "unsent"
-    else:
-        terminal_outcome = "completed"
+    terminal_outcome = _outcome_from_server_facts(call, server_meta, dispatch_kind)
     model = _clean_text(wire_model)
     provider = resolve_pc16_provider(resolved_provider, model, route, _alias_name(meta, inbound_alias, model))
     return {
@@ -959,8 +998,8 @@ def build_pc16_attempt_identity(
         "deployed_revision": _clean_text(deployed_revision),
         "terminal_outcome": terminal_outcome,
         "dispatch_kind": dispatch_kind,
-        "mirrored_observation": mirrored,
-        "account_scope": _scope_from_metadata(meta),
+        "mirrored_observation": False,
+        "account_scope": _scope_from_metadata(server_meta),
     }
 
 
@@ -2258,16 +2297,14 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
         ordinal = _ordinal_int(entry.get("ordinal", key), 0)
         if ordinal < 1:
             continue
-        kind = entry.get("dispatch_kind")
-        if kind not in _DISPATCH_KINDS:
-            if entry.get("retry_parent") or entry.get("parent"):
-                kind = "retry"
-            elif entry.get("is_fallback") is True or entry.get("fallback") is True:
-                kind = "fallback"
-            elif ordinal == 1:
-                kind = "primary"
-            else:
-                kind = "retry"
+        # Kind and id come from the seal shape. Caller attempt_id and
+        # dispatch_kind on the same dict must not rename the attempt.
+        if entry.get("retry_parent") or entry.get("parent"):
+            kind = "retry"
+        elif ordinal == 1:
+            kind = "primary"
+        else:
+            kind = "retry"
         outcome = _map_sealed_outcome(entry.get("terminal_outcome"))
         if outcome is None:
             continue
@@ -2283,7 +2320,7 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "started_at": started_at,
                 "completed_at": completed_at,
                 "attempt_id": _sealed_attempt_id(
-                    explicit=_clean_text(entry.get("attempt_id")),
+                    explicit=None,
                     call_id=call_id,
                     logical=logical,
                     primary_call_id=primary_call_id,
@@ -2512,16 +2549,52 @@ def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) ->
     return sealed
 
 
+def _sealed_same_call_success(
+    specs: list[dict[str, Any]],
+    current_call: str,
+) -> dict[str, Any] | None:
+    """Sealed successful retry for this call. Ordinal 2 wins when it is present."""
+
+    found: list[dict[str, Any]] = []
+    for spec in specs:
+        if _clean_text(spec.get("litellm_call_id")) != current_call:
+            continue
+        if spec.get("dispatch_kind") != "retry":
+            continue
+        if spec.get("terminal_outcome") not in {"completed", "incomplete"}:
+            continue
+        ordinal = spec.get("attempt_ordinal")
+        if isinstance(ordinal, int) and ordinal >= 2:
+            found.append(spec)
+    for spec in found:
+        if spec.get("attempt_ordinal") == 2:
+            return spec
+    return found[0] if found else None
+
+
 def _retarget_same_call_retry(
     identity: dict[str, Any],
     specs: list[dict[str, Any]],
     call: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """The successful same-call retry is not a second copy of the failed primary."""
+    """Bind a success callback to the sealed retry. Do not mint another send."""
 
     current_call = _clean_text(call.get("litellm_call_id"))
     if current_call is None:
         return identity
+    if identity.get("terminal_outcome") in {"completed", "incomplete"}:
+        sealed_success = _sealed_same_call_success(specs, current_call)
+        if sealed_success is not None:
+            updated = dict(identity)
+            updated["logical_call_id"] = _clean_text(identity.get("logical_call_id")) or current_call
+            updated["dispatch_kind"] = sealed_success.get("dispatch_kind")
+            updated["attempt_ordinal"] = sealed_success.get("attempt_ordinal")
+            if sealed_success.get("attempt_id"):
+                updated["attempt_id"] = sealed_success.get("attempt_id")
+            outcome = sealed_success.get("terminal_outcome")
+            if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
+                updated["terminal_outcome"] = outcome
+            return updated
     same = [
         spec
         for spec in specs

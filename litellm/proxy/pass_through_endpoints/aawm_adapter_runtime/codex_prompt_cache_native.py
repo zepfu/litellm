@@ -29,6 +29,9 @@ from typing import Any, Literal, Protocol
 
 from starlette.requests import Request
 
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    mark_pc16_server_sealed_attempt,
+)
 from litellm.proxy.pass_through_endpoints.aawm_codex_prompt_cache import (
     PROVIDER_DIAGNOSTIC_VALUES,
 )
@@ -491,6 +494,8 @@ def seal_prompt_cache_attempt(
             dispatched_at_utc=dispatched_at if isinstance(dispatched_at, str) else None,
             projection=merged_projection,
         )
+        # Process-local mark. Caller JSON cannot copy the token object.
+        mark_pc16_server_sealed_attempt(entry)
         store[ordinal] = entry
         return entry
     except Exception:  # noqa: BLE001
@@ -591,11 +596,15 @@ def publish_prompt_cache_attempts(
         owning_call_id = _safe_id(litellm_call_id)
         if owning_call_id is None:
             return
-        attempts = {
-            str(ordinal): entry
-            for ordinal, entry in sorted(store.items())
-            if isinstance(entry, dict) and entry.get("litellm_call_id") == owning_call_id
-        }
+        attempts = {}
+        for ordinal, entry in sorted(store.items()):
+            if not isinstance(entry, dict) or entry.get("litellm_call_id") != owning_call_id:
+                continue
+            # A copy drops the process token. Mark the published dict again.
+            # Durable validation removes that token before JSON or the database.
+            published = {key: value for key, value in entry.items() if key != "_pc16_attempt_token"}
+            mark_pc16_server_sealed_attempt(published)
+            attempts[str(ordinal)] = published
         if not attempts:
             return
         namespace = metadata.get(CODEX_PROMPT_CACHE_METADATA_KEY)
