@@ -197,6 +197,7 @@ def _psql_script(sql: str, payload: str, timeout_seconds: int) -> str:
     return (
         "BEGIN TRANSACTION READ ONLY;\n"
         f"SET LOCAL statement_timeout = '{int(timeout_seconds)}s';\n"
+        "SET LOCAL jit = off;\n"
         "PREPARE pc16_prompt_cache_report (jsonb) AS\n"
         f"{statement}\n"
         ";\n"

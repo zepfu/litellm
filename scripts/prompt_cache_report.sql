@@ -1214,6 +1214,9 @@ phased AS (
             WHEN evaluated.comp_reason = 'scope_mismatch'
               OR evaluated.identity_switched IS TRUE
             THEN 'unknown'
+            WHEN evaluated.producer_phase IN ('compaction', 'post_compaction')
+            THEN evaluated.producer_phase
+            WHEN evaluated.comp_reason = 'compaction_boundary' THEN 'post_compaction'
             WHEN evaluated.classification->>'session_relation' = 'new_session' THEN 'cold'
             WHEN evaluated.classification->>'session_relation' = 'idle_gap' THEN 'cold'
             WHEN (
