@@ -10,6 +10,7 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -785,13 +786,31 @@ def _stored_frontier(attempt: dict) -> float | None:
     return float(frontier)
 
 
+def _finite_placement_stamp(attempt: dict) -> float | None:
+    """Return a real dispatch stamp or a finite pin. Never invent one."""
+
+    stamp = _dispatch_stamp(attempt)
+    if stamp is not None and math.isfinite(stamp):
+        return stamp
+    frontier = _stored_frontier(attempt)
+    if frontier is not None and math.isfinite(frontier):
+        return frontier
+    return None
+
+
+def _unorderable_attempt(attempt: dict) -> bool:
+    return _dispatch_stamp(attempt) is None and _stored_frontier(attempt) is None
+
+
 def _attempt_sort_key(attempt: dict) -> tuple[float, int, int]:
-    """Order by stamp. A missing stamp is the stored frontier, not +infinity.
+    """Order by stamp. A missing stamp is the stored frontier, not epoch 0.
 
     Real stamps use placement 0. An unstamped attempt placed at the newest
-    stamp already in the chain uses placement 1 so it sorts after that stamp
-    and before any later higher stamp. Two real stamps never reorder by
-    acceptance sequence ahead of stamp order.
+    finite stamp already in the chain uses placement 1 so it sorts after that
+    stamp and before any later higher stamp. Two real stamps never reorder by
+    acceptance sequence ahead of stamp order. An attempt with no finite stamp
+    stays unorderable and sorts after every finite stamp. That sentinel is not
+    a provider TTL and not a timestamp.
     """
 
     seq_value = _attempt_seq(attempt)
@@ -799,8 +818,8 @@ def _attempt_sort_key(attempt: dict) -> tuple[float, int, int]:
     if stamp is not None:
         return (stamp, 0, seq_value)
     frontier = _stored_frontier(attempt)
-    if frontier is None:
-        return (0.0, 0, seq_value)
+    if frontier is None or not math.isfinite(frontier):
+        return (math.inf, 1, seq_value)
     return (frontier, 1, seq_value)
 
 
@@ -808,9 +827,14 @@ def _dispatched_before(prior: dict, current: dict) -> bool:
     current_stamp = _as_epoch(current.get("started_at"))
     if current_stamp is None:
         return True
-    if _dispatch_stamp(prior) is None and _stored_frontier(prior) is None:
-        return False
-    return _attempt_sort_key(prior)[0] < current_stamp
+    if _unorderable_attempt(prior):
+        # No accepted stamp. A compaction still closes the chain. This is
+        # not epoch 0 and not retention expiry.
+        return _is_compaction(prior)
+    prior_stamp = _attempt_sort_key(prior)[0]
+    if not math.isfinite(prior_stamp):
+        return _is_compaction(prior)
+    return prior_stamp < current_stamp
 
 
 def _remember_dispatch(
@@ -1081,19 +1105,28 @@ def _trim_predecessor_chain(chain: list[dict]) -> list[dict]:
 
 
 def _place_unstamped_attempt(candidate: dict, chain: list[dict]) -> None:
-    """Pin a missing stamp at the newest stamp already accepted.
+    """Pin a missing stamp at the newest finite stamp already accepted.
 
-    Later higher stamps still sort after it. A late flush with an older real
-    stamp sorts before it and cannot jump ahead of a newer stamped send.
+    Later higher stamps still sort after that pin. A late flush with an older
+    real stamp sorts before it and cannot jump ahead of a newer stamped send.
+    An empty chain has no stamp. Leave the attempt unorderable instead of
+    inventing epoch 0, so a later finite stamp cannot sort after the pin.
     """
 
     if _dispatch_stamp(candidate) is not None:
         candidate.pop("_pc16_sort_stamp", None)
         return
-    frontier = 0.0
+    frontier: float | None = None
     for item in chain:
-        if isinstance(item, dict):
-            frontier = max(frontier, _attempt_sort_key(item)[0])
+        if not isinstance(item, dict):
+            continue
+        stamp = _finite_placement_stamp(item)
+        if stamp is None:
+            continue
+        frontier = stamp if frontier is None else max(frontier, stamp)
+    if frontier is None:
+        candidate.pop("_pc16_sort_stamp", None)
+        return
     candidate["_pc16_sort_stamp"] = frontier
 
 
@@ -1133,10 +1166,12 @@ def record_pc16_durable_acceptance(records: list) -> None:
     Retries, fallbacks, parallel branches, reservations, overlap, proxy
     response-cache hits, and incomplete terminals are not stored. Compaction
     stays in the chain so the next request cannot match across it. An
-    unstamped compaction is placed at the newest stamp already accepted, not
-    after later stamped sends. The chain keeps the newest eligible attempts
-    and that compaction boundary. The registry keeps a finite number of
-    session keys and evicts by acceptance sequence, not by a time TTL.
+    unstamped compaction is placed at the newest finite stamp already
+    accepted, not after later stamped sends. With no accepted stamp it stays
+    unorderable and is not placed at epoch 0. The chain keeps the newest
+    eligible attempts and that compaction boundary. The registry keeps a
+    finite number of session keys and evicts by acceptance sequence, not by
+    a time TTL.
     Callers must invoke this only after persist has succeeded.
     """
 
