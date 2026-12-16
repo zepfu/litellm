@@ -604,17 +604,33 @@ def test_canonical_work_other_compiles_scheduled_deepseek_without_alibaba() -> N
     )
 
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
-    zai, deepseek, moonshot, xai = snapshot.aliases["work-other"].candidates
-    assert [(entry.alias_name, entry.priority) for entry in (zai, deepseek, moonshot, xai)] == [
-        ("sota-zai", 120),
+    zai, alibaba, deepseek, moonshot, xai = snapshot.aliases["work-other"].candidates
+    assert isinstance(zai, RoutingCandidate)
+    assert isinstance(alibaba, RoutingCandidate)
+    assert isinstance(deepseek, AliasReference)
+    assert [(entry.provider, entry.model, entry.priority) for entry in (zai, alibaba)] == [
+        ("zai_coding_plan", "zai_coding_plan/glm-5.4", 120),
+        ("alibaba_token_plan", "alibaba_token_plan/glm-5.4", 115),
+    ]
+    assert [(entry.alias_name, entry.priority) for entry in (deepseek, moonshot, xai)] == [
         ("sota-deepseek", 110),
         ("sota-moonshot", 90),
         ("sota-xai", 80),
     ]
     assert zai.schedule is not None
     assert zai.schedule.kind == "daily"
+    assert zai.schedule.start_time.isoformat() == "14:00:00"
+    assert zai.schedule.end_time.isoformat() == "18:00:00"
+    assert zai.schedule.exclude is True
+    assert alibaba.schedule is not None
+    assert alibaba.schedule.kind == "daily"
+    assert alibaba.schedule.start_time.isoformat() == "23:00:00"
+    assert alibaba.schedule.end_time.isoformat() == "09:00:00"
+    assert alibaba.schedule.exclude is False
     assert deepseek.schedule is not None
     assert deepseek.schedule.kind == "daily"
+    assert deepseek.schedule.start_time.isoformat() == "22:00:00"
+    assert deepseek.schedule.end_time.isoformat() == "08:00:00"
     owner = snapshot.aliases["sota-deepseek"].candidates[0]
     assert owner.schedule is None
 
