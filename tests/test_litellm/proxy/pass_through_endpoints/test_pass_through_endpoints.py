@@ -4503,9 +4503,10 @@ async def test_pass_through_request_does_not_mutate_custom_body_on_failure():
 
 
 @pytest.mark.asyncio
-async def test_pass_through_request_protected_header_rejection_publishes_early_metadata(
-    monkeypatch,
-):
+@pytest.mark.parametrize("with_sealed_attempt", [False, True])
+async def test_pass_through_request_protected_header_rejection_preserves_failure_contract(
+    with_sealed_attempt: bool,
+) -> None:
     mock_request = MagicMock(spec=Request)
     mock_request.state = SimpleNamespace()
     mock_request.method = "POST"
@@ -4518,31 +4519,54 @@ async def test_pass_through_request_protected_header_rejection_publishes_early_m
     }
     mock_request.headers = Headers(scope=mock_request.scope)
     mock_request.query_params = QueryParams("")
-    mock_request.body = AsyncMock(return_value=b"{}")
-    post_failure_mock = AsyncMock()
     handler = AsyncMock()
+    post_failure_mock = AsyncMock()
 
+    from litellm.litellm_core_utils import litellm_logging
     from litellm.proxy.pass_through_endpoints import pass_through_endpoints
-    from types import ModuleType
-
-    proxy_server_module = ModuleType("litellm.proxy.proxy_server")
-    proxy_server_module.proxy_logging_obj = SimpleNamespace(
-        post_call_failure_hook=post_failure_mock
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native,
+        codex_prompt_cache_transport,
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "litellm.proxy.proxy_server",
-        proxy_server_module,
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    real_logging_class = litellm_logging.Logging
+    logging_objects: list[LiteLLMLoggingObj] = []
+
+    def capture_logging_object(*args, **kwargs):
+        logging_obj = real_logging_class(*args, **kwargs)
+        logging_objects.append(logging_obj)
+        if with_sealed_attempt:
+            sealed_attempt = {
+                "ordinal": 1,
+                "litellm_call_id": logging_obj.litellm_call_id,
+                "state": "sealed",
+                "terminal_outcome": "completed",
+                "dispatched_at_utc": "2026-12-06T12:00:01Z",
+            }
+            codex_prompt_cache_native._sealed_attempts(mock_request)[1] = (
+                sealed_attempt
+            )
+        return logging_obj
+
+    codex_prompt_cache_transport.ensure_logical_prompt_cache_context(
+        mock_request,
+        litellm_call_id="logical-request-1",
+        canonical_session_id="0196c8c1-1111-7ccc-a1a1-000000000001",
     )
 
     with patch.object(
-        pass_through_endpoints,
-        "publish_prompt_cache_attempts",
-        wraps=pass_through_endpoints.publish_prompt_cache_attempts,
-    ) as publish_cache_mock, patch.object(
         HttpPassThroughEndpointHelpers,
         "non_streaming_http_request_handler",
         new=handler,
+    ), patch.object(
+        proxy_logging_obj,
+        "post_call_failure_hook",
+        new=post_failure_mock,
+    ), patch.object(
+        litellm_logging,
+        "Logging",
+        side_effect=capture_logging_object,
     ), patch(
         "litellm.proxy.pass_through_endpoints.pass_through_endpoints._direct_capture_xai_passthrough_failure",
         new=AsyncMock(),
@@ -4567,14 +4591,34 @@ async def test_pass_through_request_protected_header_rejection_publishes_early_m
     assert mock_request.state.aawm_passthrough_hidden_retry_count == 0
     assert mock_request.state.aawm_passthrough_hidden_logical_retry_count == 0
     post_failure_mock.assert_awaited_once()
-    original_exception = post_failure_mock.await_args.kwargs["original_exception"]
-    assert isinstance(original_exception, HTTPException)
-    assert original_exception.status_code == 500
-    assert original_exception.detail == exc_info.value.detail
-    publish_cache_mock.assert_called_once()
-    publish_metadata = publish_cache_mock.call_args.kwargs["metadata"]
-    assert isinstance(publish_metadata, dict)
-    assert publish_metadata == {}
+    failure = post_failure_mock.await_args.kwargs["original_exception"]
+    assert isinstance(failure, HTTPException)
+    assert failure.status_code == 500
+    assert failure.detail == exc_info.value.detail
+    assert len(logging_objects) == 1
+    failure_metadata = post_failure_mock.await_args.kwargs["request_data"][
+        "litellm_params"
+    ]["metadata"]
+    assert (
+        failure_metadata
+        is logging_objects[0].model_call_details["litellm_params"]["metadata"]
+    )
+    assert failure_metadata["custom_llm_provider"] == "openai"
+    assert failure_metadata["api_base"] == "https://api.openai.com/v1/responses"
+    if with_sealed_attempt:
+        cache_metadata = failure_metadata["codex_prompt_cache_v1"]
+        assert cache_metadata["attempts"]["1"] is codex_prompt_cache_native._sealed_attempts(
+            mock_request
+        )[1]
+        assert cache_metadata["attempts"]["1"] == {
+            "ordinal": 1,
+            "litellm_call_id": logging_objects[0].litellm_call_id,
+            "state": "sealed",
+            "terminal_outcome": "completed",
+            "dispatched_at_utc": "2026-12-06T12:00:01Z",
+        }
+    else:
+        assert "codex_prompt_cache_v1" not in failure_metadata
 
 
 @pytest.mark.asyncio

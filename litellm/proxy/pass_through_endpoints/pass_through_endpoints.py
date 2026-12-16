@@ -9342,7 +9342,6 @@ async def pass_through_request(  # noqa: PLR0915
     _parsed_body: Optional[dict] = None
     # kwargs for pass through endpoint, contains metadata, litellm_params, call_type, litellm_call_id, passthrough_logging_payload
     kwargs: Optional[dict] = None
-    passthrough_metadata: Dict[str, Any] = _ensure_passthrough_metadata(kwargs)
     logging_obj: Optional[Any] = None
     error_log_context: Optional[Dict[str, Any]] = None
     raw_body: Optional[bytes] = None
@@ -9432,6 +9431,20 @@ async def pass_through_request(  # noqa: PLR0915
     #########################################################
     try:
         start_time = datetime.now()
+        ## LOGGING OBJECT ## - retain metadata for failures before request setup
+        logging_obj = Logging(
+            model="unknown",
+            messages=None,
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=start_time,
+            litellm_call_id=litellm_call_id,
+            function_id="1245",
+        )
+        kwargs = {
+            "litellm_params": logging_obj.model_call_details["litellm_params"],
+        }
+        passthrough_metadata = _ensure_passthrough_metadata(kwargs)
         operational_request_token: Optional[Token[Any]] = None
         _clear_xai_oauth_send_auth_shape(request)
         # Register before session-owner 409 / candidate selection so native
@@ -9915,17 +9928,6 @@ async def pass_through_request(  # noqa: PLR0915
             verbose_proxy_logger.debug(
                 f"Added guardrails to passthrough request metadata: {guardrails_to_run}"
             )
-
-        ## LOGGING OBJECT ## - initialize before pre_call_hook so guardrails can access it
-        logging_obj = Logging(
-            model="unknown",
-            messages=None,
-            stream=False,
-            call_type="pass_through_endpoint",
-            start_time=start_time,
-            litellm_call_id=litellm_call_id,
-            function_id="1245",
-        )
 
         # Store passthrough guardrails config on logging_obj for field targeting
         logging_obj.passthrough_guardrails_config = guardrails_config
@@ -13901,6 +13903,11 @@ async def pass_through_request(  # noqa: PLR0915
                 request_payload["model"] = _parsed_body.get("model", "")
             if "custom_llm_provider" not in request_payload and custom_llm_provider:
                 request_payload["custom_llm_provider"] = custom_llm_provider
+            request_litellm_params = request_payload.setdefault("litellm_params", {})
+            if isinstance(request_litellm_params, dict):
+                request_metadata = request_litellm_params.setdefault("metadata", {})
+                if isinstance(request_metadata, dict):
+                    request_metadata.update(passthrough_metadata)
             _enrich_passthrough_failure_request_payload(
                 request_payload=request_payload,
                 request=request,
