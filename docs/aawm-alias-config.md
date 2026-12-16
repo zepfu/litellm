@@ -507,8 +507,9 @@ The `expert` alias first references `expert-other` (priority 110), then falls
 back to OpenAI/Codex `gpt-6.3-astra` (`codex_responses`, priority 0,
 `reasoning_effort: high`). `expert-other` orders Alibaba Token Plan
 `alibaba_token_plan/qwen3.8-max` (priority 100, `22:00-08:00 UTC+8`) and
-native xAI/OIDC `xai/grok-4.7` (priority 0). The alpha override places stable
-`alibaba_token_plan/qwen4-max` (`reasoning_effort: max`) first at priority 110
+native xAI/OIDC `xai/grok-4.7` (priority 0). The alpha override moves
+discounted `qwen3.8-max` to priority 110 and places stable
+`alibaba_token_plan/qwen4-max` (`reasoning_effort: max`) at priority 100, both
 for the same `22:00-08:00 UTC+8` window. `expert-other` does not include
 managed xAI/OAuth, Cursor Grok, or Anthropic candidates.
 
