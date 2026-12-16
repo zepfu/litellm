@@ -625,11 +625,13 @@ An explicit zero is a miss: presence `present` and count `0` is a confirmed
 miss. A native cached-read count on the attempt wins over the shared row
 column, including when that column is a larger positive `GREATEST` merge. A
 positive `cache_read_input_tokens` column is a hit only when it is
-attributable to this send: a historical row, or one attempt whose native
-cached read is missing and whose `provider_cache_status` is
-`partial_cache_hit`. That partial hit stays a hit when `provider_cache_miss`
-is true. Input and cached totals for a row use that same source. Cache
-creation and a proxy response cache are not provider reads. `unsupported` or
+attributable to this send: a historical row, or one xAI or Grok attempt
+whose native cached read is missing or absent. That attempt matches
+`provider_cache_status` `partial_cache_hit`, or status `hit` with
+`provider_cache_miss` true and `provider_cache_miss_reason`
+`partial_cache_hit`. A partial read stays a hit. Input and cached totals
+for a row use that same source. Cache creation and a proxy response cache
+are not provider reads. `unsupported` or
 `ineligible` is ineligible and ignores the shared column. A default `0`
 without native evidence is `unknown`, not a miss. So is `missing`, `invalid`,
 `unknown`, `error`, or a historical `0` without a miss reason. On a row with
@@ -776,9 +778,11 @@ An attempt uses `started_at` and `completed_at` as UTC epoch seconds when
 those numbers are present. An explicit null or invalid clock stays null. A
 flat legacy row with those keys absent uses the row times. A row of several
 attempts does not borrow another attempt's clock, a sibling account hash, or
-shared row latency and cost. A positive xAI `partial_cache_hit` may use the
-row's cached-read count only for one attempt whose native counter is absent,
-not invalid, error, or unknown. `proxy`,
+shared row latency and cost. A positive xAI or Grok partial read may use
+the row's cached-read count only for one attempt whose native counter is
+missing or absent. The row matches status `partial_cache_hit`, or status
+`hit` with miss true and reason `partial_cache_hit`. Invalid, error,
+unknown, unsupported, and a genuine miss do not. `proxy`,
 `timing_only`, `non_generation`, `unsent`, `incomplete`, and `unconfirmed`
 stay visible in their own groups and stay out of `counted_sends` and
 predecessor chains. A normal 24h or 48h group
