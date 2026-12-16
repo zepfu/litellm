@@ -43,6 +43,9 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
 from litellm._logging import _redact_string, verbose_proxy_logger
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    note_pc16_provider_send,
+)
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.secret_managers.credential_error_sanitizer import (
     sanitize_credential_error_message,
@@ -1790,6 +1793,7 @@ async def _send_upstream(
     upstream_url: str,
     request_body: bytes,
     provider_bound_body: dict[str, Any] | None = None,
+    logging_obj: Any | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
     client = httpx.AsyncClient(
         timeout=MUSE_CODE_GATEWAY_TIMEOUT_SECONDS,
@@ -1805,6 +1809,13 @@ async def _send_upstream(
             ),
             content=request_body,
         )
+        if logging_obj is not None:
+            try:
+                note_pc16_provider_send(logging_obj, upstream_request)
+            except Exception:  # noqa: BLE001 - a receipt must not break the send
+                verbose_proxy_logger.debug(
+                    "Muse Code provider-send receipt was not stamped"
+                )
         return client, await client.send(upstream_request, stream=True)
     except Exception:
         await client.aclose()
@@ -1819,6 +1830,7 @@ async def _send_upstream_with_transient_retry(
     request_payload: _GatewayRequestPayload,
     session_id: str,
     provider_bound_body: dict[str, Any] | None = None,
+    logging_obj: Any | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
     retry_budget_seconds = _hidden_retry_budget_seconds()
     loop = asyncio.get_running_loop()
@@ -1835,6 +1847,7 @@ async def _send_upstream_with_transient_retry(
                 upstream_url=upstream_url,
                 request_body=request_body,
                 provider_bound_body=provider_bound_body,
+                logging_obj=logging_obj,
             )
         except httpx.HTTPError:
             remaining = deadline - loop.time()

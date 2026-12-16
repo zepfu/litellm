@@ -153,8 +153,18 @@ def _field_is_set(obj: Any, key: str) -> bool:
     if isinstance(obj, Mapping):
         return key in obj
     fields = _fields_set(obj)
+    if fields is not None and key in fields:
+        return True
+    # Usage.__init__ assigns remaining params after the model is built.
+    # Those writes live on the instance, not in model_fields_set.
+    extra = getattr(obj, "__pydantic_extra__", None)
+    if isinstance(extra, Mapping) and key in extra:
+        return True
+    instance = getattr(obj, "__dict__", None)
+    if isinstance(instance, dict) and key in instance:
+        return True
     if fields is not None:
-        return key in fields
+        return False
     return hasattr(obj, key)
 
 
@@ -351,15 +361,38 @@ def _litellm_default_cache_zero(usage: Any) -> bool:
     return not _provider_set_cached_tokens(details)
 
 
+def _nested_cached_token_value(details: Any) -> Any:
+    """Cached-token counter, unwrapping one nested dict. Absent stays absent."""
+
+    raw = _openai_cached_raw(details)
+    if not isinstance(raw, Mapping):
+        return raw
+    for key in _OPENAI_CACHED_KEYS:
+        if key in raw:
+            inner = raw.get(key)
+            if isinstance(inner, Mapping):
+                return None
+            return inner
+    return None
+
+
 def _unstamped_nested_cache_dict(usage: Any) -> bool:
-    """A nested dict key alone is not a provider-reported zero."""
+    """True when a nested key is not a real positive count.
+
+    A positive integer is measured, including one wrapped in a cached_tokens
+    dict. Zero without a presence flag is a stored default, not an explicit
+    provider zero. An absent field is not this case.
+    """
 
     details = _detail_mapping(usage)
     if not isinstance(details, Mapping):
         return False
     if details.get("cached_tokens_field_present") is True:
         return False
-    return "cached_tokens" in details or "cachedTokens" in details
+    if "cached_tokens" not in details and "cachedTokens" not in details:
+        return False
+    parsed = _exact_int(_nested_cached_token_value(details))
+    return parsed is None or parsed <= 0
 
 
 def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -392,13 +425,13 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
         elif parsed is not None:
             candidates.append(parsed)
 
-    raw_openai = _openai_cached_raw(_details(usage))
+    raw_openai = _nested_cached_token_value(_details(usage))
     if raw_openai is not None and _exact_int(raw_openai) is None:
         saw_invalid = True
 
     presence = _presence(usage)
     state = presence.get("cached_tokens_state")
-    # An unstamped nested dictionary is stored history, not explicit zero.
+    # An unstamped nested zero is stored history, not an explicit miss.
     if state == "explicit_zero" and _unstamped_nested_cache_dict(usage):
         state = "unknown"
     if state in {"positive", "explicit_zero"}:
@@ -406,6 +439,10 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
         if parsed is None:
             saw_invalid = True
         else:
+            candidates.append(parsed)
+    elif state == "unknown":
+        parsed = _exact_int(raw_openai)
+        if parsed is not None and parsed > 0:
             candidates.append(parsed)
 
     # A reconstructed 0 must not override a stamped missing. An inferred
@@ -955,21 +992,10 @@ def _count_metadata_for_side_channel(
     resolved_model: Any,
     usage: Any,
 ) -> Mapping[str, Any]:
-    if _grok_timing_side_channel(metadata):
-        return metadata
-    provider = str(resolved_provider or "").strip().lower()
-    model = str(resolved_model or "").strip().lower()
-    route = str(metadata.get("passthrough_route_family") or "").strip().lower()
-    if provider not in {"xai", "grok"} or route != "grok_cli_chat_proxy":
-        return metadata
-    if model not in {"", "unknown", "grok-build"}:
-        return metadata
-    counts = normalize_pc16_native_counts(usage, metadata=metadata)
-    read_count = counts["cached_read"]["count"] or 0
-    input_count = counts["input"]["count"] or 0
-    if read_count or input_count:
-        return metadata
-    return {**dict(metadata), "grok_side_channel": True}
+    """Keep the caller's metadata. Zero or missing usage is not a side channel."""
+
+    del resolved_provider, resolved_model, usage
+    return metadata
 
 
 _PC16_LAUNCH_WORKLOADS = frozenset({"ordinary", "subagent", "auto_review", "memory", "validation", "synthetic"})
@@ -1504,7 +1530,12 @@ def _comparison_clock(
 
 
 def _side_channel(metadata: Any, count_metadata: Any) -> bool:
-    for source in (count_metadata, metadata):
+    """True only for an explicit Grok timing marker.
+
+    Zero or missing usage is not a side channel. Count objects are not markers.
+    """
+
+    for source in (metadata, count_metadata):
         if not isinstance(source, Mapping):
             continue
         if source.get("grok_side_channel") is True:

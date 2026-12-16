@@ -1623,18 +1623,35 @@ def _build_session_history_record(  # noqa: PLR0915
     # The classifier reads this flag. Computing it after evidence attachment
     # left compaction out of the stored phase.
     metadata["is_compact_summary"] = compact_summary_state.get("is_compact_summary") is True
-    attach_pc16_generation_evidence(
-        metadata=metadata,
-        kwargs=kwargs,
-        usage=usage_obj,
-        resolved_provider=resolved_provider,
-        wire_model=resolved_model,
-        inbound_alias=inbound_model_alias,
-        call_type=call_type,
-        environment=runtime_identity.get("litellm_environment"),
-        deployed_revision=runtime_identity.get("litellm_fork_version")
-        or runtime_identity.get("litellm_version"),
-    )
+    # Spend-log backfill passes allow_runtime_identity=False. Do not invent
+    # PC16 evidence or replace attempts already stored on that row.
+    if allow_runtime_identity:
+        attach_pc16_generation_evidence(
+            metadata=metadata,
+            kwargs=(
+                kwargs.update(
+                    {
+                        key: value
+                        for key, value in (
+                            ("start_time", start_time),
+                            ("end_time", end_time),
+                        )
+                        if isinstance(kwargs, dict) and key not in kwargs
+                    }
+                )
+                or kwargs
+                if isinstance(kwargs, dict)
+                else kwargs
+            ),
+            usage=usage_obj,
+            resolved_provider=resolved_provider,
+            wire_model=resolved_model,
+            inbound_alias=inbound_model_alias,
+            call_type=call_type,
+            environment=runtime_identity.get("litellm_environment"),
+            deployed_revision=runtime_identity.get("litellm_fork_version")
+            or runtime_identity.get("litellm_version"),
+        )
     tool_definition_snapshot = _tool_definition_snapshot_from_metadata(metadata)
 
     record = {
