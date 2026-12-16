@@ -10,15 +10,17 @@
 
 Explicit zero is presence `present`, count `0`, and state `explicit_zero`. A database integer `0` with no native presence flag is `unknown`, not explicit zero. Missing terminal usage is `missing`. A non-integer counter is `invalid`.
 
-Provider input shapes are normalized once. `input_normalized` is then true. Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`, and a LiteLLM usage object become one `cached_read`. Counts are not guessed and are not added together.
+Provider input shapes are normalized once. `input_normalized` is then true. Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`, and a LiteLLM usage object become one `cached_read`. Those read shapes are not added together. OpenAI `prompt_tokens` and Responses `input_tokens` already include cached tokens, so a cached count is not added again. Anthropic `input_tokens` excludes cache read and cache write, and those components are included once. A reconstructed zero does not override a stamped missing, and an unstamped nested dictionary is not explicit zero.
 
 `cache_creation_input_tokens` and cache-write tokens set `cache_write.state` to `cache_creation` when positive. They are not provider reads. `proxy_response_cache` on `cached_read` is a proxy response cache, not a provider read.
 
 ## Identity
 
-Each actual upstream send records `logical_call_id`, `attempt_id`, `attempt_ordinal`, `resolved_provider`, `wire_model`, `endpoint`, `alias` (null when direct), `environment`, `deployed_revision`, `terminal_outcome`, and `dispatch_kind` (`primary`, `retry`, `fallback`, `parallel_branch`, `reservation`). Retries, fallbacks, and unsent reservations keep distinct attempt ids. A mirrored observation sets `mirrored_observation` and reuses the original attempt.
+Each actual upstream send records `logical_call_id`, `attempt_id`, `attempt_ordinal`, `resolved_provider`, `wire_model`, `endpoint`, `alias` (null when direct), `environment`, `deployed_revision`, `terminal_outcome`, and `dispatch_kind` (`primary`, `retry`, `fallback`, `parallel_branch`, `reservation`). A sealed attempt and the callback for the same call id and ordinal are one dispatch; the accounting path does not mint a second attempt id. Retries and fallbacks keep that logical call id and use distinct attempt ids. `pre_send_aborted` and `synthetic` stay `unsent` and are not sends. A mirrored observation sets `mirrored_observation` and reuses the original attempt.
 
-`account_scope` is `{status: trustworthy|unavailable, scope_digest}`. The digest is hex only. Prompts, credentials, full cache keys, bearer tokens, and raw account ids are not stored.
+`account_scope` is `{status: trustworthy|unavailable, scope_digest}`. The digest is hex only, and only when this server already produced it from a verified provider account. A caller hex `account_hash`, `provider_account_hash`, or `scope_digest` is not that digest. Raw account labels are not stored. A missing account stays `unavailable` and is not a scope switch. Prompts, credentials, full cache keys, bearer tokens, and raw account ids are not stored.
+
+The comparison body is `complete_input_dict` only after an outbound watermark marks that container as the provider send. `proxy_server_request.body` is ingress. Without the watermark the comparison reason is `final_wire_unavailable`. `prompt_cache_retention` on that send body is part of retention.
 
 Codex traffic whose upstream is xAI or `grok-build` is `resolved_provider=xai`. Nous is `nous` only when the upstream send says so, not because an alias contains Nous. Solar Mini under a compatibility adapter keeps that actual upstream name.
 
