@@ -54,6 +54,7 @@ from litellm.integrations.aawm_session_history.sql import (  # noqa: F401
     _AAWM_TOOL_DEFINITION_SNAPSHOT_METADATA_KEY,
     _SESSION_HISTORY_PREVIOUS_GAP_FIELD,
     _AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL,
+    _AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL,
     CODEX_PROMPT_CACHE_METADATA_KEY,
 )
 from litellm.integrations.aawm_session_history.codex_prompt_cache import (
@@ -2659,6 +2660,52 @@ def _record_carries_codex_prompt_cache(record: Dict[str, Any]) -> bool:
     return isinstance(metadata, dict) and CODEX_PROMPT_CACHE_METADATA_KEY in metadata
 
 
+def _record_carries_pc16_evidence(record: dict[str, Any]) -> bool:
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    return isinstance(metadata.get("pc16_cache_evidence_v1"), dict)
+
+
+def _pc16_retained_evidence_from_rows(rows: Any) -> dict[str, Any]:
+    """Map call id to the evidence object the upsert kept.
+
+    Asyncpg returns the jsonb value as text. A test double may return a dict.
+    """
+
+    retained: dict[str, Any] = {}
+    if rows is None:
+        return retained
+    for row in rows:
+        try:
+            call_id = row[0]
+            raw = row[1]
+        except (TypeError, KeyError, IndexError):
+            continue
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if isinstance(raw, (str, bytes, bytearray)):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                continue
+        if isinstance(raw, dict):
+            retained[call_id] = raw
+    return retained
+
+
+async def _readback_pc16_retained_evidence(
+    conn: Any, call_ids: list[Any]
+) -> dict[str, Any]:
+    """Read retained PC16 evidence inside the persist transaction."""
+
+    ids = [call_id for call_id in call_ids if isinstance(call_id, str) and call_id]
+    if not ids:
+        return {}
+    rows = await conn.fetch(_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL, ids)
+    return _pc16_retained_evidence_from_rows(rows)
+
+
 async def _readback_codex_prompt_cache_receipts(
     conn: Any, call_ids: List[Any]
 ) -> List[Dict[str, Any]]:
@@ -2752,6 +2799,7 @@ async def _persist_session_history_record(record: Dict[str, Any]) -> None:
 # --- _persist_session_history_records ---
 async def _persist_session_history_records_with_receipts(
     records: List[Dict[str, Any]],
+    pc16_retained: dict[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
     """Persist a batch and return its postcommit promotion receipts.
 
@@ -2819,6 +2867,15 @@ async def _persist_session_history_records_with_receipts(
                             conn, [payload[0] for payload in payloads]
                         )
                     )
+                if pc16_retained is not None:
+                    pc16_call_ids = [
+                        record.get("litellm_call_id")
+                        for record in history_records
+                        if _record_carries_pc16_evidence(record)
+                    ]
+                    pc16_retained.update(
+                        await _readback_pc16_retained_evidence(conn, pc16_call_ids)
+                    )
         await _persist_tool_definition_snapshots_best_effort(conn, history_records)
         await _persist_rate_limit_observations_best_effort(
             conn,
@@ -2835,13 +2892,23 @@ async def _persist_session_history_records_with_receipts(
     return receipts
 
 
-async def _persist_session_history_records(records: List[Dict[str, Any]]) -> None:
-    receipts = await _persist_session_history_records_with_receipts(records)
+async def _persist_session_history_records(records: List[Dict[str, Any]]) -> dict[str, Any]:
+    """Persist a batch and return the PC16 evidence the upsert kept.
+
+    Receipt dispatch is unchanged. The returned map is the readback of
+    ``metadata.pc16_cache_evidence_v1`` keyed by ``litellm_call_id``. An empty
+    map means this batch retained no PC16 object. Callers must not invent a
+    retained body when that map lacks the call.
+    """
+
+    retained: dict[str, Any] = {}
+    receipts = await _persist_session_history_records_with_receipts(records, retained)
     from litellm.integrations.aawm_session_history.postcommit import (
         _dispatch_session_history_postcommit_receipts,
     )
 
     _dispatch_session_history_postcommit_receipts(receipts)
+    return {"pc16_retained_evidence": retained}
 
 # --- _handle_session_history_success_event ---
 def _handle_session_history_success_event(

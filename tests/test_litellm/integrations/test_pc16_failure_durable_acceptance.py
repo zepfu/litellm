@@ -95,57 +95,9 @@ def test_matching_retained_metadata_seeds_the_predecessor(monkeypatch: pytest.Mo
     del _follow_metadata
 
 
-def test_contradictory_replay_does_not_replace_the_retained_body(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    kept_metadata, kept = _attach(
-        "fix-failure-kept",
-        body=_body([_message("m0"), _message("m1")]),
-        start_time=10,
-        end_time=20,
-    )
-    kept_record = _record(kept_metadata, "fix-failure-kept")
-
-    async def _persist_kept(_records):
-        return None
-
-    _patch_persist(monkeypatch, _persist_kept)
-    assert _flush_session_history_batch([kept_record]) is True
-
-    contradictory_metadata, _contradictory = _attach(
-        "fix-failure-kept",
-        body=_body([_message("m0"), _message("OTHER")]),
-        start_time=10,
-        end_time=20,
-    )
-    contradictory = _record(contradictory_metadata, "fix-failure-kept")
-
-    async def _persist_conflict(_records):
-        return {
-            "pc16_retained_evidence": {
-                "fix-failure-kept": kept_metadata["pc16_cache_evidence_v1"],
-            }
-        }
-
-    _patch_persist(monkeypatch, _persist_conflict)
-    assert _flush_session_history_batch([contradictory]) is True
-
-    _follow_metadata, follow = _attach(
-        "fix-failure-after-conflict",
-        body=_body([_message("m0"), _message("m1"), _message("m2")]),
-        start_time=30,
-        end_time=40,
-    )
-    assert follow["comparison"]["predecessor_attempt_id"] == kept["attempt_id"]
-    assert follow["comparison"]["append_only"] is True
-    del _follow_metadata
-
-
-def test_same_process_replay_without_a_retention_report_does_not_seed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    kept_metadata, kept = _attach(
-        "fix-failure-cached",
+def test_missing_retention_report_does_not_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    metadata, _evidence = _attach(
+        "fix-failure-no-report",
         body=_body([_message("m0"), _message("m1")]),
         start_time=10,
         end_time=20,
@@ -155,53 +107,10 @@ def test_same_process_replay_without_a_retention_report_does_not_seed(
         return None
 
     _patch_persist(monkeypatch, _persist)
-    assert _flush_session_history_batch([_record(kept_metadata, "fix-failure-cached")]) is True
-
-    contradictory_metadata, _contradictory = _attach(
-        "fix-failure-cached",
-        body=_body([_message("m0"), _message("OTHER")]),
-        start_time=10,
-        end_time=20,
-    )
-    assert _flush_session_history_batch([_record(contradictory_metadata, "fix-failure-cached")]) is True
+    assert _flush_session_history_batch([_record(metadata, "fix-failure-no-report")]) is True
 
     _follow_metadata, follow = _attach(
-        "fix-failure-after-cached-replay",
-        body=_body([_message("m0"), _message("m1"), _message("m2")]),
-        start_time=30,
-        end_time=40,
-    )
-    assert follow["comparison"]["predecessor_attempt_id"] == kept["attempt_id"]
-    assert follow["comparison"]["append_only"] is True
-    del _follow_metadata
-
-
-def test_unseen_contradictory_report_does_not_seed(monkeypatch: pytest.MonkeyPatch) -> None:
-    stored_metadata, _stored = _attach(
-        "fix-failure-foreign",
-        body=_body([_message("m0"), _message("m1")]),
-        start_time=10,
-        end_time=20,
-    )
-    incoming_metadata, _incoming = _attach(
-        "fix-failure-foreign",
-        body=_body([_message("m0"), _message("OTHER")]),
-        start_time=10,
-        end_time=20,
-    )
-
-    async def _persist(_records):
-        return {
-            "pc16_retained_evidence": {
-                "fix-failure-foreign": stored_metadata["pc16_cache_evidence_v1"],
-            }
-        }
-
-    _patch_persist(monkeypatch, _persist)
-    assert _flush_session_history_batch([_record(incoming_metadata, "fix-failure-foreign")]) is True
-
-    _follow_metadata, follow = _attach(
-        "fix-failure-after-foreign",
+        "fix-failure-after-no-report",
         body=_body([_message("m0"), _message("m1"), _message("m2")]),
         start_time=30,
         end_time=40,

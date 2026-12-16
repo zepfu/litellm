@@ -12,7 +12,6 @@ import inspect
 
 import asyncio
 import atexit
-import copy
 import queue
 import threading
 from typing import (
@@ -87,7 +86,7 @@ from litellm.integrations.aawm_session_history.runtime import (  # noqa: F401
     _writer_importlib,
     _writer_time,
 )
-from litellm.integrations.aawm_session_history.sql import merge_pc16_cache_evidence
+
 
 
 def _close_session_history_postcommit_dispatcher() -> None:
@@ -416,12 +415,6 @@ async def _drop_aawm_session_history_pools_for_current_loop() -> int:
     return len(pools_to_drop)
 
 
-# Attempt bodies this process has already seen retained. A contradictory
-# replay does not raise: the SQL merge keeps the first body and sets a
-# conflict. Only that retained body may advance the predecessor registry.
-_PC16_RETAINED_ATTEMPT_EVIDENCE: dict[str, dict[str, Any]] = {}
-
-
 def _pc16_evidence_from_record(record: dict[str, Any]) -> dict[str, Any] | None:
     metadata = record.get("metadata")
     if not isinstance(metadata, dict):
@@ -454,21 +447,11 @@ def _pc16_retained_attempt_body(merged: Any, attempt_id: str) -> dict[str, Any] 
     return None
 
 
-def _pc16_incoming_attempt_retained(stored: Any, incoming: dict[str, Any]) -> bool:
-    attempt_id = incoming.get("attempt_id")
-    if not isinstance(attempt_id, str) or not attempt_id:
-        return False
-    merged = merge_pc16_cache_evidence(stored, incoming)
-    retained = _pc16_retained_attempt_body(merged, attempt_id)
-    return retained == _pc16_attempt_snapshot(incoming)
-
-
 def _pc16_retention_report(persist_result: Any) -> dict[str, Any] | None:
-    """Metadata the persist path reports as the body actually stored.
+    """Evidence objects the shipped persist path read back after the upsert.
 
-    ``None`` means the persist call did not report retention. A mapping under
-    ``pc16_retained_evidence`` is keyed by ``litellm_call_id`` or attempt id
-    and holds the retained ``pc16_cache_evidence_v1`` object.
+    ``None`` means persistence did not report retention. A missing call is not
+    treated as the incoming body.
     """
 
     if not isinstance(persist_result, dict):
@@ -479,38 +462,50 @@ def _pc16_retention_report(persist_result: Any) -> dict[str, Any] | None:
     return None
 
 
+def _pc16_confirmed_attempt_matches(stored: Any, incoming: dict[str, Any]) -> bool:
+    """True when the stored attempt body is the incoming attempt body.
+
+    This compares the retained object directly. It does not merge an absent
+    attempt into the incoming payload.
+    """
+
+    attempt_id = incoming.get("attempt_id")
+    if not isinstance(attempt_id, str) or not attempt_id or not isinstance(stored, dict):
+        return False
+    retained = _pc16_retained_attempt_body(stored, attempt_id)
+    if not isinstance(retained, dict):
+        return False
+    return retained == _pc16_attempt_snapshot(incoming)
+
+
 def _pc16_records_for_durable_acceptance(
     records: list[dict[str, Any]],
     persist_result: Any,
 ) -> list[dict[str, Any]]:
-    """Keep only attempts whose incoming body is the retained body."""
+    """Seed only attempts whose incoming body is the body the upsert kept."""
 
     report = _pc16_retention_report(persist_result)
+    if report is None:
+        return []
     accepted: list[dict[str, Any]] = []
     for record in records:
         if not isinstance(record, dict):
             continue
         incoming = _pc16_evidence_from_record(record)
-        attempt_id = incoming.get("attempt_id") if isinstance(incoming, dict) else None
-        if not isinstance(incoming, dict) or not isinstance(attempt_id, str) or not attempt_id:
-            accepted.append(record)
+        if not isinstance(incoming, dict):
             continue
-        if report is not None:
-            call_id = record.get("litellm_call_id")
-            if isinstance(call_id, str) and call_id in report:
-                stored: Any = report[call_id]
-            elif attempt_id in report:
-                stored = report[attempt_id]
-            else:
-                continue
+        attempt_id = incoming.get("attempt_id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            continue
+        call_id = record.get("litellm_call_id")
+        if isinstance(call_id, str) and call_id in report:
+            stored: Any = report[call_id]
+        elif attempt_id in report:
+            stored = report[attempt_id]
         else:
-            stored = _PC16_RETAINED_ATTEMPT_EVIDENCE.get(attempt_id)
-        if stored is not None and not _pc16_incoming_attempt_retained(stored, incoming):
-            if isinstance(stored, dict):
-                _PC16_RETAINED_ATTEMPT_EVIDENCE[attempt_id] = copy.deepcopy(stored)
             continue
-        _PC16_RETAINED_ATTEMPT_EVIDENCE[attempt_id] = copy.deepcopy(incoming)
-        accepted.append(record)
+        if _pc16_confirmed_attempt_matches(stored, incoming):
+            accepted.append(record)
     return accepted
 
 
