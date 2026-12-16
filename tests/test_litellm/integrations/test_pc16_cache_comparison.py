@@ -695,6 +695,70 @@ def test_unstamped_compaction_keeps_later_stamped_predecessors():
         clear_pc16_predecessor_registry()
 
 
+def test_unstamped_compaction_on_empty_chain_does_not_cross_to_a_delayed_send():
+    clear_pc16_predecessor_registry()
+    try:
+        record_pc16_durable_acceptance(
+            [
+                _acceptance_record(
+                    "compact",
+                    start=None,
+                    end=None,
+                    messages=["summary"],
+                    compaction=True,
+                )
+            ]
+        )
+        record_pc16_durable_acceptance(
+            [_acceptance_record("pre-boundary", start=10, end=11, messages=["m0", "late"])]
+        )
+        current = _attempt("later", messages=["m0", "late", "now"], started_at=900.0, completed_at=901.0)
+        chosen, reason = lookup_pc16_registered_predecessor(current)
+        assert chosen is None
+        assert reason == "compaction_boundary"
+        comparison = build_pc16_comparison(
+            current=current,
+            predecessor=chosen,
+            nearer_rejected_reason=reason,
+        )
+        assert comparison["availability"] == "unavailable"
+        assert comparison["reason"] == "compaction_boundary"
+        assert comparison["predecessor_attempt_id"] is None
+        assert comparison["reason"] != "retention_expired"
+
+        clear_pc16_predecessor_registry()
+        record_pc16_durable_acceptance(
+            [
+                _acceptance_record("anchor", start=10, end=11, messages=["m0"]),
+                _acceptance_record(
+                    "compact-after-stamp",
+                    start=None,
+                    end=None,
+                    messages=["summary"],
+                    compaction=True,
+                ),
+                _acceptance_record("post-a", start=100, end=101, messages=["m0", "a"]),
+                _acceptance_record("post-b", start=200, end=201, messages=["m0", "a", "b"]),
+            ]
+        )
+        post_current = _attempt(
+            "post-current",
+            messages=["m0", "a", "b", "c"],
+            started_at=300.0,
+            completed_at=301.0,
+        )
+        chosen, reason = lookup_pc16_registered_predecessor(post_current)
+        assert reason is None
+        assert chosen is not None
+        assert chosen["attempt_id"] == "post-b"
+        matched = build_pc16_comparison(current=post_current, predecessor=chosen, nearer_rejected_reason=reason)
+        assert matched["availability"] == "available"
+        assert matched["predecessor_attempt_id"] == "post-b"
+        assert matched["reason"] is None
+    finally:
+        clear_pc16_predecessor_registry()
+
+
 def test_truncated_prefix_makes_oldest_retained_followup_unknown():
     clear_pc16_predecessor_registry()
     try:
@@ -734,7 +798,12 @@ def test_truncated_prefix_makes_oldest_retained_followup_unknown():
         assert oldest["_pc16_first_followup"] is None
         assert oldest["_pc16_chain_truncated"] is True
 
-        latest = _attempt("select-newest", messages=["m0", "newest"], started_at=100 + (total * 10), completed_at=101 + (total * 10))
+        latest = _attempt(
+            "select-newest",
+            messages=["m0", "newest"],
+            started_at=100 + (total * 10),
+            completed_at=101 + (total * 10),
+        )
         chosen, reason = lookup_pc16_registered_predecessor(latest)
         assert reason is None
         assert chosen is not None
@@ -796,7 +865,10 @@ def test_registry_key_bound_evicts_oldest_acceptance_not_newest_clock():
         chosen, reason = lookup_pc16_registered_predecessor(evicted)
         assert chosen is None
         assert reason is None
-        assert build_pc16_comparison(current=evicted, predecessor=chosen, nearer_rejected_reason=reason)["reason"] == "missing_baseline"
+        assert (
+            build_pc16_comparison(current=evicted, predecessor=chosen, nearer_rejected_reason=reason)["reason"]
+            == "missing_baseline"
+        )
 
         retained = _attempt(
             "retained-current",
