@@ -462,15 +462,27 @@ def _pc16_retention_report(persist_result: Any) -> dict[str, Any] | None:
     return None
 
 
+def _pc16_sticky_conflict(stored: Any, attempt_id: str) -> bool:
+    """True when this attempt id is already marked conflicted on the retained row."""
+
+    if not isinstance(stored, dict):
+        return False
+    conflicts = stored.get("conflicts")
+    return isinstance(conflicts, dict) and conflicts.get(attempt_id) is True
+
+
 def _pc16_confirmed_attempt_matches(stored: Any, incoming: dict[str, Any]) -> bool:
     """True when the stored attempt body is the incoming attempt body.
 
     This compares the retained object directly. It does not merge an absent
-    attempt into the incoming payload.
+    attempt into the incoming payload. A sticky conflict is not a match:
+    the retained body must not seed a predecessor.
     """
 
     attempt_id = incoming.get("attempt_id")
     if not isinstance(attempt_id, str) or not attempt_id or not isinstance(stored, dict):
+        return False
+    if _pc16_sticky_conflict(stored, attempt_id):
         return False
     retained = _pc16_retained_attempt_body(stored, attempt_id)
     if not isinstance(retained, dict):

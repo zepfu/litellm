@@ -430,7 +430,7 @@ def _assert_cold_conflict_replay_keeps_the_stored_attempt(database: str) -> None
         assert _pc16_records_for_durable_acceptance(
             [first_record],
             {"pc16_retained_evidence": conflicted},
-        ) == [first_record]
+        ) == []
         retained = conflicted[call_id]
         assert retained["attempts"]["attempt-1"]["marker"] == "sealed-body"
         assert retained["conflicts"]["attempt-1"] is True

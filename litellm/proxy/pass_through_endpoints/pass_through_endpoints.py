@@ -7640,6 +7640,10 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _metadata.pop("aawm_openai_final_send_binding", None)
         if resolved_end_user_id:
             _metadata["user_api_key_end_user_id"] = resolved_end_user_id
+        # Caller metadata is merged above and must not replace the principal
+        # this process already authenticated. A copied hash is not that token.
+        _metadata["user_api_key_hash"] = safe_user_api_key_hash
+        _metadata["user_api_key"] = safe_user_api_key_hash
 
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
@@ -7647,8 +7651,10 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         )
 
         kwargs = {
+            "user_api_key_dict": user_api_key_dict,
             "litellm_params": {
                 **litellm_params_in_body,  # type: ignore
+                "user_api_key_dict": user_api_key_dict,
                 "metadata": _metadata,
                 "proxy_server_request": {
                     "url": str(request.url),

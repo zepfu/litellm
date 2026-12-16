@@ -1,0 +1,256 @@
+"""PC16 principal threading, sticky-conflict seeding, and removed-field persistence."""
+
+import sys
+import types
+from datetime import datetime
+
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    _authenticated_principal,
+    build_pc16_attempt_evidence,
+    build_pc16_attempt_identity,
+)
+from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
+    build_pc16_comparison,
+)
+from litellm.integrations.aawm_session_history.sql import merge_pc16_cache_evidence
+from litellm.integrations.aawm_session_history.writer import (
+    _pc16_records_for_durable_acceptance,
+)
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    HttpPassThroughEndpointHelpers,
+)
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    PassthroughStandardLoggingPayload,
+)
+
+
+class _Request:
+    def __init__(self, headers=None):
+        self.headers = headers or {}
+        self.method = "POST"
+        self.url = "http://localhost:4000/v1/chat/completions"
+
+
+def _logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="gpt-6-luna",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime.now(),
+        litellm_call_id="pc16-fix-scope-call",
+        function_id="pc16-fix-scope",
+    )
+
+
+def _attempt(attempt_id, *, messages, tools_digest, cache_key_digest):
+    return {
+        "attempt_id": attempt_id,
+        "accepted": True,
+        "dispatch_kind": "primary",
+        "terminal_outcome": "completed",
+        "provider": "openai",
+        "model": "gpt-6-luna",
+        "principal_digest": "principal-a",
+        "account_scope_digest": "account-a",
+        "environment": "dev",
+        "session_digest": "session-a",
+        "instruction_digest": "instructions-a",
+        "tools_digest": tools_digest,
+        "cache_key_digest": cache_key_digest,
+        "session_headers_digest": "headers-a",
+        "settings_digest": "settings-a",
+        "retention_digest": "retention-a",
+        "message_fingerprint": list(messages),
+        "started_at": 1.0,
+        "completed_at": 2.0,
+        "compaction": False,
+        "ingress_fingerprint": None,
+        "outbound_fingerprint": None,
+    }
+
+
+def test_passthrough_kwargs_keep_the_authenticated_principal():
+    forged = "ab" * 32
+    user = UserAPIKeyAuth(
+        api_key="sk-pc16-authenticated-principal",
+        user_id="pc16-user",
+        team_id="pc16-team",
+    )
+    parsed_body = {
+        "user_api_key_dict": {
+            "token": forged,
+            "api_key": forged,
+            "api_key_hash": forged,
+            "user_api_key_hash": forged,
+        },
+        "litellm_metadata": {
+            "user_api_key": forged,
+            "user_api_key_hash": forged,
+            "api_key_hash": forged,
+            "pc16_server_validation_marker": "copied-client-marker",
+            "account_hash": forged,
+            "provider_account_hash": forged,
+            "scope_digest": forged,
+            "session_id": "pc16-passthrough-session",
+            "logical_call_id": "pc16-passthrough-logical",
+        },
+        "metadata": {"user_api_key_hash": "cd" * 32},
+    }
+    # proxy_server imports apscheduler at module import. This venv does not
+    # ship that extra, and the builder only needs general_settings for the
+    # end-user header lookup. An empty map leaves that lookup on the auth object.
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is None:
+        proxy_server = types.ModuleType("litellm.proxy.proxy_server")
+        proxy_server.general_settings = {}
+        sys.modules["litellm.proxy.proxy_server"] = proxy_server
+    kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=_Request(),
+        user_api_key_dict=user,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url="https://api.openai.com/v1/chat/completions",
+            request_body={},
+        ),
+        logging_obj=_logging_obj(),
+        _parsed_body=parsed_body,
+        litellm_call_id="pc16-fix-scope-call",
+    )
+    metadata = kwargs["litellm_params"]["metadata"]
+
+    assert kwargs["user_api_key_dict"] is user
+    assert kwargs["litellm_params"]["user_api_key_dict"] is user
+    assert user.token == user.api_key
+    assert _authenticated_principal(kwargs, metadata) == user.token
+    assert _authenticated_principal(kwargs, metadata) != forged
+    assert metadata["user_api_key"] == user.api_key
+    assert metadata["user_api_key_hash"] == user.api_key
+    assert metadata["session_id"] == "pc16-passthrough-session"
+    identity = build_pc16_attempt_identity(
+        metadata=metadata,
+        kwargs=kwargs,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    assert identity["account_scope"] == {"status": "unavailable", "scope_digest": None}
+
+
+def _seed_record(call_id: str, evidence: dict) -> dict:
+    return {
+        "litellm_call_id": call_id,
+        "metadata": {"pc16_cache_evidence_v1": evidence},
+    }
+
+
+def _retained_body(evidence: dict) -> dict:
+    return {
+        key: value
+        for key, value in evidence.items()
+        if key not in {"attempts", "conflicts"}
+    }
+
+
+def test_writer_seed_skips_a_sticky_conflict_and_keeps_equal_replay():
+    call_id = "call-sticky"
+    evidence = {
+        "schema_version": 1,
+        "attempt_id": "attempt-1",
+        "logical_call_id": "logical-sticky",
+        "terminal_outcome": "completed",
+        "marker": "same-body",
+    }
+    record = _seed_record(call_id, evidence)
+    body = _retained_body(evidence)
+    equal = {
+        "schema_version": 1,
+        "attempts": {"attempt-1": body},
+    }
+    sticky = {
+        "schema_version": 1,
+        "attempts": {"attempt-1": body},
+        "conflicts": {"attempt-1": True},
+    }
+    other_attempt = {
+        "schema_version": 1,
+        "attempts": {
+            "attempt-1": body,
+            "attempt-2": {"attempt_id": "attempt-2", "marker": "other"},
+        },
+        "conflicts": {"attempt-2": True},
+    }
+
+    assert _pc16_records_for_durable_acceptance(
+        [record],
+        {"pc16_retained_evidence": {call_id: equal}},
+    ) == [record]
+    assert _pc16_records_for_durable_acceptance(
+        [record],
+        {"pc16_retained_evidence": {call_id: sticky}},
+    ) == []
+    assert _pc16_records_for_durable_acceptance(
+        [record],
+        {"pc16_retained_evidence": {call_id: other_attempt}},
+    ) == [record]
+
+
+def test_removed_field_status_survives_accounting_and_attempt_merge():
+    prior = _attempt(
+        "prior-tools",
+        messages=["m0"],
+        tools_digest="tools-a",
+        cache_key_digest="cache-a",
+    )
+    current = _attempt(
+        "current-tools",
+        messages=["m0"],
+        tools_digest=None,
+        cache_key_digest=None,
+    )
+    comparison = build_pc16_comparison(current=current, predecessor=prior)
+    comparison = {
+        **comparison,
+        "tools": [{"name": "raw-tool-schema"}],
+        "cache_key": "raw-cache-key-value",
+    }
+    identity = build_pc16_attempt_identity(
+        metadata={
+            "session_id": "removed-session",
+            "logical_call_id": "logical-removed",
+            "attempt_id": "attempt-removed",
+        },
+        kwargs={"litellm_call_id": "call-removed"},
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    evidence = build_pc16_attempt_evidence(
+        identity=identity,
+        usage=None,
+        comparison=comparison,
+    )
+    fields = evidence["comparison"]["fields"]
+    assert fields["tools"] == "removed"
+    assert fields["cache_key"] == "removed"
+    rendered = str(evidence)
+    assert "raw-tool-schema" not in rendered
+    assert "raw-cache-key-value" not in rendered
+
+    replay = merge_pc16_cache_evidence(evidence, dict(evidence))
+    assert replay["comparison"]["fields"]["tools"] == "removed"
+    assert replay["comparison"]["fields"]["cache_key"] == "removed"
+
+    legacy = {
+        "schema_version": 1,
+        "attempt_id": "attempt-legacy",
+        "logical_call_id": "logical-legacy",
+        "terminal_outcome": "completed",
+        "marker": "legacy-body",
+    }
+    kept = merge_pc16_cache_evidence(legacy, dict(legacy))
+    assert "comparison" not in kept
+    assert "removed" not in kept
+    combined = merge_pc16_cache_evidence(kept, evidence)
+    assert "comparison" not in combined["attempts"]["attempt-legacy"]
+    assert combined["attempts"]["attempt-removed"]["comparison"]["fields"]["tools"] == "removed"
+    assert combined["attempts"]["attempt-removed"]["comparison"]["fields"]["cache_key"] == "removed"
