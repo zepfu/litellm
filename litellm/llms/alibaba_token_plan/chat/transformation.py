@@ -61,6 +61,7 @@ ALIBABA_TOKEN_PLAN_MODEL_IDS = frozenset(
         "qwen3.7-max",
         "qwen3.8-flash",
         "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1214",
         "deepseek-v4-pro",
         "glm-5.3",
     }

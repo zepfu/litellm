@@ -863,12 +863,12 @@
                     },
                     "rates": {
                         "input_usd_per_million_tokens": 0.3,
-                        "implicit_cache_read_usd_per_million_tokens": 0.03,
+                        "implicit_cache_read_usd_per_million_tokens": 0.006,
                         "output_usd_per_million_tokens": 1.2
                     },
                     "cache_mode": "provider_cache_read",
                     "equivalence_status": "direct_reference",
-                    "equivalence_evidence": "Alibaba DeepSeek V4.1 Flash Singapore International base Model Studio direct list-rate reference: input is $0.30/1M, implicit cache read is $0.03/1M, and output is $1.20/1M. Off-peak PAYG discounts are excluded. Not Token Plan subscription invoice pricing.",
+                    "equivalence_evidence": "Alibaba DeepSeek V4.1 Flash Singapore International standard Model Studio direct list-rate reference: input is $0.30/1M, implicit cache read is $0.006/1M, and output is $1.20/1M. The context-cache page sets this fixed peak cached-input price for deepseek-v4.1-flash and deepseek-v4.1-flash-1214 in all regions. Off-peak PAYG discounts are excluded. Not Token Plan subscription invoice pricing.",
                     "source": {
                         "kind": "official_provider_direct_list_rate_catalog",
                         "label": "Alibaba Cloud Model Studio Singapore International direct list rates",
@@ -876,8 +876,102 @@
                             "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
                             "https://www.alibabacloud.com/help/en/model-studio/context-cache"
                         ],
-                        "version": "2026-11-04",
-                        "verified_on": "2026-11-04"
+                        "version": "2026-12-16",
+                        "verified_on": "2026-12-16"
+                    }
+                },
+                "reasoning_effort_wire": {
+                    "policy": "map_reasoning_effort",
+                    "wire_field": "reasoning_effort",
+                    "native_values": [
+                        "low",
+                        "high",
+                        "max"
+                    ],
+                    "value_map": {
+                        "minimal": "low",
+                        "low": "low",
+                        "medium": "high",
+                        "high": "high",
+                        "xhigh": "high",
+                        "ultra": "max",
+                        "max": "max"
+                    },
+                    "source": "https://docs.qwencloud.com/api-reference/chat/openai-chat"
+                }
+            }
+        },
+        "namespace_tool_function_adapters": {
+            "collaboration": [
+                "followup_task",
+                "interrupt_agent",
+                "list_agents",
+                "send_message",
+                "spawn_agent",
+                "wait_agent"
+            ]
+        },
+        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "unsupported_hosted_tools": [
+            "custom",
+            "image_generation",
+            "namespace",
+            "tool_search",
+            "web_search"
+        ],
+        "unsupported_input_item_types": [
+            "custom_tool_call",
+            "custom_tool_call_output"
+        ],
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_low_reasoning_effort": true,
+        "supports_high_reasoning_effort": true,
+        "supports_xhigh_reasoning_effort": false,
+        "supports_max_reasoning_effort": true,
+        "default_reasoning_effort": "high"
+    },
+    "alibaba_token_plan/deepseek-v4.1-flash-1214": {
+        "comment": "Alibaba Token Plan subscription route; per-request invoice cost is not exposed as public per-token pricing.",
+        "custom_tool_function_adapters": [
+            "apply_patch"
+        ],
+        "litellm_provider": "alibaba_token_plan",
+        "mode": "chat",
+        "provider_specific_entry": {
+            "alibaba_token_plan": {
+                "aawm_reference_pricing": {
+                    "schema_version": 1,
+                    "status": "priced",
+                    "kind": "provider_catalog_reference_tariff",
+                    "billing_mode": "alibaba_token_plan_subscription",
+                    "actual_invoice_cost_known": false,
+                    "currency": "USD",
+                    "basis": {
+                        "provider": "alibaba_token_plan",
+                        "model": "alibaba_token_plan/deepseek-v4.1-flash-1214"
+                    },
+                    "rates": {
+                        "input_usd_per_million_tokens": 0.3,
+                        "implicit_cache_read_usd_per_million_tokens": 0.006,
+                        "output_usd_per_million_tokens": 1.2
+                    },
+                    "cache_mode": "provider_cache_read",
+                    "equivalence_status": "direct_reference",
+                    "equivalence_evidence": "Alibaba DeepSeek V4.1 Flash Singapore International standard Model Studio direct list-rate reference: input is $0.30/1M, implicit cache read is $0.006/1M, and output is $1.20/1M. The context-cache page sets this fixed peak cached-input price for deepseek-v4.1-flash and deepseek-v4.1-flash-1214 in all regions. Off-peak PAYG discounts are excluded. Not Token Plan subscription invoice pricing.",
+                    "source": {
+                        "kind": "official_provider_direct_list_rate_catalog",
+                        "label": "Alibaba Cloud Model Studio Singapore International direct list rates",
+                        "urls": [
+                            "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+                            "https://www.alibabacloud.com/help/en/model-studio/context-cache"
+                        ],
+                        "version": "2026-12-16",
+                        "verified_on": "2026-12-16"
                     }
                 },
                 "reasoning_effort_wire": {

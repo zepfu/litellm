@@ -416,19 +416,26 @@ def test_should_price_alibaba_qwen38_cache_kinds_and_writes(catalog):
     assert unknown_kind["reference_cost_unpriced_reason"] == "cache_read_kind_unknown"
 
 
-def test_should_price_alibaba_implicit_cache_reference_without_cache_kind(catalog):
+@pytest.mark.parametrize(
+    "model",
+    ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1214"),
+)
+def test_should_price_alibaba_implicit_cache_reference_without_cache_kind(
+    catalog, model
+):
     result = aawm_agent_identity.resolve_aawm_reference_pricing(
         provider="alibaba_token_plan",
-        model="deepseek-v4.1-flash",
+        model=model,
         prompt_tokens=1_000,
         completion_tokens=200,
         usage_obj={"cache_read_input_tokens": 100},
     )
 
     assert result is not None
+    assert result["reference_cost_model"] == f"alibaba_token_plan/{model}"
     assert result["reference_cost_status"] == "priced"
     assert result["reference_cost_total_usd"] == pytest.approx(
-        (900 * 0.30 + 100 * 0.03 + 200 * 1.20) / 1_000_000
+        (900 * 0.30 + 100 * 0.006 + 200 * 1.20) / 1_000_000
     )
     assert result["reference_cost_cache_read_kind"] is None
 

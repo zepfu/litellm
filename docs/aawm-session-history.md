@@ -1168,7 +1168,9 @@ uses `$2.50/$0.25/$0.25/$3.125/$7.50`, and Qwen 3.8 Flash uses
 `$0.15/$0.016/$0.016/$0.20/$0.47`. The retained Qwen 3.6 Flash schedule uses
 `$0.25/$0.025/$0.025/$0.3125/$1.50` through 256K whole-request input tokens
 and `$1/$0.10/$0.10/$1.25/$4` through 1M; output tokens do not select its tier.
-DeepSeek V4.1 Flash uses `$0.30/$0.03/$1.20`, GLM 5.2 and 5.3 use
+DeepSeek V4.1 Flash and `deepseek-v4.1-flash-1214` use
+`$0.30/$0.006/$1.20`. The 2026-12-16 context-cache page sets that fixed
+standard cached-input price for both IDs in all regions. GLM 5.2 and 5.3 use
 `$1.40/$0.28/$4.40`, and DeepSeek V4 Pro uses `$2.40/$0.20/$4.80`, each in
 input, implicit-cache-read, and output order. The dated
 `deepseek-v4-pro-0813` tariff is not assigned to the current alias. These
@@ -1191,11 +1193,10 @@ does not claim Token Plan invoice cost. The 1-hour creation rate is retained as
 reference metadata; the shared reference-cost contract prices only the 5-minute
 creation rate.
 
-The configured Alibaba Flash route is `deepseek-v4.1-flash`. No retained
-evidence establishes that `deepseek-v4.1-flash-1017` is exactly equivalent,
-entitled under Token Plan, or separately reference-priced. That identifier
-remains absent from the provider metadata and catalog; the current Flash
-reference tariff is not assigned to it.
+The stable Alibaba Flash route is `deepseek-v4.1-flash`.
+`deepseek-v4.1-flash-1214` is a separate direct model with the same standard
+reference tariff. `deepseek-v4.1-flash-1017` is not qualified or configured.
+It remains absent from the provider metadata and catalog.
 
 Managed Kimi Code uses the same non-invoice semantics. Callback observers may
 persist its provenance metadata, but they do not turn its reference total into
