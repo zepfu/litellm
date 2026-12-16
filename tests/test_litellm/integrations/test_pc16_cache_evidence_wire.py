@@ -1091,3 +1091,170 @@ def test_scope_switch_is_not_bridged(monkeypatch: pytest.MonkeyPatch):
     assert returned["comparison"]["append_only"] is None
     assert returned["comparison"]["predecessor_attempt_id"] is None
     assert returned["comparison"]["predecessor_attempt_id"] != original["attempt_id"]
+
+
+_REGISTRY_MARKERS = frozenset(
+    {
+        "_pc16_overlap",
+        "_pc16_first_followup",
+        "_pc16_session_relation",
+        "_pc16_session_gap",
+        "_pc16_seq",
+        "_pc16_sort_stamp",
+        "_pc16_chain_truncated",
+    }
+)
+
+
+def _evidence_marker_paths(value):
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in _REGISTRY_MARKERS:
+                found.append(key)
+            found.extend(_evidence_marker_paths(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_evidence_marker_paths(item))
+    return found
+
+
+def _prefix_body(length):
+    texts = ["m0" if index == 0 else f"m{index}" for index in range(length)]
+    return _body([_message(text) for text in texts])
+
+
+def test_stored_attempt_drops_registry_markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.aawm_session_history import pc16_cache_comparison
+
+    chain_bound = pc16_cache_comparison._PREDECESSOR_CHAIN_BOUND
+    total = chain_bound + 2
+    session = "pc16-marker-session"
+    for index in range(total):
+        start = 1_000 + (index * 10)
+        metadata, _evidence = _attach(
+            f"seed-{index}",
+            session=session,
+            body=_prefix_body(index + 1),
+            start_time=start,
+            end_time=start + 5,
+        )
+        _accept(metadata, start_time=start, end_time=start + 5)
+
+    assert len(pc16_cache_comparison._PREDECESSOR_REGISTRY) == 1
+    chain = next(iter(pc16_cache_comparison._PREDECESSOR_REGISTRY.values()))
+    assert len(chain) == chain_bound
+    assert all(item.get("_pc16_chain_truncated") is True for item in chain)
+    oldest_index = total - chain_bound
+    assert any(item.get("attempt_id") == f"seed-{oldest_index}" for item in chain)
+
+    real_bound = pc16_cache_comparison.bound_pc16_request
+
+    def _marked_bound(parts):
+        bounded = real_bound(parts)
+        bounded["_pc16_chain_truncated"] = True
+        bounded["_pc16_sort_stamp"] = 42.0
+        bounded["_pc16_seq"] = 9
+        return bounded
+
+    monkeypatch.setattr(pc16_cache_comparison, "bound_pc16_request", _marked_bound)
+    oldest_start = 1_000 + (oldest_index * 10)
+    _oldest_metadata, oldest = _attach(
+        "select-oldest",
+        session=session,
+        body=_prefix_body(oldest_index + 2),
+        start_time=oldest_start + 6,
+        end_time=oldest_start + 7,
+    )
+    assert oldest["comparison"]["predecessor_attempt_id"] == f"seed-{oldest_index}"
+    assert oldest["comparison"]["append_only"] is True
+    assert oldest["classification"]["phase"] == "warm"
+    assert oldest["classification"]["first_followup"] is None
+    assert _evidence_marker_paths(oldest) == []
+    assert all(item.get("_pc16_chain_truncated") is True for item in chain)
+
+    newest_start = 1_000 + ((total - 1) * 10)
+    _latest_metadata, latest = _attach(
+        "select-newest",
+        session=session,
+        body=_prefix_body(total + 1),
+        start_time=newest_start + 6,
+        end_time=newest_start + 7,
+    )
+    assert latest["comparison"]["predecessor_attempt_id"] == f"seed-{total - 1}"
+    assert latest["comparison"]["append_only"] is True
+    assert latest["classification"]["phase"] == "warm"
+    assert latest["classification"]["first_followup"] is False
+    assert _evidence_marker_paths(latest) == []
+
+
+def test_unstamped_compaction_stamp_stays_in_registry_not_evidence() -> None:
+    from litellm.integrations.aawm_session_history import pc16_cache_comparison
+
+    session = "pc16-stamp-session"
+    first_metadata, first = _attach(
+        "stamped-1",
+        session=session,
+        body=_prefix_body(1),
+        start_time=10,
+        end_time=11,
+    )
+    _accept(first_metadata, start_time=10, end_time=11)
+    second_metadata, _second = _attach(
+        "stamped-2",
+        session=session,
+        body=_prefix_body(2),
+        start_time=20,
+        end_time=21,
+    )
+    _accept(second_metadata, start_time=20, end_time=21)
+    compact_metadata, compact = _attach(
+        "compact-unstamped",
+        session=session,
+        compaction=True,
+        body=_body([_message("summary")]),
+    )
+    assert compact["bounded_attempt"]["started_at"] is None
+    assert compact["bounded_attempt"]["completed_at"] is None
+    assert _evidence_marker_paths(compact) == []
+    record_pc16_durable_acceptance([{"metadata": compact_metadata}])
+
+    assert len(pc16_cache_comparison._PREDECESSOR_REGISTRY) == 1
+    chain = next(iter(pc16_cache_comparison._PREDECESSOR_REGISTRY.values()))
+    stored = next(item for item in chain if item.get("attempt_id") == "compact-unstamped")
+    assert stored.get("_pc16_sort_stamp") == 20.0
+    assert first["attempt_id"] == "stamped-1"
+
+    _blocked_metadata, blocked = _attach(
+        "at-frontier",
+        session=session,
+        body=_prefix_body(3),
+        start_time=30,
+        end_time=31,
+    )
+    assert blocked["comparison"]["reason"] == "compaction_boundary"
+    assert blocked["comparison"]["predecessor_attempt_id"] is None
+    assert _evidence_marker_paths(blocked) == []
+
+    later_metadata, later = _attach(
+        "after-stamped",
+        session=session,
+        body=_prefix_body(3),
+        start_time=30,
+        end_time=31,
+    )
+    _accept(later_metadata, start_time=30, end_time=31)
+    _follow_metadata, follow = _attach(
+        "after-later",
+        session=session,
+        body=_prefix_body(4),
+        start_time=40,
+        end_time=41,
+    )
+    assert follow["comparison"]["reason"] is None
+    assert follow["comparison"]["predecessor_attempt_id"] == later["attempt_id"]
+    assert follow["comparison"]["append_only"] is True
+    assert follow["classification"]["phase"] == "warm"
+    assert follow["classification"]["first_followup"] is True
+    assert _evidence_marker_paths(follow) == []
+    assert stored.get("_pc16_sort_stamp") == 20.0
