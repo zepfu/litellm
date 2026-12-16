@@ -3,7 +3,9 @@
 `build_pc16_classification` assigns workload and phase for
 `metadata.pc16_cache_evidence_v1`. It does not write the database.
 Prompt text, one-off id lists, and UUID shape are not inputs. Alias
-and model text are not inputs.
+and model text are not inputs. An unlabeled request is workload
+`unknown`, source `absent`. `attempt_id` and `terminal_outcome` do
+not make it ordinary.
 
 `classify_pc16_historical` is pure and does not write. An explicit
 workload label plus a reason is kept. With no authoritative workload
@@ -32,7 +34,8 @@ stays present and is not a conflict.
 
 Any other value, including `0`, or a missing header sets
 `validation_marker` to `absent`. That request is an unmodified client
-and is not validation.
+and is not validation. A missing or other header does not select
+`ordinary`.
 
 ## Workload
 
@@ -55,19 +58,22 @@ Resolution order:
    except a trusted launch of `validation`, which stays
    `trusted_launch`.
 4. Otherwise `launch_workload` in the enum, except `unknown`, is
-   source `trusted_launch` with null confidence.
-5. Otherwise exactly one of `is_subagent`, `is_auto_review`,
-   `is_memory`, or `is_synthetic` is that workload from ingress.
-   More than one is `unknown`, source `absent`, reason `ambiguous`.
+   source `trusted_launch` with null confidence. `ordinary` is
+   ordinary only from this trusted launch or from `is_ordinary`.
+5. Otherwise exactly one of `is_ordinary`, `is_subagent`,
+   `is_auto_review`, `is_memory`, or `is_synthetic` is that
+   workload from ingress. More than one is `unknown`, source
+   `absent`, reason `ambiguous`. `is_memory` covers memory and
+   consolidation. Consolidation is not its own workload.
 6. Otherwise an `inferred` mapping with workload, reason, and
    confidence `high` or `low` is source `inferred`. The reason and
    confidence are kept. A partial inference is not evidence.
-7. Otherwise a real generation, meaning both `attempt_id` and
-   `terminal_outcome` are present and the call is not a side
-   channel, is `ordinary` from ingress.
-8. Otherwise workload is `unknown` and source is `absent`.
+7. Otherwise workload is `unknown` and source is `absent`.
+   `attempt_id`, `terminal_outcome`, prompt text, UUID shape, and
+   id lists do not select `ordinary`.
 
-Compaction does not change workload.
+Compaction is phase `compaction`. It is not a workload and does not
+change workload.
 
 ## Phase and session relation
 
@@ -118,8 +124,9 @@ Session relation, independent of the phase winner:
 
 `logical_request_id` and `attempt_id` are both kept. They may
 differ and are not collapsed into one id. `dispatch_kind` and
-`terminal_outcome` are echoed when provided, including failed,
-cancelled, and unsent.
+`terminal_outcome` are echoed when provided. Terminal outcomes
+`overlap`, `failed`, `cancelled`, and `unsent` stay distinct and
+are not collapsed into each other or into phase.
 
 `resolved_provider` is the upstream provider string. When that
 value indicates xAI or Grok, including Codex-on-grok-build, the
