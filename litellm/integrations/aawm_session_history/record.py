@@ -1610,6 +1610,18 @@ def _build_session_history_record(  # noqa: PLR0915
         kwargs=kwargs,
         allow_runtime=allow_runtime_identity,
     )
+    trace_id = _extract_trace_id(kwargs)
+    compact_summary_state = _classify_compact_summary_state(
+        metadata=metadata,
+        request_body=request_body,
+        output_payload=result,
+        session_id=session_id,
+        litellm_call_id=kwargs.get("litellm_call_id"),
+        trace_id=trace_id,
+    )
+    # The classifier reads this flag. Computing it after evidence attachment
+    # left compaction out of the stored phase.
+    metadata["is_compact_summary"] = compact_summary_state.get("is_compact_summary") is True
     attach_pc16_generation_evidence(
         metadata=metadata,
         kwargs=kwargs,
@@ -1621,15 +1633,6 @@ def _build_session_history_record(  # noqa: PLR0915
         environment=runtime_identity.get("litellm_environment"),
         deployed_revision=runtime_identity.get("litellm_fork_version")
         or runtime_identity.get("litellm_version"),
-    )
-    trace_id = _extract_trace_id(kwargs)
-    compact_summary_state = _classify_compact_summary_state(
-        metadata=metadata,
-        request_body=request_body,
-        output_payload=result,
-        session_id=session_id,
-        litellm_call_id=kwargs.get("litellm_call_id"),
-        trace_id=trace_id,
     )
     tool_definition_snapshot = _tool_definition_snapshot_from_metadata(metadata)
 

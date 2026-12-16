@@ -609,8 +609,12 @@ def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None
     cancelled = attempts["logical-multi:fallback:2"]
     assert failed["dispatch_kind"] == "retry"
     assert failed["terminal_outcome"] == "failed"
+    assert failed["logical_call_id"] == "logical-multi"
     assert cancelled["dispatch_kind"] == "fallback"
     assert cancelled["terminal_outcome"] == "cancelled"
+    assert cancelled["logical_call_id"] == failed["logical_call_id"]
+    assert evidence["logical_call_id"] == failed["logical_call_id"]
+    assert len({failed["attempt_id"], cancelled["attempt_id"], evidence["attempt_id"]}) == 3
     assert attempts[evidence["attempt_id"]]["terminal_outcome"] == "completed"
     assert len(attempts) == 3
 
@@ -689,3 +693,130 @@ def test_failure_handler_keeps_a_cancelled_attempt(monkeypatch: pytest.MonkeyPat
     assert evidence["terminal_outcome"] == "cancelled"
     assert evidence["attempt_id"] == "call-cancelled"
     assert record["provider_error_observations"][0]["error_class"] == "cancelled"
+
+
+def _pc16_record_kwargs(call_id, *, body, session="pc16-compaction-session", provider="openai", model="gpt-6-luna"):
+    from types import SimpleNamespace
+
+    metadata = {
+        "session_id": session,
+        "logical_call_id": call_id,
+        "provider_account_hash": "ab" * 32,
+        "litellm_environment": "alpha",
+        "client_name": "codex-tui",
+        "passthrough_route_family": "codex_responses",
+        "user_api_key_request_route": "/openai_passthrough/responses",
+    }
+    return {
+        "litellm_call_id": call_id,
+        "custom_llm_provider": provider,
+        "call_type": "responses",
+        "model": model,
+        "start_time": 10,
+        "end_time": 20,
+        "user_api_key_dict": SimpleNamespace(api_key_hash="principal-compaction"),
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+        "passthrough_logging_payload": {"request_body": body},
+        "additional_args": {"complete_input_dict": body},
+    }
+
+
+def test_native_compaction_reaches_the_stored_phase_before_the_next_send() -> None:
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+    from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
+        clear_pc16_predecessor_registry,
+        record_pc16_durable_acceptance,
+    )
+
+    clear_pc16_predecessor_registry()
+    compact_body = {
+        "model": "gpt-6-luna",
+        "messages": [
+            {"role": "user", "content": "You are performing a context checkpoint compaction."},
+        ],
+        "tools": [{"name": "bash", "description": "secret-tool"}],
+    }
+    compact_record = _build_session_history_record(
+        kwargs=_pc16_record_kwargs("compact-send", body=compact_body),
+        result={"id": "resp-compact", "model": "gpt-6-luna", "usage": {"prompt_tokens": 4, "completion_tokens": 1}},
+        start_time=10,
+        end_time=20,
+    )
+    assert compact_record is not None
+    compact_evidence = compact_record["metadata"]["pc16_cache_evidence_v1"]
+    assert compact_record["is_compact_summary"] is True
+    assert compact_evidence["classification"]["phase"] == "compaction"
+    assert compact_evidence["classification"]["workload"] != "compaction"
+    assert compact_evidence["classification"]["first_followup"] is None
+    record_pc16_durable_acceptance([compact_record])
+
+    follow_body = {
+        "model": "gpt-6-luna",
+        "messages": [
+            {"role": "user", "content": "continue after the summary"},
+        ],
+        "tools": [{"name": "bash", "description": "secret-tool"}],
+    }
+    follow_kwargs = _pc16_record_kwargs("post-compact", body=follow_body)
+    follow_kwargs["start_time"] = 30
+    follow_kwargs["end_time"] = 40
+    follow_record = _build_session_history_record(
+        kwargs=follow_kwargs,
+        result={"id": "resp-post", "model": "gpt-6-luna", "usage": {"prompt_tokens": 6, "completion_tokens": 1}},
+        start_time=30,
+        end_time=40,
+    )
+    assert follow_record is not None
+    follow_evidence = follow_record["metadata"]["pc16_cache_evidence_v1"]
+    assert follow_record["is_compact_summary"] is False
+    assert follow_evidence["classification"]["phase"] == "post_compaction"
+    assert follow_evidence["classification"]["workload"] != "compaction"
+    assert follow_evidence["classification"]["first_followup"] is False
+    clear_pc16_predecessor_registry()
+
+
+def test_stored_evidence_distinguishes_first_and_later_warm_followups() -> None:
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+    from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
+        clear_pc16_predecessor_registry,
+        record_pc16_durable_acceptance,
+    )
+
+    clear_pc16_predecessor_registry()
+
+    def _body(texts):
+        return {
+            "model": "gpt-6-luna",
+            "messages": [{"role": "user", "content": text} for text in texts],
+            "tools": [{"name": "bash", "description": "secret-tool"}],
+        }
+
+    def _send(call_id, texts, start, end):
+        kwargs = _pc16_record_kwargs(call_id, body=_body(texts), session="pc16-followup-session")
+        kwargs["start_time"] = start
+        kwargs["end_time"] = end
+        kwargs["litellm_params"]["metadata"]["workload_type"] = "agent_memory"
+        record = _build_session_history_record(
+            kwargs=kwargs,
+            result={"id": call_id, "model": "gpt-6-luna", "usage": {"prompt_tokens": 3, "completion_tokens": 1}},
+            start_time=start,
+            end_time=end,
+        )
+        assert record is not None
+        return record
+
+    first = _send("follow-1", ["m0"], 10, 20)
+    assert first["metadata"]["pc16_cache_evidence_v1"]["classification"]["workload"] == "memory"
+    assert first["metadata"]["pc16_cache_evidence_v1"]["classification"]["workload_source"] == "trusted_launch"
+    record_pc16_durable_acceptance([first])
+    second = _send("follow-2", ["m0", "m1"], 30, 40)
+    stored = second["metadata"]["pc16_cache_evidence_v1"]
+    assert stored["classification"]["phase"] == "warm"
+    assert stored["classification"]["first_followup"] is True
+    assert stored["classification"]["workload"] == "memory"
+    record_pc16_durable_acceptance([second])
+    third = _send("follow-3", ["m0", "m1", "m2"], 50, 60)
+    assert third["metadata"]["pc16_cache_evidence_v1"]["classification"]["phase"] == "warm"
+    assert third["metadata"]["pc16_cache_evidence_v1"]["classification"]["first_followup"] is False
+    clear_pc16_predecessor_registry()

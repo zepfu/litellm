@@ -19,6 +19,12 @@ Cache-nightly sends request header `x-aawm-cache-validation` with
 value exactly `1` (the integer 1 or the string `1`). Header matching
 is case-insensitive. The raw header is not stored.
 
+Cohere, OpenCode, and Grok-native replace the outbound header map.
+Before that replacement, a verified ingress header is copied onto
+server metadata as `pc16_server_validation_marker` = `present`.
+Classification reads that server flag after the header map is empty.
+The outbound body and a caller metadata field are not sources.
+
 Value `1` sets `validation_marker` to `present`. When that marker
 decides the workload, the workload is `validation`, source
 `ingress`, reason `validation_marker`, and confidence null. It
@@ -40,7 +46,10 @@ and is not validation. A missing or other header does not select
 ## Workload
 
 `workload` is `ordinary`, `subagent`, `auto_review`, `memory`,
-`validation`, `synthetic`, or `unknown`.
+`validation`, `synthetic`, or `unknown`. `workload_type`
+`agent_memory` is workload `memory`, source `trusted_launch`.
+An ingress `is_memory` flag without that launch is the same
+workload from source `ingress`.
 
 `workload_source` is `trusted_launch`, `ingress`, `inferred`, or
 `absent`. `workload_confidence` is `high` or `low` for `inferred`
@@ -110,15 +119,29 @@ the first warm follow-up. False is a later warm follow-up. A
 non-boolean argument is null. Other phases do not copy that flag,
 except post-compaction, which is false.
 
-Session relation, independent of the phase winner:
+Session relation is not read from `comparison.reason`.
+`missing_baseline` is not proof of the same session.
+`scope_mismatch` is not proof of a different session. The shipped
+wire derives it from the trusted principal, session digest, and
+durable predecessor:
 
-- `scope_changed`: `scope_change`, and the phase rule above makes
-  the phase `cold` unless an earlier phase rule already matched.
-- Otherwise `same_session` false: `new_session` and phase `cold`
-  on the same terms.
-- Otherwise a same-session gap over 600 seconds: `idle_gap` and
-  phase `cold` on the same terms.
+- No durable prior attempt for that principal and session digest:
+  `new_session`.
+- Same principal, session digest, provider, model, and account,
+  with `gap_seconds` strictly greater than 600: `idle_gap`.
+  600 seconds is only the comparison convention, not a provider TTL.
+- Same principal and session digest, but provider, model, or
+  account digest differs from the durable predecessor:
+  `scope_change`. A later return to the old provider does not use
+  the pre-switch attempt as predecessor.
+- Session digest or principal missing, or nothing that
+  distinguishes a first attempt from the same session: `unknown`.
 - Otherwise: `same_session`.
+
+`scope_change`, `new_session`, and `idle_gap` still make phase
+`cold` unless an earlier phase rule already matched. Compaction
+stays a phase, not a workload, and the stored evidence object keeps
+the phase enum.
 
 ## Attempt identity and provider
 

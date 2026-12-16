@@ -30,6 +30,7 @@ _WORKLOADS = frozenset(
 )
 _TRUSTED_SPECIAL_WORKLOADS = frozenset({"subagent", "auto_review", "memory", "synthetic"})
 _SOURCES = frozenset({"trusted_launch", "ingress", "inferred", "absent"})
+_SESSION_RELATIONS = frozenset({"new_session", "idle_gap", "scope_change", "same_session", "unknown"})
 _CONFIDENCE = frozenset({"high", "low"})
 _INGRESS_FLAGS = (
     ("is_ordinary", "ordinary"),
@@ -67,6 +68,7 @@ def build_pc16_classification(
     model: str | None = None,
     alias: str | None = None,
     inferred: dict | None = None,
+    session_relation: str | None = None,
 ) -> dict:
     """Classify one request. Does not persist the raw validation header."""
     marker_present = _validation_marker_present(headers)
@@ -109,10 +111,14 @@ def build_pc16_classification(
             has_predecessor=has_predecessor,
             first_followup=first_followup,
         ),
-        "session_relation": _classify_session_relation(
-            scope_changed=scope_changed,
-            same_session=same_session,
-            gap_seconds=gap_seconds,
+        "session_relation": (
+            session_relation
+            if session_relation in _SESSION_RELATIONS
+            else _classify_session_relation(
+                scope_changed=scope_changed,
+                same_session=same_session,
+                gap_seconds=gap_seconds,
+            )
         ),
         "validation_marker": "present" if marker_present else "absent",
         "timing_only_side_channel": bool(is_side_channel),

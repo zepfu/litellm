@@ -538,6 +538,238 @@ def test_fingerprint_over_the_bound_is_unavailable_on_the_wire():
     assert "pc16-cache-key" not in rendered
 
 
+def test_session_relation_follows_durable_evidence_not_comparison_reason():
+    first_metadata, first = _attach(
+        "relation-first",
+        session="relation-session",
+        body=_body([_message("m0")]),
+        start_time=90,
+        end_time=100,
+    )
+    assert first["comparison"]["reason"] == "missing_baseline"
+    assert first["classification"]["session_relation"] == "new_session"
+    assert first["classification"]["phase"] == "cold"
+    _accept(first_metadata, start_time=90, end_time=100)
+
+    second_metadata, second = _attach(
+        "relation-second",
+        session="relation-session",
+        body=_body([_message("m0"), _message("m1")]),
+        start_time=110,
+        end_time=120,
+    )
+    assert second["classification"]["session_relation"] == "same_session"
+    assert second["classification"]["phase"] == "warm"
+    assert second["classification"]["first_followup"] is True
+    assert second_metadata["pc16_cache_evidence_v1"]["classification"]["first_followup"] is True
+    _accept(second_metadata, start_time=110, end_time=120)
+
+    _third_metadata, third = _attach(
+        "relation-third",
+        session="relation-session",
+        body=_body([_message("m0"), _message("m1"), _message("m2")]),
+        start_time=130,
+        end_time=140,
+    )
+    assert third["classification"]["session_relation"] == "same_session"
+    assert third["classification"]["phase"] == "warm"
+    assert third["classification"]["first_followup"] is False
+
+    boundary_metadata, _boundary = _attach(
+        "relation-boundary",
+        session="gap-session",
+        body=_body([_message("gap")]),
+        start_time=1_090,
+        end_time=1_100,
+    )
+    _accept(boundary_metadata, start_time=1_090, end_time=1_100)
+    _exact_metadata, exact = _attach(
+        "relation-exact-600",
+        session="gap-session",
+        body=_body([_message("gap"), _message("still")]),
+        start_time=1_690,
+        end_time=1_700,
+    )
+    assert exact["classification"]["session_relation"] == "same_session"
+    assert exact["classification"]["ten_minute_convention_seconds"] == 600
+    _idle_metadata, idle = _attach(
+        "relation-idle",
+        session="gap-session",
+        body=_body([_message("gap"), _message("later")]),
+        start_time=1_691,
+        end_time=1_701,
+    )
+    assert idle["classification"]["session_relation"] == "idle_gap"
+    assert idle["classification"]["phase"] == "cold"
+    assert idle["classification"]["ten_minute_convention_seconds"] == 600
+
+    original_metadata, original = _attach(
+        "scope-original",
+        session="scope-session",
+        provider="openai",
+        model="gpt-6-luna",
+        body=_body([_message("scope")]),
+        start_time=10,
+        end_time=20,
+    )
+    _accept(original_metadata, start_time=10, end_time=20)
+    switched_metadata, switched = _attach(
+        "scope-switched",
+        session="scope-session",
+        provider="anthropic",
+        model="claude-sonnet",
+        body=_body([_message("scope"), _message("other-provider")]),
+        start_time=30,
+        end_time=40,
+    )
+    assert switched["comparison"]["reason"] == "scope_mismatch"
+    assert switched["classification"]["session_relation"] == "scope_change"
+    assert switched["comparison"]["predecessor_attempt_id"] is None
+    assert switched["classification"]["phase"] == "cold"
+    _accept(switched_metadata, start_time=30, end_time=40)
+    _returned_metadata, returned = _attach(
+        "scope-returned",
+        session="scope-session",
+        provider="openai",
+        model="gpt-6-luna",
+        body=_body([_message("scope"), _message("back")]),
+        start_time=50,
+        end_time=60,
+    )
+    assert returned["classification"]["session_relation"] == "scope_change"
+    assert returned["comparison"]["predecessor_attempt_id"] is None
+    assert returned["comparison"]["predecessor_attempt_id"] != original["attempt_id"]
+
+    _missing_session_metadata, missing_session = _attach(
+        "relation-no-session",
+        session="",
+        body=_body([_message("m0")]),
+        start_time=10,
+        end_time=20,
+    )
+    assert missing_session["classification"]["session_relation"] == "unknown"
+    assert missing_session["classification"]["session_relation"] != "scope_change"
+    _missing_principal_metadata, missing_principal = _attach(
+        "relation-no-principal",
+        principal=None,
+        body=_body([_message("m0")]),
+        start_time=10,
+        end_time=20,
+    )
+    assert missing_principal["classification"]["session_relation"] == "unknown"
+    assert missing_principal["classification"]["session_relation"] != "same_session"
+
+
+def test_alias_paths_keep_the_server_validation_marker(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        PC16_SERVER_VALIDATION_MARKER,
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_candidate_calls,
+    )
+
+    monkeypatch.setattr(
+        codex_candidate_calls,
+        "_get_proxy_shared_aiohttp_session",
+        lambda: None,
+        raising=False,
+    )
+    request = SimpleNamespace(
+        headers={"X-AAWM-Cache-Validation": "1", "Authorization": "Bearer secret"},
+    )
+    cohere_metadata: dict = {
+        "validation_marker": "present",
+        "x-aawm-cache-validation": "1",
+    }
+    cohere_proxy = codex_candidate_calls._cohere_proxy_server_request(
+        request=request,
+        prepared_request_body={"model": "command-a", "x-aawm-cache-validation": "1"},
+        litellm_metadata=cohere_metadata,
+    )
+    assert cohere_proxy["headers"] == {}
+    assert cohere_metadata[PC16_SERVER_VALIDATION_MARKER] == "present"
+    assert "validation_marker" not in cohere_metadata
+    assert "x-aawm-cache-validation" not in cohere_metadata
+
+    opencode_metadata: dict = {"validation_marker": "caller"}
+    opencode_kwargs = codex_candidate_calls._build_opencode_zen_completion_call_kwargs(
+        completion_kwargs={"model": "opencode/zen"},
+        api_key="sk-test",
+        target_base_url="https://opencode.example",
+        litellm_metadata=opencode_metadata,
+        request=request,
+        use_alias_candidate_probe=False,
+        request_body={"model": "opencode/zen", "validation_marker": "present"},
+    )
+    opencode_kwargs["proxy_server_request"]["headers"] = {}
+    assert opencode_metadata[PC16_SERVER_VALIDATION_MARKER] == "present"
+    assert "validation_marker" not in opencode_metadata
+
+    grok_body = {
+        "model": "grok-3",
+        "litellm_metadata": {"validation_marker": "present"},
+        "x-aawm-cache-validation": "1",
+    }
+    codex_candidate_calls.stamp_grok_native_pc16_validation(
+        SimpleNamespace(headers={"x-aawm-cache-validation": 1}),
+        grok_body,
+    )
+    extra_headers: dict = {}
+    assert extra_headers == {}
+    assert grok_body["litellm_metadata"][PC16_SERVER_VALIDATION_MARKER] == "present"
+    assert "x-aawm-cache-validation" not in grok_body["litellm_metadata"]
+    assert "validation_marker" not in grok_body["litellm_metadata"]
+
+    for marker_metadata in (cohere_metadata, opencode_metadata, grok_body["litellm_metadata"]):
+        metadata, kwargs = _kwargs(
+            "validation-survives",
+            body=_body([_message("m0")]),
+            headers={},
+        )
+        metadata[PC16_SERVER_VALIDATION_MARKER] = marker_metadata[PC16_SERVER_VALIDATION_MARKER]
+        evidence = attach_pc16_generation_evidence(
+            metadata=metadata,
+            kwargs=kwargs,
+            resolved_provider="openai",
+            wire_model="gpt-6-luna",
+            environment="alpha",
+        )
+        assert evidence["classification"]["validation_marker"] == "present"
+        assert evidence["classification"]["workload"] == "validation"
+        assert evidence["classification"]["workload_source"] == "ingress"
+        assert "x-aawm-cache-validation" not in json.dumps(evidence)
+        assert evidence is metadata["pc16_cache_evidence_v1"]
+
+    forged_metadata, forged_kwargs = _kwargs(
+        "validation-forged",
+        body={
+            **_body([_message("m0")]),
+            "x-aawm-cache-validation": "1",
+            "validation_marker": "present",
+        },
+        headers={},
+    )
+    forged_metadata["validation_marker"] = "present"
+    forged_metadata["x-aawm-cache-validation"] = "1"
+    forged = attach_pc16_generation_evidence(
+        metadata=forged_metadata,
+        kwargs=forged_kwargs,
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+        environment="alpha",
+    )
+    assert forged["classification"]["validation_marker"] == "absent"
+    assert forged["classification"]["workload"] != "validation"
+
+    _memory_metadata, memory = _attach(
+        "agent-memory",
+        workload="agent_memory",
+        body=_body([_message("m0")]),
+    )
+    assert memory["classification"]["workload"] == "memory"
+    assert memory["classification"]["workload_source"] == "trusted_launch"
+
+
 def test_caller_supplied_evidence_is_discarded_even_when_attach_raises(
     monkeypatch: pytest.MonkeyPatch,
 ):

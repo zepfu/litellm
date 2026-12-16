@@ -26,6 +26,9 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 
 import litellm
 from litellm._logging import verbose_aawm_route_logger
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    stamp_pc16_server_validation_marker,
+)
 from litellm.llms.anthropic.experimental_pass_through.providers.opencode_zen.constants import (
     _OPENCODE_GO_CREDENTIAL_FAMILY,
     _OPENCODE_GO_TARGET_FAMILY,
@@ -2549,6 +2552,18 @@ def install(
     _mod = globals()
     host_globals.setdefault("asyncio", asyncio)
     host_globals.setdefault("_emit_aawm_terminal_error", _emit_aawm_terminal_error)
+    host_globals.setdefault(
+        "stamp_pc16_server_validation_marker",
+        stamp_pc16_server_validation_marker,
+    )
+    host_globals.setdefault(
+        "stamp_grok_native_pc16_validation",
+        stamp_grok_native_pc16_validation,
+    )
+    host_globals.setdefault(
+        "_cohere_proxy_server_request",
+        _cohere_proxy_server_request,
+    )
     for _name in (
         "_perform_codex_auto_agent_cursor_agent_request",
         "_refine_codex_collaboration_wait_timeout_schema",
@@ -8317,10 +8332,11 @@ async def _perform_codex_cohere_chat_completions_adapter_call(
         api_key=api_key,
         api_base=api_base,
         litellm_metadata=litellm_metadata,
-        proxy_server_request={
-            "headers": {},
-            "body": prepared_request_body,
-        },
+        proxy_server_request=_cohere_proxy_server_request(
+            request=request,
+            prepared_request_body=prepared_request_body,
+            litellm_metadata=litellm_metadata,
+        ),
         shared_session=_get_proxy_shared_aiohttp_session(),
     )
     if client_requested_stream:
@@ -9150,6 +9166,7 @@ async def _perform_codex_auto_agent_grok_native_responses_request(
         GrokNativeVersionPreflightError,
     )
 
+    stamp_grok_native_pc16_validation(request, request_body)
     canonical_request_body = copy.deepcopy(request_body)
     _refine_codex_collaboration_wait_timeout_schema(
         canonical_request_body,
@@ -11422,6 +11439,29 @@ def _prepare_opencode_zen_direct_observability_metadata(
     return updated_body, accepted_trace_user_id
 
 
+def stamp_grok_native_pc16_validation(request: Any, request_body: dict[str, Any]) -> dict[str, Any]:
+    """Stamp the ingress validation marker before Grok rebinds extra headers."""
+
+    metadata = request_body.get("litellm_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        request_body["litellm_metadata"] = metadata
+    stamp_pc16_server_validation_marker(metadata, getattr(request, "headers", None))
+    return metadata
+
+
+def _cohere_proxy_server_request(
+    *,
+    request: Any,
+    prepared_request_body: Any,
+    litellm_metadata: Any,
+) -> dict[str, Any]:
+    """Drop ingress headers after the validation marker is copied server-side."""
+
+    stamp_pc16_server_validation_marker(litellm_metadata, getattr(request, "headers", None))
+    return {"headers": {}, "body": prepared_request_body}
+
+
 def _build_opencode_zen_completion_call_kwargs(
     *,
     completion_kwargs: dict[str, Any],
@@ -11432,6 +11472,7 @@ def _build_opencode_zen_completion_call_kwargs(
     use_alias_candidate_probe: bool,
     request_body: dict[str, Any],
 ) -> dict[str, Any]:
+    stamp_pc16_server_validation_marker(litellm_metadata, getattr(request, "headers", None))
     return {
         **completion_kwargs,
         "api_key": api_key,

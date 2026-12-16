@@ -871,6 +871,14 @@ def _count_metadata_for_side_channel(
 
 _PC16_LAUNCH_WORKLOADS = frozenset({"ordinary", "subagent", "auto_review", "memory", "validation", "synthetic"})
 _PC16_VALIDATION_HEADER = "x-aawm-cache-validation"
+PC16_SERVER_VALIDATION_MARKER = "pc16_server_validation_marker"
+_PC16_SESSION_RELATIONS = frozenset({"new_session", "idle_gap", "scope_change", "same_session", "unknown"})
+_CALLER_VALIDATION_KEYS = (
+    "validation_marker",
+    "x-aawm-cache-validation",
+    "pc16_validation_marker",
+    PC16_SERVER_VALIDATION_MARKER,
+)
 _PC16_PRINCIPAL_FIELDS = ("api_key_hash", "user_api_key_hash")
 _PC16_SETTINGS_KEYS = (
     "temperature",
@@ -980,6 +988,48 @@ def _header_maps(kwargs: Any) -> list[Any]:
         found.append(payload.get("request_headers"))
     found.append(kwargs.get("headers"))
     return found
+
+
+def _header_value_is_one(value: Any) -> bool:
+    if type(value) is int:
+        return value == 1
+    return isinstance(value, str) and value == "1"
+
+
+def stamp_pc16_server_validation_marker(metadata: Any, headers: Any) -> bool:
+    """Copy a verified ingress validation header onto server metadata.
+
+    Only ``x-aawm-cache-validation`` equal to ``1`` counts. The raw header is
+    not stored. Caller metadata and outbound bodies are not a source.
+    """
+
+    if not isinstance(metadata, dict):
+        return False
+    for key in _CALLER_VALIDATION_KEYS:
+        metadata.pop(key, None)
+    if not isinstance(headers, Mapping):
+        return False
+    saw_header = False
+    for key, value in headers.items():
+        if not isinstance(key, str) or key.lower() != _PC16_VALIDATION_HEADER:
+            continue
+        saw_header = True
+        if not _header_value_is_one(value):
+            return False
+    if not saw_header:
+        return False
+    metadata[PC16_SERVER_VALIDATION_MARKER] = "present"
+    return True
+
+
+def _classification_headers(kwargs: Any, metadata: Any) -> dict[str, Any] | None:
+    headers = _validation_headers(kwargs)
+    server_present = isinstance(metadata, Mapping) and metadata.get(PC16_SERVER_VALIDATION_MARKER) == "present"
+    if not server_present:
+        return headers
+    merged = dict(headers or {})
+    merged.setdefault(_PC16_VALIDATION_HEADER, "1")
+    return merged
 
 
 def _validation_headers(kwargs: Any) -> dict[str, Any] | None:
@@ -1209,8 +1259,19 @@ def _dispatch_marks(bounded: dict[str, Any]) -> dict[str, Any]:
     first_followup = bounded.pop("_pc16_first_followup", None)
     if not isinstance(first_followup, bool):
         first_followup = None
+    relation = bounded.pop("_pc16_session_relation", None)
+    if relation not in _PC16_SESSION_RELATIONS:
+        relation = "unknown"
+    gap = bounded.pop("_pc16_session_gap", None)
+    if isinstance(gap, bool) or not isinstance(gap, (int, float)):
+        gap = None
     bounded.pop("_pc16_seq", None)
-    return {"overlap": overlap, "first_followup": first_followup}
+    return {
+        "overlap": overlap,
+        "first_followup": first_followup,
+        "session_relation": relation,
+        "session_gap_seconds": gap,
+    }
 
 
 def _shipped_comparison(
@@ -1225,7 +1286,12 @@ def _shipped_comparison(
     proxy_response_cache: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
     attempt_id = identity.get("attempt_id")
-    empty_dispatch: dict[str, Any] = {"overlap": False, "first_followup": None}
+    empty_dispatch: dict[str, Any] = {
+        "overlap": False,
+        "first_followup": None,
+        "session_relation": "unknown",
+        "session_gap_seconds": None,
+    }
     principal = _authenticated_principal(kwargs, metadata)
     if principal is None or digest is None or bound is None or lookup is None:
         return _named_unavailable(build, attempt_id, "identity_unavailable"), None, empty_dispatch
@@ -1302,13 +1368,28 @@ def _shipped_classification(
     comparison: Mapping[str, Any],
     overlap: bool = False,
     first_followup: bool | None = None,
+    dispatch_relation: str | None = None,
+    session_gap_seconds: float | None = None,
 ) -> dict[str, Any]:
     compaction = _compaction_requested(metadata, identity)
     reason = comparison.get("reason")
     flags = _server_workload_flags(metadata)
+    relation = dispatch_relation if dispatch_relation in _PC16_SESSION_RELATIONS else "unknown"
+    # missing_baseline is not the same session, and scope_mismatch is not a
+    # different session. Phase still uses the derived relation, not the reason.
+    scope_changed = relation == "scope_change"
+    same_session = relation in {"same_session", "idle_gap"}
+    gap_seconds = session_gap_seconds
+    if isinstance(gap_seconds, bool) or not isinstance(gap_seconds, (int, float)):
+        gap_seconds = (
+            comparison.get("gap_seconds")
+            if isinstance(comparison.get("gap_seconds"), (int, float))
+            and not isinstance(comparison.get("gap_seconds"), bool)
+            else None
+        )
     try:
         result = function(
-            headers=_validation_headers(kwargs),
+            headers=_classification_headers(kwargs, metadata),
             launch_workload=_launch_workload(metadata),
             is_ordinary=flags["is_ordinary"],
             is_subagent=flags["is_subagent"],
@@ -1321,15 +1402,11 @@ def _shipped_classification(
             has_predecessor=isinstance(comparison.get("predecessor_attempt_id"), str),
             append_only=(comparison.get("append_only") if comparison.get("availability") == "available" else None),
             first_followup=first_followup if isinstance(first_followup, bool) else None,
-            gap_seconds=(
-                comparison.get("gap_seconds")
-                if isinstance(comparison.get("gap_seconds"), (int, float))
-                and not isinstance(comparison.get("gap_seconds"), bool)
-                else None
-            ),
+            gap_seconds=gap_seconds,
             overlap=overlap is True,
-            scope_changed=reason == "scope_mismatch",
-            same_session=reason != "scope_mismatch",
+            scope_changed=scope_changed,
+            same_session=same_session,
+            session_relation=relation,
             logical_request_id=_clean_text(identity.get("logical_call_id")),
             attempt_id=_clean_text(identity.get("attempt_id")),
             terminal_outcome=_clean_text(identity.get("terminal_outcome")),
@@ -1659,7 +1736,12 @@ def attach_pc16_cache_evidence(
         build_comparison = _load_pc16_function(comparison_module, "build_pc16_comparison")
         build_classification = _load_pc16_function(classification_module, "build_pc16_classification")
         bounded = None
-        dispatch: dict[str, Any] = {"overlap": False, "first_followup": None}
+        dispatch: dict[str, Any] = {
+            "overlap": False,
+            "first_followup": None,
+            "session_relation": "unknown",
+            "session_gap_seconds": None,
+        }
         failure = {"availability": "unavailable", "reason": "diagnostic_failure"}
         if _keyword_only(build_comparison, "current"):
             comparison, bounded, dispatch = _shipped_comparison(
@@ -1692,6 +1774,13 @@ def attach_pc16_cache_evidence(
                 overlap=dispatch.get("overlap") is True,
                 first_followup=dispatch.get("first_followup")
                 if isinstance(dispatch.get("first_followup"), bool)
+                else None,
+                dispatch_relation=dispatch.get("session_relation")
+                if isinstance(dispatch.get("session_relation"), str)
+                else None,
+                session_gap_seconds=dispatch.get("session_gap_seconds")
+                if isinstance(dispatch.get("session_gap_seconds"), (int, float))
+                and not isinstance(dispatch.get("session_gap_seconds"), bool)
                 else None,
             )
         else:

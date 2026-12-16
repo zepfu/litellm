@@ -397,6 +397,49 @@ def _same_scope(left: dict, right: dict) -> bool:
     return True
 
 
+def _route_difference(left: dict, right: dict) -> str:
+    """Return same, different, or unknown for provider, model, and account."""
+
+    for key in _ROUTE_FIELDS:
+        left_token = _scope_token(left, key)
+        right_token = _scope_token(right, key)
+        if left_token is None or right_token is None:
+            return "unknown"
+        if left_token != right_token:
+            return "different"
+    return "same"
+
+
+def derive_pc16_session_relation(current: dict, priors: list[dict]) -> tuple[str, float | None]:
+    """Relation from durable evidence. Comparison reasons are not proof.
+
+    ``missing_baseline`` is not the same session. ``scope_mismatch`` is not
+    a different session. 600 seconds is only this comparison convention.
+    """
+
+    if not isinstance(current, dict):
+        return "unknown", None
+    if _scope_token(current, "principal_digest") is None or _scope_token(current, "session_digest") is None:
+        return "unknown", None
+    durable = [item for item in priors if isinstance(item, dict)]
+    if not durable:
+        return "new_session", None
+    nearest = durable[-1]
+    if _scope_token(nearest, "principal_digest") != _scope_token(current, "principal_digest") or _scope_token(
+        nearest, "session_digest"
+    ) != _scope_token(current, "session_digest"):
+        return "unknown", None
+    difference = _route_difference(current, nearest)
+    if difference == "unknown":
+        return "unknown", None
+    if difference == "different":
+        return "scope_change", None
+    gap = _gap_seconds(current, nearest)
+    if gap is not None and gap > _TEN_MINUTE_CONVENTION_SECONDS:
+        return "idle_gap", gap
+    return "same_session", gap
+
+
 def _is_compaction(attempt: dict) -> bool:
     if attempt.get("compaction") is True:
         return True
@@ -717,11 +760,20 @@ def _attempt_sort_key(attempt: dict) -> tuple:
     return (stamp is None, stamp or 0.0, seq_value)
 
 
-def _remember_dispatch(attempt: dict, *, overlap: bool, first_followup: bool | None) -> None:
+def _remember_dispatch(
+    attempt: dict,
+    *,
+    overlap: bool,
+    first_followup: bool | None,
+    session_relation: str,
+    session_gap: float | None,
+) -> None:
     if not isinstance(attempt, dict):
         return
     attempt["_pc16_overlap"] = overlap
     attempt["_pc16_first_followup"] = first_followup
+    attempt["_pc16_session_relation"] = session_relation
+    attempt["_pc16_session_gap"] = session_gap
 
 
 def _next_registry_seq() -> int:
@@ -792,17 +844,23 @@ def lookup_pc16_registered_predecessor(
     """
 
     if not isinstance(attempt, dict):
-        _remember_dispatch(attempt, overlap=False, first_followup=None)
         return None, None
     key = _session_key(attempt)
     if key is None:
-        _remember_dispatch(attempt, overlap=False, first_followup=None)
+        _remember_dispatch(
+            attempt,
+            overlap=False,
+            first_followup=None,
+            session_relation="unknown",
+            session_gap=None,
+        )
         return None, None
     with _registry_lock:
         stored = _PREDECESSOR_REGISTRY.get(key)
         attempts = [copy.deepcopy(item) for item in stored] if isinstance(stored, list) else []
     ordered = [item for item in attempts if isinstance(item, dict) and _dispatched_before(item, attempt)]
     ordered.sort(key=_attempt_sort_key)
+    session_relation, session_gap = derive_pc16_session_relation(attempt, ordered)
     overlap = False
     saw_expired = False
     reason = None
@@ -810,10 +868,16 @@ def lookup_pc16_registered_predecessor(
     for item in reversed(ordered):
         if _intervals_overlap(item, attempt):
             overlap = True
-            if not _same_scope(item, attempt):
+            if _route_difference(item, attempt) != "same":
                 reason = "scope_mismatch"
                 break
             continue
+        # A scope switch closes the chain. Returning to the old provider
+        # must not reuse the pre-switch attempt as a predecessor.
+        difference = _route_difference(item, attempt)
+        if difference != "same":
+            reason = "scope_mismatch"
+            break
         if _is_compaction(item):
             reason = "compaction_boundary"
             break
@@ -825,9 +889,6 @@ def lookup_pc16_registered_predecessor(
         if item.get("retention_expired") is True:
             saw_expired = True
             continue
-        if not _same_scope(item, attempt):
-            reason = "scope_mismatch"
-            break
         chosen = item
         break
     if chosen is None and reason is None and saw_expired:
@@ -835,7 +896,13 @@ def lookup_pc16_registered_predecessor(
     first_followup = None
     if isinstance(chosen, dict):
         first_followup = _older_content_count(ordered, chosen) == 1
-    _remember_dispatch(attempt, overlap=overlap, first_followup=first_followup)
+    _remember_dispatch(
+        attempt,
+        overlap=overlap,
+        first_followup=first_followup,
+        session_relation=session_relation,
+        session_gap=session_gap,
+    )
     if not isinstance(chosen, dict):
         return None, reason
     chosen.pop("_pc16_seq", None)
