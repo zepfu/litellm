@@ -163,7 +163,7 @@ def build_report_parameters(
             raise SystemExit("--since must be earlier than --until")
         if until_dt - since_dt > _MAX_WINDOW:
             raise SystemExit("window must not exceed 31 days")
-        if until_dt - since_dt > _LONG_WINDOW and not explicit_timeout:
+        if until_dt - since_dt >= _LONG_WINDOW and not explicit_timeout:
             statement_timeout_seconds = _LONG_WINDOW_TIMEOUT_SECONDS
 
     return {
