@@ -3,6 +3,10 @@
 import sys
 import types
 from datetime import datetime
+from typing import Optional
+
+import pytest
+from pydantic import ValidationError
 
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     _authenticated_principal,
@@ -27,10 +31,13 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 
 
 class _Request:
-    def __init__(self, headers=None):
+    def __init__(self, headers=None, *, unverified: bool = False):
         self.headers = headers or {}
         self.method = "POST"
         self.url = "http://localhost:4000/v1/chat/completions"
+        self.state = types.SimpleNamespace(
+            aawm_prompt_cache_auth_unverified=unverified
+        )
 
 
 def _logging_obj() -> LiteLLMLoggingObj:
@@ -120,13 +127,21 @@ def test_passthrough_kwargs_keep_the_authenticated_principal():
     )
     metadata = kwargs["litellm_params"]["metadata"]
 
-    assert kwargs["user_api_key_dict"] is user
-    assert kwargs["litellm_params"]["user_api_key_dict"] is user
     assert user.token == user.api_key
+    principal = kwargs["user_api_key_dict"]
+    assert principal.get("token") == user.token
+    assert "api_key" not in principal
+    assert "api_key_hash" not in principal
+    assert "user_api_key_hash" not in principal
+    assert "user_api_key_dict" not in kwargs["litellm_params"]
+    assert "user_id" not in principal
+    assert "team_id" not in principal
     assert _authenticated_principal(kwargs, metadata) == user.token
     assert _authenticated_principal(kwargs, metadata) != forged
     assert metadata["user_api_key"] == user.api_key
     assert metadata["user_api_key_hash"] == user.api_key
+    assert metadata["user_api_key_user_id"] == "pc16-user"
+    assert metadata["user_api_key_team_id"] == "pc16-team"
     assert metadata["session_id"] == "pc16-passthrough-session"
     identity = build_pc16_attempt_identity(
         metadata=metadata,
@@ -135,6 +150,110 @@ def test_passthrough_kwargs_keep_the_authenticated_principal():
         wire_model="gpt-6-luna",
     )
     assert identity["account_scope"] == {"status": "unavailable", "scope_digest": None}
+
+
+def _passthrough_kwargs(
+    user: UserAPIKeyAuth,
+    parsed_body: Optional[dict] = None,
+    request: Optional[_Request] = None,
+):
+    proxy_server = sys.modules.get("litellm.proxy.proxy_server")
+    if proxy_server is None:
+        proxy_server = types.ModuleType("litellm.proxy.proxy_server")
+        proxy_server.general_settings = {}
+        sys.modules["litellm.proxy.proxy_server"] = proxy_server
+    return HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=request or _Request(),
+        user_api_key_dict=user,
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(
+            url="https://api.openai.com/v1/chat/completions",
+            request_body={},
+        ),
+        logging_obj=_logging_obj(),
+        _parsed_body=parsed_body or {},
+        litellm_call_id="pc16-fix-scope-call",
+    )
+
+
+def test_passthrough_kwargs_skip_raw_and_missing_principals():
+    raw = UserAPIKeyAuth(api_key="plain-key", user_id="pc16-user", team_id="pc16-team")
+    raw_kwargs = _passthrough_kwargs(raw)
+    raw_metadata = raw_kwargs["litellm_params"]["metadata"]
+    assert "user_api_key_dict" not in raw_kwargs
+    assert "user_api_key_dict" not in raw_kwargs["litellm_params"]
+    assert _authenticated_principal(raw_kwargs, raw_metadata) is None
+
+    anonymous = UserAPIKeyAuth()
+    anonymous_kwargs = _passthrough_kwargs(anonymous)
+    anonymous_metadata = anonymous_kwargs["litellm_params"]["metadata"]
+    assert "user_api_key_dict" not in anonymous_kwargs
+    assert _authenticated_principal(anonymous_kwargs, anonymous_metadata) is None
+
+    jwt_user = UserAPIKeyAuth(api_key="header.payload.signature", user_id="jwt-user")
+    assert str(jwt_user.token).startswith("hashed-jwt-")
+    jwt_kwargs = _passthrough_kwargs(jwt_user)
+    jwt_metadata = jwt_kwargs["litellm_params"]["metadata"]
+    assert _authenticated_principal(jwt_kwargs, jwt_metadata) == jwt_user.token
+    assert jwt_kwargs["user_api_key_dict"].get("token") == jwt_user.token
+    assert "api_key" not in jwt_kwargs["user_api_key_dict"]
+    assert "user_api_key_dict" not in jwt_kwargs["litellm_params"]
+    assert "user_id" not in jwt_kwargs["user_api_key_dict"]
+    assert "team_id" not in jwt_kwargs["user_api_key_dict"]
+
+
+def _principal_field_values(kwargs: dict) -> list:
+    values = []
+    carriers = (
+        kwargs.get("user_api_key_dict"),
+        kwargs.get("litellm_params", {}).get("user_api_key_dict"),
+    )
+    for carrier in carriers:
+        if not isinstance(carrier, dict):
+            continue
+        for field in ("token", "api_key", "api_key_hash", "user_api_key_hash"):
+            if field in carrier:
+                values.append(carrier[field])
+    return values
+
+
+def test_passthrough_kwargs_skip_unverified_and_synthetic_hex():
+    bearer = "sk-synthetic-unverified-bearer"
+    unverified = UserAPIKeyAuth(api_key=bearer, user_id="pc16-user", team_id="pc16-team")
+    unverified_kwargs = _passthrough_kwargs(
+        unverified,
+        request=_Request(unverified=True),
+    )
+    unverified_metadata = unverified_kwargs["litellm_params"]["metadata"]
+    assert unverified_metadata["user_api_key_hash"] == unverified.api_key
+    assert _authenticated_principal(unverified_kwargs, unverified_metadata) is None
+    assert unverified.api_key not in _principal_field_values(unverified_kwargs)
+
+    synthetic_hex = "a" * 64
+    hex_user = UserAPIKeyAuth(api_key=synthetic_hex)
+    assert hex_user.api_key == synthetic_hex
+    hex_kwargs = _passthrough_kwargs(hex_user)
+    hex_metadata = hex_kwargs["litellm_params"]["metadata"]
+    assert _authenticated_principal(hex_kwargs, hex_metadata) is None
+    assert synthetic_hex not in _principal_field_values(hex_kwargs)
+
+    synthetic_jwt = "hashed-jwt-" + ("ab" * 32)
+    jwt_shaped = UserAPIKeyAuth(api_key=synthetic_jwt)
+    assert jwt_shaped.token == synthetic_jwt
+    jwt_shaped_kwargs = _passthrough_kwargs(jwt_shaped)
+    jwt_shaped_metadata = jwt_shaped_kwargs["litellm_params"]["metadata"]
+    assert _authenticated_principal(jwt_shaped_kwargs, jwt_shaped_metadata) is None
+    assert synthetic_jwt not in _principal_field_values(jwt_shaped_kwargs)
+
+
+@pytest.mark.parametrize("value", [None, "not-a-model", 1, []])
+def test_user_api_key_auth_model_validate_rejects_non_dicts(value):
+    with pytest.raises(ValidationError):
+        UserAPIKeyAuth.model_validate(value)
+
+
+def test_user_api_key_auth_model_dump_round_trip_stays_equal():
+    user = UserAPIKeyAuth(api_key="sk-pc16-round-trip")
+    assert user == UserAPIKeyAuth.model_validate(user.model_dump())
 
 
 def _seed_record(call_id: str, evidence: dict) -> dict:
