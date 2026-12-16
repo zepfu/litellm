@@ -701,6 +701,16 @@ def _resolve_session_history_model(
     if grok_model_override:
         return grok_model_override
 
+    if (
+        metadata.get("passthrough_route_family")
+        == "codex_nous_chat_completions_adapter"
+    ):
+        original_model = _first_non_empty_string(
+            metadata.get("codex_adapter_original_model")
+        )
+        if original_model is not None:
+            return original_model
+
     explicit_openrouter_model = _first_explicit_openrouter_model_string(
         metadata.get("codex_auto_agent_selected_model"),
         metadata.get("anthropic_auto_agent_selected_model"),

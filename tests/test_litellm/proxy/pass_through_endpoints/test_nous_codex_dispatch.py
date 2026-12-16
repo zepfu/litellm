@@ -59,6 +59,7 @@ def _openai_responses_endpoint(endpoint: str) -> bool:
 async def test_direct_nous_uses_native_adapter_with_codex_inventory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
     from litellm.integrations.aawm_agent_identity.provider_normalize import (
         _normalize_session_history_provider,
     )
@@ -96,11 +97,6 @@ async def test_direct_nous_uses_native_adapter_with_codex_inventory(
     monkeypatch.setattr(
         host.passthrough_endpoint_router, "get_credentials", credentials
     )
-    native_response = Response(content=b"native Nous")
-    native = AsyncMock(return_value=native_response)
-    monkeypatch.setattr(
-        host, "_handle_codex_nous_chat_completions_adapter_route", native
-    )
     monkeypatch.setattr(
         session_affinity,
         "get_session_owner_record",
@@ -109,6 +105,11 @@ async def test_direct_nous_uses_native_adapter_with_codex_inventory(
     guard = AsyncMock()
     monkeypatch.setattr(
         session_affinity, "ensure_session_owner_guard_for_request", guard
+    )
+    native_response = Response(content=b"native Nous")
+    native = AsyncMock(return_value=native_response)
+    monkeypatch.setattr(
+        host, "_handle_codex_nous_chat_completions_adapter_route", native
     )
     request = Request(
         {
@@ -132,6 +133,31 @@ async def test_direct_nous_uses_native_adapter_with_codex_inventory(
     assert _normalize_session_history_provider("openai", body["model"], metadata) == (
         "nous"
     )
+    history_record = _build_session_history_record(
+        kwargs={
+            "model": native.await_args.kwargs["adapter_model"],
+            "custom_llm_provider": "openai",
+            "call_type": "acompletion",
+            "litellm_call_id": "direct-nous-trace",
+            "litellm_params": {
+                "metadata": metadata,
+            },
+        },
+        result={
+            "usage": {
+                "prompt_tokens": 4,
+                "completion_tokens": 2,
+                "total_tokens": 6,
+            },
+        },
+        start_time=None,
+        end_time=None,
+    )
+    assert history_record is not None
+    assert history_record["session_id"] == "stock-thread"
+    assert history_record["provider"] == "nous"
+    assert history_record["model"] == body["model"]
+    assert history_record["response_cost_usd"] == 0
     codex_oauth.select_and_bind_direct_codex_oauth_inventory.assert_not_awaited()
     codex_oauth._load_bound_codex_oauth_auth.assert_not_awaited()
     credentials.assert_not_called()

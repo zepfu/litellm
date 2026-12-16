@@ -788,9 +788,26 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
         endpoint=endpoint,
     )
     if nous_adapter_model is not None:
+        from litellm.proxy.pass_through_endpoints.aawm_request_policy.observability_metadata import (
+            _merge_litellm_metadata,
+        )
+
         prepared_request_body = _prepare_request_body_for_passthrough_observability(
             request=request,
             request_body=prepared_request_body,
+        )
+        canonical_thread_id = (
+            _sa.get_request_codex_memory_consolidation_base_session_identity(request)
+            or _sid
+        )
+        attribution_fields = {
+            "codex_adapter_original_model": prepared_request_body.get("model")
+        }
+        if canonical_thread_id is not None:
+            attribution_fields["canonical_thread_id"] = canonical_thread_id
+        prepared_request_body = _merge_litellm_metadata(
+            prepared_request_body,
+            extra_fields=attribution_fields,
         )
         if prepared_request_body is not request_body:
             _safe_set_request_parsed_body(request, prepared_request_body)
