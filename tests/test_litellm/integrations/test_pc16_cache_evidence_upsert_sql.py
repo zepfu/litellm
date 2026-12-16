@@ -10,11 +10,21 @@ import sys
 import uuid
 from typing import Any
 
+from litellm.integrations.aawm_session_history.pc16_cache_comparison import (
+    clear_pc16_predecessor_registry,
+)
+from litellm.integrations.aawm_session_history.record import (
+    _pc16_retained_evidence_from_rows,
+)
 from litellm.integrations.aawm_session_history.sql import (
     _AAWM_SESSION_HISTORY_INSERT_SQL,
+    _AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL,
     _AAWM_SESSION_HISTORY_TABLE_SQL,
     _PC16_INCOMING_ATTEMPTS,
     _PC16_STORED_ATTEMPTS,
+)
+from litellm.integrations.aawm_session_history.writer import (
+    _pc16_records_for_durable_acceptance,
 )
 
 _ADMIN_DATABASE = "postgres"
@@ -369,6 +379,61 @@ def test_pc16_cache_evidence_upsert_executes_parenthesized_jsonb_minus() -> None
         _assert_second_attempt_is_kept(name)
         _assert_contradiction_keeps_first_and_sticky_conflict(name)
         _assert_missing_attempt_id_does_not_erase(name)
+        _assert_cold_conflict_replay_keeps_the_stored_attempt(name)
     finally:
         if owned:
             _drop_fixture_database(name)
+
+
+def _readback_rows(database: str, call_id: str) -> list[tuple[str, str]]:
+    text = _psql(
+        database,
+        "PREPARE pc16_read AS\n"
+        + _AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL
+        + ";\nEXECUTE pc16_read (ARRAY["
+        + _sql_text(call_id)
+        + "]::text[]);\nDEALLOCATE pc16_read;\n",
+    )
+    rows = []
+    for line in text.splitlines():
+        call, raw = line.split("|", 1)
+        rows.append((call, raw))
+    return rows
+
+
+def _assert_cold_conflict_replay_keeps_the_stored_attempt(database: str) -> None:
+    call_id = "call-cold-conflict"
+    clear_pc16_predecessor_registry()
+    try:
+        _execute_upsert(database, call_id, _metadata_for(_FIRST_ATTEMPT))
+        stored = _pc16_retained_evidence_from_rows(_readback_rows(database, call_id))
+        first_record = {
+            "litellm_call_id": call_id,
+            "metadata": _metadata_for(_FIRST_ATTEMPT),
+        }
+        assert _pc16_records_for_durable_acceptance(
+            [first_record],
+            {"pc16_retained_evidence": stored},
+        ) == [first_record]
+
+        _execute_upsert(database, call_id, _metadata_for(_CONTRADICTION))
+        clear_pc16_predecessor_registry()
+        conflicted = _pc16_retained_evidence_from_rows(_readback_rows(database, call_id))
+        contradictory_record = {
+            "litellm_call_id": call_id,
+            "metadata": _metadata_for(_CONTRADICTION),
+        }
+        assert _pc16_records_for_durable_acceptance(
+            [contradictory_record],
+            {"pc16_retained_evidence": conflicted},
+        ) == []
+        assert _pc16_records_for_durable_acceptance(
+            [first_record],
+            {"pc16_retained_evidence": conflicted},
+        ) == [first_record]
+        retained = conflicted[call_id]
+        assert retained["attempts"]["attempt-1"]["marker"] == "sealed-body"
+        assert retained["conflicts"]["attempt-1"] is True
+        assert _pc16_records_for_durable_acceptance([contradictory_record], None) == []
+    finally:
+        clear_pc16_predecessor_registry()

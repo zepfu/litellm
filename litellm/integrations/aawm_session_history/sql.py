@@ -961,6 +961,18 @@ WHERE litellm_call_id = ANY($1::text[])
 ORDER BY litellm_call_id
 """
 
+# Read the evidence object the upsert actually kept. The writer seeds a
+# predecessor only from this row, never from an in-process cache.
+_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL = """
+SELECT
+    litellm_call_id,
+    (metadata -> 'pc16_cache_evidence_v1')::text
+FROM public.session_history
+WHERE litellm_call_id = ANY($1::text[])
+  AND jsonb_typeof(metadata -> 'pc16_cache_evidence_v1') = 'object'
+ORDER BY litellm_call_id
+"""
+
 _AAWM_SESSION_HISTORY_INSERT_SQL_PREFIX = """
 INSERT INTO public.session_history (
     litellm_call_id,

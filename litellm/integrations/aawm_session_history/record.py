@@ -54,6 +54,7 @@ from litellm.integrations.aawm_session_history.sql import (  # noqa: F401
     _AAWM_TOOL_DEFINITION_SNAPSHOT_METADATA_KEY,
     _SESSION_HISTORY_PREVIOUS_GAP_FIELD,
     _AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL,
+    _AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL,
     CODEX_PROMPT_CACHE_METADATA_KEY,
 )
 from litellm.integrations.aawm_session_history.codex_prompt_cache import (
@@ -2662,6 +2663,52 @@ def _record_carries_codex_prompt_cache(record: Dict[str, Any]) -> bool:
     return isinstance(metadata, dict) and CODEX_PROMPT_CACHE_METADATA_KEY in metadata
 
 
+def _record_carries_pc16_evidence(record: dict[str, Any]) -> bool:
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    return isinstance(metadata.get("pc16_cache_evidence_v1"), dict)
+
+
+def _pc16_retained_evidence_from_rows(rows: Any) -> dict[str, Any]:
+    """Map call id to the evidence object the upsert kept.
+
+    Asyncpg returns the jsonb value as text. A test double may return a dict.
+    """
+
+    retained: dict[str, Any] = {}
+    if rows is None:
+        return retained
+    for row in rows:
+        try:
+            call_id = row[0]
+            raw = row[1]
+        except (TypeError, KeyError, IndexError):
+            continue
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if isinstance(raw, (str, bytes, bytearray)):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                continue
+        if isinstance(raw, dict):
+            retained[call_id] = raw
+    return retained
+
+
+async def _readback_pc16_retained_evidence(
+    conn: Any, call_ids: list[Any]
+) -> dict[str, Any]:
+    """Read retained PC16 evidence inside the persist transaction."""
+
+    ids = [call_id for call_id in call_ids if isinstance(call_id, str) and call_id]
+    if not ids:
+        return {}
+    rows = await conn.fetch(_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL, ids)
+    return _pc16_retained_evidence_from_rows(rows)
+
+
 async def _readback_codex_prompt_cache_receipts(
     conn: Any, call_ids: List[Any]
 ) -> List[Dict[str, Any]]:
@@ -2755,6 +2802,7 @@ async def _persist_session_history_record(record: Dict[str, Any]) -> None:
 # --- _persist_session_history_records ---
 async def _persist_session_history_records_with_receipts(
     records: List[Dict[str, Any]],
+    pc16_retained: dict[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
     """Persist a batch and return its postcommit promotion receipts.
 
@@ -2822,6 +2870,15 @@ async def _persist_session_history_records_with_receipts(
                             conn, [payload[0] for payload in payloads]
                         )
                     )
+                if pc16_retained is not None:
+                    pc16_call_ids = [
+                        record.get("litellm_call_id")
+                        for record in history_records
+                        if _record_carries_pc16_evidence(record)
+                    ]
+                    pc16_retained.update(
+                        await _readback_pc16_retained_evidence(conn, pc16_call_ids)
+                    )
         await _persist_tool_definition_snapshots_best_effort(conn, history_records)
         await _persist_rate_limit_observations_best_effort(
             conn,
@@ -2838,13 +2895,23 @@ async def _persist_session_history_records_with_receipts(
     return receipts
 
 
-async def _persist_session_history_records(records: List[Dict[str, Any]]) -> None:
-    receipts = await _persist_session_history_records_with_receipts(records)
+async def _persist_session_history_records(records: List[Dict[str, Any]]) -> dict[str, Any]:
+    """Persist a batch and return the PC16 evidence the upsert kept.
+
+    Receipt dispatch is unchanged. The returned map is the readback of
+    ``metadata.pc16_cache_evidence_v1`` keyed by ``litellm_call_id``. An empty
+    map means this batch retained no PC16 object. Callers must not invent a
+    retained body when that map lacks the call.
+    """
+
+    retained: dict[str, Any] = {}
+    receipts = await _persist_session_history_records_with_receipts(records, retained)
     from litellm.integrations.aawm_session_history.postcommit import (
         _dispatch_session_history_postcommit_receipts,
     )
 
     _dispatch_session_history_postcommit_receipts(receipts)
+    return {"pc16_retained_evidence": retained}
 
 # --- _handle_session_history_success_event ---
 def _handle_session_history_success_event(
@@ -2900,6 +2967,23 @@ def _handle_session_history_success_event(
 _PC16_EXPLICIT_OUTCOMES = frozenset(
     {"completed", "failed", "cancelled", "incomplete", "error", "unsent"}
 )
+_PC16_UNSENT_OUTCOMES = frozenset(
+    {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"}
+)
+_PC16_USAGE_METADATA_KEYS = frozenset(
+    {
+        "usage_object",
+        "usage_input_tokens",
+        "usage_output_tokens",
+        "usage_total_tokens",
+        "usage_cache_read_input_tokens",
+        "usage_cache_creation_input_tokens",
+        "usage_reasoning_tokens_reported",
+        "response_cost",
+        "litellm_response_cost",
+        "usage_openrouter_cost",
+    }
+)
 
 
 def _pc16_failure_outcome(kwargs: Any, response_obj: Any) -> str:
@@ -2929,6 +3013,97 @@ def _pc16_failure_outcome(kwargs: Any, response_obj: Any) -> str:
     return "failed"
 
 
+def _pc16_metadata_from_kwargs(kwargs: Any) -> dict[str, Any]:
+    if not isinstance(kwargs, dict):
+        return {}
+    params = kwargs.get("litellm_params")
+    if isinstance(params, dict) and isinstance(params.get("metadata"), dict):
+        return params["metadata"]
+    return {}
+
+
+def _pc16_text_marks_unsent(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        text = value
+    else:
+        text = f"{type(value).__name__} {getattr(value, 'message', '')}"
+    lowered = text.lower()
+    return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
+
+
+def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
+    """True when the call was not dispatched, so it must not be billed."""
+
+    metadata = _pc16_metadata_from_kwargs(kwargs)
+    for key in (
+        "terminal_outcome",
+        "pc16_terminal_outcome",
+        "dispatch_state",
+        "attempt_state",
+        "state",
+    ):
+        if metadata.get(key) in _PC16_UNSENT_OUTCOMES:
+            return True
+    namespace = metadata.get("codex_prompt_cache_v1")
+    attempts = namespace.get("attempts") if isinstance(namespace, dict) else None
+    if isinstance(attempts, dict) and attempts:
+        markers = []
+        for entry in attempts.values():
+            if not isinstance(entry, dict):
+                continue
+            markers.append(entry.get("terminal_outcome") or entry.get("state"))
+        if markers and all(item in _PC16_UNSENT_OUTCOMES for item in markers):
+            return True
+    candidates = [response_obj]
+    if isinstance(kwargs, dict):
+        candidates.append(kwargs.get("exception"))
+        candidates.append(kwargs.get("original_exception"))
+    return any(_pc16_text_marks_unsent(item) for item in candidates)
+
+
+def _pc16_metadata_without_usage(metadata: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in _PC16_USAGE_METADATA_KEYS
+    }
+
+
+def _pc16_kwargs_for_unsent_failure(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Copy the call without provider-usage or cost that a pre-send path invented."""
+
+    copied = dict(kwargs)
+    copied.pop("response_cost", None)
+    standard = kwargs.get("standard_logging_object")
+    if isinstance(standard, dict):
+        standard_copy = dict(standard)
+        standard_copy.pop("response_cost", None)
+        response = standard_copy.get("response")
+        if isinstance(response, dict):
+            standard_copy["response"] = {
+                key: value for key, value in response.items() if key != "usage"
+            }
+        output = standard_copy.get("output")
+        if isinstance(output, dict):
+            standard_copy["output"] = {
+                key: value for key, value in output.items() if key != "usage"
+            }
+        standard_metadata = standard_copy.get("metadata")
+        if isinstance(standard_metadata, dict):
+            standard_copy["metadata"] = _pc16_metadata_without_usage(standard_metadata)
+        copied["standard_logging_object"] = standard_copy
+    params = kwargs.get("litellm_params")
+    if isinstance(params, dict):
+        params_copy = dict(params)
+        metadata = params_copy.get("metadata")
+        if isinstance(metadata, dict):
+            params_copy["metadata"] = _pc16_metadata_without_usage(metadata)
+        copied["litellm_params"] = params_copy
+    return copied
+
+
 def _pc16_failure_generation_record(
     kwargs: Any,
     response_obj: Any,
@@ -2939,11 +3114,25 @@ def _pc16_failure_generation_record(
     if not isinstance(kwargs, dict):
         return None
     metadata = _ensure_mutable_metadata(kwargs)
+    unsent = _pc16_failure_is_unsent(kwargs, response_obj)
     if isinstance(metadata, dict):
-        explicit = metadata.get("terminal_outcome") or metadata.get("pc16_terminal_outcome")
-        if explicit not in _PC16_EXPLICIT_OUTCOMES:
-            metadata["pc16_terminal_outcome"] = _pc16_failure_outcome(kwargs, response_obj)
-    if (
+        # Zero-token classification keys off source_status, not the session id.
+        metadata["source_status"] = "failure"
+        if unsent:
+            # pre_send_aborted is not a PC16 terminal. Keep it unsent so the
+            # row cannot pick up a failed-but-billed outcome.
+            metadata["terminal_outcome"] = "unsent"
+            metadata["pc16_terminal_outcome"] = "unsent"
+        else:
+            explicit = metadata.get("terminal_outcome") or metadata.get("pc16_terminal_outcome")
+            if explicit not in _PC16_EXPLICIT_OUTCOMES:
+                metadata["pc16_terminal_outcome"] = _pc16_failure_outcome(kwargs, response_obj)
+    build_kwargs = kwargs
+    build_result = response_obj if response_obj is not None else kwargs.get("exception")
+    if unsent:
+        build_kwargs = _pc16_kwargs_for_unsent_failure(kwargs)
+        build_result = {}
+    elif (
         kwargs.get("exception") is None
         and kwargs.get("original_exception") is None
         and response_obj is not None
@@ -2951,8 +3140,8 @@ def _pc16_failure_generation_record(
         kwargs["exception"] = response_obj
     try:
         return _build_session_history_record(
-            kwargs=kwargs,
-            result=response_obj if response_obj is not None else kwargs.get("exception"),
+            kwargs=build_kwargs,
+            result=build_result,
             start_time=start_time,
             end_time=end_time,
         )
@@ -2980,6 +3169,10 @@ def _handle_session_history_failure_event(
         # dispatched attempt. A missing observation drops it outright.
         # Keep the real attempt, including its failed or cancelled outcome.
         if record is None or record.get("_skip_session_history") is True:
+            if isinstance(kwargs, dict):
+                failure_metadata = _ensure_mutable_metadata(kwargs)
+                if isinstance(failure_metadata, dict):
+                    failure_metadata["source_status"] = "failure"
             generation = _pc16_failure_generation_record(
                 kwargs,
                 response_obj,
@@ -3119,10 +3312,17 @@ def _install_record_functions() -> None:
     # object if not already present (tests often patch host.verbose_logger).
     host_globals.setdefault("verbose_logger", verbose_logger)
     host_globals["_PC16_EXPLICIT_OUTCOMES"] = _PC16_EXPLICIT_OUTCOMES
+    host_globals["_PC16_UNSENT_OUTCOMES"] = _PC16_UNSENT_OUTCOMES
+    host_globals["_PC16_USAGE_METADATA_KEYS"] = _PC16_USAGE_METADATA_KEYS
     mod_globals = sys.modules[__name__].__dict__
     for name in (
         "_publish_alias_routing_quota_observations",
         "_pc16_failure_outcome",
+        "_pc16_metadata_from_kwargs",
+        "_pc16_text_marks_unsent",
+        "_pc16_failure_is_unsent",
+        "_pc16_metadata_without_usage",
+        "_pc16_kwargs_for_unsent_failure",
         "_pc16_failure_generation_record",
         *_RECORD_API_NAMES,
     ):
