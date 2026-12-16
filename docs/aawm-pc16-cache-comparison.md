@@ -1,0 +1,99 @@
+# PC16 Cache Comparison
+
+`litellm/integrations/aawm_session_history/pc16_cache_comparison.py` compares
+two bounded attempts. It does not call a provider, read a live prompt cache,
+or change routing. The published evidence object remains
+`metadata.pc16_cache_evidence_v1`. This module owns the comparison object
+returned by `build_pc16_comparison`.
+
+## Predecessor
+
+Attempts are already in dispatch order. The predecessor is the nearest prior
+attempt that was accepted and completed, with the same environment, session
+digest, provider, model, and account-scope digest.
+
+These are not predecessors: retries, fallbacks, parallel branches,
+reservations, unsent attempts, and any terminal outcome other than
+`completed`. A later retry compares with the last accepted completed primary,
+not with the failed try. A nearer completed retry or parallel branch is also
+skipped.
+
+Compaction is a boundary, not a content predecessor. If the current attempt or
+the nearest prior content attempt is compaction, there is no predecessor and
+the comparison reason is `compaction_boundary`.
+
+A nearer accepted completed attempt whose account, provider, model,
+environment, or session differs is not skipped in favor of an older match.
+Key rotation is an `account_scope_digest` change. The caller records
+`scope_mismatch` when that nearer attempt existed but failed scope. No
+baseline yields `missing_baseline` or `first_request`. There is no false
+match.
+
+`retention_expired` is an explicit flag supplied on the candidate. That
+candidate is skipped. If it was the only candidate, the reason is
+`retention_expired`.
+
+A set `diagnostic_error` makes the comparison unavailable with reason
+`diagnostic_failure` and does not raise.
+
+## Prefix and fields
+
+The predecessor message fingerprint is compared with the same-length prefix of
+the current fingerprint. `append_only` is true only when that prefix is
+identical and the current fingerprint is at least as long.
+`first_changed_position` is the first index that differs, or null when the
+prior prefix matches. `matched_prior_length` is the prior length when that
+prefix matches, otherwise the length of the matching lead.
+
+Digest fields use `missing` when both sides lack a value, `new` when only the
+current attempt has it, `missing` when only the predecessor has it, `equal`
+when the digests match, and `changed` otherwise. Provider, account, and model
+use the same rule on their bounded identity values. Unavailable comparisons
+leave each field null. Null is not a `missing` or `equal` classification.
+
+When the current attempt carries both an ingress fingerprint and an outbound
+fingerprint, those lists are compared the same way. `relation` is `identical`
+or `changed`, so an adapter mutation is visible. One missing list leaves
+`ingress_outbound` null.
+
+`observed_difference` is `identity_changed` for provider, account, or model;
+then `prefix_changed` for the message prefix or instructions; then
+`tool_or_key_changed` for tools or the cache key; then `settings_changed` for
+settings, session headers, or retention. A provider-reported cause is copied
+onto the comparison and is not an observed difference. `backend_placement`
+stays `unknown`.
+
+`gap_seconds` is the current `completed_at` minus the predecessor
+`completed_at` when both are epoch seconds. It does not by itself make the
+comparison unavailable.
+
+## Ten minutes and first follow-up
+
+`ten_minute_convention_seconds` is `600`. That constant is a comparison
+convention for readers of the evidence. It is not a provider cache TTL, and
+this module does not apply it as one.
+
+Whether the first follow-up in a session should be classified as a miss is a
+classification concern. This module does not implement that classification.
+
+## Privacy
+
+`digest_pc16_text` returns a scoped HMAC-SHA256 hex digest. The key is
+process-stable. Provider-account hashes in this fork are unkeyed fingerprints
+of the selected credential, so they do not supply an HMAC server secret. When
+`LITELLM_SALT_KEY` or `LITELLM_MASTER_KEY` is set, the key is derived from
+that deployment secret. Otherwise the process uses a random key. The raw text
+is never the key and is never returned.
+
+`bound_pc16_request` accepts already-split fields and digests raw strings
+before storage. It drops raw messages, tool schemas, authorization headers,
+bearer tokens, API keys, and user labels. Stored content fields are digests.
+The accounting owner may set `retention_expired` on the bounded attempt; that
+flag is boolean and is not a secret.
+
+## Route limit
+
+Muse direct and `sota-meta`, and Nous direct and its aliases, use this same
+comparison once upstream attempt identity exists. This module does not probe
+live Muse or Nous. It compares bounded attempts the accounting owner supplies.
+It does not change Nous routing.
