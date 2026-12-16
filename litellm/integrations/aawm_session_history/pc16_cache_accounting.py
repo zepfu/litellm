@@ -1089,6 +1089,7 @@ _CALLER_VALIDATION_KEYS = (
     PC16_SERVER_VALIDATION_MARKER,
 )
 _PC16_PRINCIPAL_FIELDS = ("api_key_hash", "user_api_key_hash")
+_PC16_SERVER_PRINCIPAL_HASH_RE = re.compile(r"^(?:hashed-jwt-)?[0-9a-f]{64}$")
 _PC16_SETTINGS_KEYS = (
     "temperature",
     "top_p",
@@ -1609,31 +1610,25 @@ def _compaction_requested(metadata: Any, identity: Mapping[str, Any]) -> bool:
     return identity.get("dispatch_kind") == "compaction"
 
 
-def _verified_proxy_principal(user_api_key_dict: Any) -> bool:
-    """True when proxy auth carried a principal. ``UserAPIKeyAuth()`` does not."""
+def _server_hashed_principal(user_api_key_dict: Any) -> bool:
+    """True for a hash the server stored. An echoed bearer or user id is not one."""
 
     if user_api_key_dict is None:
         return False
-    for name in ("token", "api_key", "user_id", "end_user_id"):
-        value = getattr(user_api_key_dict, name, None)
-        if isinstance(value, str) and value.strip():
+    for name in ("token", "api_key", *_PC16_PRINCIPAL_FIELDS):
+        value = _attr(user_api_key_dict, name)
+        if isinstance(value, str) and _PC16_SERVER_PRINCIPAL_HASH_RE.fullmatch(value.strip()):
             return True
     return False
 
 
-def _codex_native_responses_request(request: Any) -> bool:
-    """Use the server Codex-native auth contract. Caller metadata is not it."""
+def _prompt_cache_auth_unverified(request: Any) -> bool:
+    """The permissive-auth flag is not a verified launch."""
 
-    try:
-        from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_oauth import (
-            _request_uses_codex_native_auth,
-        )
-    except Exception:  # noqa: BLE001 - a missing contract is unknown, not ordinary
+    state = getattr(request, "state", None)
+    if state is None:
         return False
-    try:
-        return bool(_request_uses_codex_native_auth(request))
-    except Exception:  # noqa: BLE001 - a failed contract read is unknown
-        return False
+    return getattr(state, "aawm_prompt_cache_auth_unverified", False) is True
 
 
 def _server_auto_review_established(request: Any, resolved_alias: Any) -> bool:
@@ -1713,32 +1708,48 @@ def _pop_matched_workload_tokens(metadata: dict[str, Any]) -> None:
 
 
 def without_pc16_process_markers(value: Any, _seen: set[int] | None = None) -> Any:
-    """Copy for logs and durable JSON. Classified fields stay; markers do not."""
+    """Drop process-marker keys. Other keys, including non-strings, stay.
+
+    A dict or list with no marker is returned as itself.
+    """
 
     if _seen is None:
         _seen = set()
     if isinstance(value, dict):
         identity = id(value)
         if identity in _seen:
-            return {}
+            return value
         _seen.add(identity)
-        cleaned = {
-            key: without_pc16_process_markers(item, _seen)
-            for key, item in value.items()
-            if isinstance(key, str) and key not in _PC16_PROCESS_MARKER_KEYS
-        }
+        rebuilt: dict[Any, Any] = {}
+        changed = False
+        for key, item in value.items():
+            if isinstance(key, str) and key in _PC16_PROCESS_MARKER_KEYS:
+                changed = True
+                continue
+            nested = without_pc16_process_markers(item, _seen)
+            if nested is not item:
+                changed = True
+            rebuilt[key] = nested
         _seen.discard(identity)
-        return cleaned
+        return rebuilt if changed else value
     if isinstance(value, list):
         identity = id(value)
         if identity in _seen:
-            return []
+            return value
         _seen.add(identity)
-        cleaned = [without_pc16_process_markers(item, _seen) for item in value]
+        rebuilt_list = [without_pc16_process_markers(item, _seen) for item in value]
+        changed = any(nested is not item for nested, item in zip(rebuilt_list, value, strict=True))
         _seen.discard(identity)
-        return cleaned
+        return rebuilt_list if changed else value
     if isinstance(value, tuple):
-        return tuple(without_pc16_process_markers(item, _seen) for item in value)
+        identity = id(value)
+        if identity in _seen:
+            return value
+        _seen.add(identity)
+        rebuilt_tuple = tuple(without_pc16_process_markers(item, _seen) for item in value)
+        changed = any(nested is not item for nested, item in zip(rebuilt_tuple, value, strict=True))
+        _seen.discard(identity)
+        return rebuilt_tuple if changed else value
     return value
 
 
@@ -1831,22 +1842,29 @@ def note_pc16_codex_responses_ingress(
     """Stamp one Codex Responses workload the server has already established.
 
     ``responses_api`` and the OpenAI ``/v1/responses`` passthrough call this.
-    An empty ``UserAPIKeyAuth`` does not. Caller ``thread_source``, alias
-    strings, and quota exemption are not read. Ordinary requires an
-    established Codex Responses workload and no child, review, or memory
-    ambiguity. ``subagent_header`` is a child a caller already established
-    on the server. A client ``x-openai-subagent`` header, user-agent, or
-    originator is not that association. With none, the request stays
-    unstamped: not ordinary and not subagent. The token is an in-process
-    object; a serialized copy is not this object.
+    Ordinary requires a verified server launch or an evidenced server route,
+    and no child, review, or memory ambiguity. A launch is a server-hashed
+    principal on a request the server did not mark
+    ``aawm_prompt_cache_auth_unverified``. The route is ``server_established``
+    from the inventory bind. Originator, user-agent, an echoed bearer,
+    ``user_id``, and that unverified flag are not either one. Codex-native
+    header checks stay a routing decision and are not read here.
+    ``subagent_header`` is a child a caller already established on the
+    server. A client ``x-openai-subagent`` header is not that association.
+    With none, the request stays unstamped. Quota exemption is not read.
+    The token is an in-process object.
     """
 
     if not isinstance(body, dict):
         return False
     headers = getattr(request, "headers", None)
-    auto_review = _server_auto_review_established(request, resolved_alias)
-    established = server_established or _codex_native_responses_request(request) or auto_review
-    needs_workload = _verified_proxy_principal(user_api_key_dict) and established
+    unverified = _prompt_cache_auth_unverified(request)
+    verified_launch = _server_hashed_principal(user_api_key_dict) and not unverified
+    evidenced_route = bool(server_established) and not unverified
+    auto_review = (verified_launch or evidenced_route) and _server_auto_review_established(
+        request, resolved_alias
+    )
+    needs_workload = verified_launch or evidenced_route
     metadata = _responses_metadata(
         body,
         create=needs_workload or _validation_header_present(headers),

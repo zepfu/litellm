@@ -50,18 +50,24 @@ and is not validation. A missing or other header does not select
 including `agent_memory`, is not a launch label. The shipped
 accounting path ignores caller `is_ordinary`, `is_subagent`,
 `is_auto_review`, `is_memory`, and `is_synthetic`. Ordinary is
-positive. The server stamps it for a verified principal only after
-it has established a Codex Responses workload and there is no
-child, review, or memory ambiguity. Codex-native auth or a direct
-inventory bind can establish that route. The bind proves the route.
-It does not prove ordinary work when child context is unresolved.
-Source is `ingress`, not `trusted_launch`. An empty
-`UserAPIKeyAuth`, `/v1/chat/completions`, a caller boolean, a
-body alias, or `thread_source` cannot set that token. Auto-review
-uses its own token only after the server resolves that alias or
-records the auto-review parent session. Subagent uses its token
-only when a caller passes a server-established subagent value into
-the ingress stamp. A client `x-openai-subagent` header, user-agent,
+positive. The server stamps it only for a verified server launch or
+an evidenced server route, and only when child, review, and memory
+context is unambiguous. A launch is a server-hashed principal on a
+request the server did not mark `aawm_prompt_cache_auth_unverified`.
+The route is the inventory bind the server already recorded.
+Originator, user-agent, an echoed bearer, `user_id`, and that
+unverified flag are not either one. Codex-native header checks
+remain routing and are not workload evidence. The bind proves the
+route. It does not prove ordinary work when child context is
+unresolved. The unverified flag keeps that bind from standing in
+for a hashed principal. Source is `ingress`, not `trusted_launch`.
+An empty `UserAPIKeyAuth`, `/v1/chat/completions`, a caller
+boolean, a body alias, or `thread_source` cannot set that token.
+Auto-review uses its own token only after the server resolves that
+alias or records the auto-review parent session. Subagent uses its
+token only when a caller passes a server-established subagent value
+into the ingress stamp. A client `x-openai-subagent` header,
+user-agent,
 or originator is not that association. With no server association,
 that client claim stays `unknown`: not ordinary and not subagent.
 Quota exemption is model review policy. It does not select
@@ -72,11 +78,12 @@ Server copies re-stamp the process token onto the metadata dict the
 callback reads, including the body a Muse early return actually
 uses. That return does not change the Muse route. A caller string,
 boolean, or copy that the server did not re-stamp stays unknown.
-Logging and durable JSON drop process-marker keys even when the
-value is a copied object `safe_json_dumps` would stringify.
-Classified flags remain. The builder still treats an explicit
-`launch_workload` argument as `trusted_launch` and one explicit
-ingress flag as `ingress`.
+Logging and durable JSON drop only process-marker keys, even when
+the value is a copied object `safe_json_dumps` would stringify.
+Unrelated keys stay, including non-string keys. A value with no
+marker is not copied. Classified flags remain. The builder still
+treats an explicit `launch_workload` argument as `trusted_launch`
+and one explicit ingress flag as `ingress`.
 
 `workload_source` is `trusted_launch`, `ingress`, `inferred`, or
 `absent`. `workload_confidence` is `high` or `low` for `inferred`

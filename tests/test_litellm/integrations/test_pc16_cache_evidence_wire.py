@@ -625,7 +625,7 @@ def _install_responses_route(monkeypatch: pytest.MonkeyPatch) -> dict:
     return {
         "routes": routes,
         "parsed": parsed,
-        "principal": UserAPIKeyAuth(user_id="codex-user"),
+        "principal": UserAPIKeyAuth(api_key="sk-pc16-server-principal"),
         "empty": UserAPIKeyAuth(),
         "headers": {"content-type": "application/json", "originator": "codex_cli"},
     }
@@ -875,7 +875,7 @@ def test_passed_server_subagent_value_is_subagent_at_the_callback() -> None:
     assert note_pc16_codex_responses_ingress(
         body,
         request=request,
-        user_api_key_dict=UserAPIKeyAuth(user_id="codex-user"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-pc16-server-principal"),
         server_established=True,
         subagent_header="server-child",
     )
@@ -1168,6 +1168,127 @@ async def test_responses_api_stamps_ordinary_for_verified_codex_principal(
     assert plain_body["metadata"].get("_pc16_ordinary_token") == "forged"
     plain_evidence = _callback_evidence(dict(plain_body["metadata"]))
     assert plain_evidence["classification"]["workload"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_unverified_permissive_bearer_stays_unknown_at_the_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    route = _install_responses_route(monkeypatch)
+    permissive = UserAPIKeyAuth(
+        api_key="permissive-bearer",
+        user_id="codex-user",
+        end_user_id="codex-end-user",
+    )
+    unverified = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        {
+            "content-type": "application/json",
+            "originator": "codex_cli",
+            "user-agent": "codex-cli",
+        },
+    )
+    unverified.state.aawm_prompt_cache_auth_unverified = True
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        unverified,
+        Response(),
+        permissive,
+    )
+    parsed = route["parsed"][-1]
+    assert "litellm_metadata" not in parsed
+    evidence = _callback_evidence(dict(parsed["metadata"]))
+    assert evidence["classification"]["workload"] == "unknown"
+    assert evidence["classification"]["workload_source"] == "absent"
+    assert evidence["classification"]["workload"] != "ordinary"
+
+    hashed_unverified = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        {
+            "content-type": "application/json",
+            "originator": "codex_cli",
+            "user-agent": "codex-cli",
+        },
+    )
+    hashed_unverified.state.aawm_prompt_cache_auth_unverified = True
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        hashed_unverified,
+        Response(),
+        route["principal"],
+    )
+    hashed_parsed = route["parsed"][-1]
+    assert "litellm_metadata" not in hashed_parsed
+    hashed_evidence = _callback_evidence(dict(hashed_parsed["metadata"]))
+    assert hashed_evidence["classification"]["workload"] == "unknown"
+    assert hashed_evidence["classification"]["workload_source"] == "absent"
+
+    recognized = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        {"content-type": "application/json", "originator": "not-a-codex-client"},
+    )
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        recognized,
+        Response(),
+        route["principal"],
+    )
+    ordinary = _callback_evidence(route["parsed"][-1]["litellm_metadata"])
+    assert ordinary["classification"]["workload"] == "ordinary"
+    assert ordinary["classification"]["workload_source"] == "ingress"
+
+
+@pytest.mark.asyncio
+async def test_process_marker_removal_keeps_non_string_keys_at_the_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        without_pc16_process_markers,
+    )
+
+    nested = {1: "one", 2: "two"}
+    untouched = {"keep": nested}
+    assert without_pc16_process_markers(untouched) is untouched
+    assert untouched["keep"][1] == "one"
+    assert untouched["keep"][2] == "two"
+
+    route = _install_responses_route(monkeypatch)
+    request = _http_request(
+        "/openai_passthrough/v1/responses",
+        _untrusted_ordinary_body(),
+        {"content-type": "application/json", "originator": "not-a-codex-client"},
+    )
+    await route["routes"].openai_proxy_route(
+        "v1/responses",
+        request,
+        Response(),
+        route["principal"],
+    )
+    metadata = route["parsed"][-1]["litellm_metadata"]
+    metadata["keep"] = nested
+    metadata[3] = "three"
+    stripped = without_pc16_process_markers(metadata)
+    assert stripped is not metadata
+    assert "_pc16_ordinary_token" not in stripped
+    assert stripped["keep"] is nested
+    assert stripped["keep"] == {1: "one", 2: "two"}
+    assert stripped[3] == "three"
+    assert metadata["keep"] is nested
+    evidence = _callback_evidence(metadata)
+    assert evidence["classification"]["workload"] == "ordinary"
+    assert evidence["classification"]["workload_source"] == "ingress"
+    assert metadata["keep"][1] == "one"
+    assert metadata["keep"][2] == "two"
+    assert metadata[3] == "three"
 
 
 async def _async_none(*_args, **_kwargs):
