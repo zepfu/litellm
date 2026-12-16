@@ -750,7 +750,8 @@ names, route, timing, and `evidence_limits`. Predecessor ids, timing, and
 counters are present only for a trusted link. Each detail also carries
 `comparison_reason`, `observed_difference`, and `attributed_cause`. Those
 three are closed tokens or the literal `unknown`. `comparison_reason` keeps
-`final_wire_unavailable`. Any other comparison string is `unknown`.
+`final_wire_unavailable` and every closed reason already recognized.
+Unrecognized reasons remain `unknown`.
 `removed` is an observed difference. Free text is not copied. A detail never
 includes raw messages, tool schemas, cache keys, or credentials.
 
