@@ -8,13 +8,16 @@ does not route, bill, or rewrite historical rows.
 from __future__ import annotations
 
 import contextvars
+import hmac
 import importlib
 import inspect
 import json
 import re
+import secrets
 from collections.abc import Mapping
 from datetime import datetime
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -791,11 +794,37 @@ def _int_or_none(value: Any) -> int | None:
 # Same strings as litellm.router. Importing the router here would cycle.
 _ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
 _ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
+_ROUTER_INVOCATION_MAC_KEY = secrets.token_bytes(32)
+_EXPLICIT_UNSENT_STATES = frozenset(
+    {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"}
+)
+
+
+def mint_router_invocation_secret() -> str:
+    """Secret only ``_begin_router_invocation_retries`` asks this process to mint.
+
+    The value is JSON-safe and survives deepcopy. A caller who repeats one
+    string on the list and the metadata cannot produce the MAC.
+    """
+
+    nonce = secrets.token_hex(16)
+    mac = hmac.new(_ROUTER_INVOCATION_MAC_KEY, nonce.encode("ascii"), sha256).hexdigest()
+    return f"{nonce}{mac}"
+
+
+def router_invocation_secret_was_minted(secret: str) -> bool:
+    """True when this process minted ``secret`` during router retry setup."""
+
+    if not isinstance(secret, str) or len(secret) != 96:
+        return False
+    nonce, mac = secret[:32], secret[32:]
+    expected = hmac.new(_ROUTER_INVOCATION_MAC_KEY, nonce.encode("ascii"), sha256).hexdigest()
+    return hmac.compare_digest(expected, mac)
 
 
 def _invocation_secret(source: Mapping[str, Any]) -> str | None:
     secret = source.get(_ROUTER_INVOCATION_SECRET_KEY)
-    if isinstance(secret, str) and secret.strip():
+    if router_invocation_secret_was_minted(secret):
         return secret
     return None
 
@@ -3376,6 +3405,47 @@ def _evidence_for_spec(
     )
 
 
+def _explicit_unsent_override(
+    metadata: Mapping[str, Any],
+    call: Mapping[str, Any],
+    matched_spec: Mapping[str, Any] | None,
+) -> bool:
+    """Flags that stay unsent even when a callback still carries token counts."""
+
+    if isinstance(matched_spec, Mapping) and matched_spec.get("terminal_outcome") == "unsent":
+        return True
+    if metadata.get("dispatch_state") in _EXPLICIT_UNSENT_STATES:
+        return True
+    for key in ("exception", "original_exception"):
+        if _provider_call_attempted(call.get(key)) is False:
+            return True
+    namespace = metadata.get("codex_prompt_cache_v1")
+    attempts = namespace.get("attempts") if isinstance(namespace, Mapping) else None
+    return server_sealed_attempts_are_unsent(attempts)
+
+
+def _relabel_billed_pre_send_as_failed(
+    identity: dict[str, Any],
+    metadata: Mapping[str, Any],
+    call: Mapping[str, Any],
+    matched_spec: Mapping[str, Any] | None,
+    usage: Any,
+) -> None:
+    """A row that keeps provider usage is a failed send, not an unsent preflight.
+
+    The exact message may sit on ``exception`` while the tokens sit on the
+    response. An explicit preflight flag, dispatch state, or unsent seal wins.
+    """
+
+    if identity.get("terminal_outcome") != "unsent":
+        return
+    if _explicit_unsent_override(metadata, call, matched_spec):
+        return
+    if not _value_has_native_usage({"usage": usage}):
+        return
+    identity["terminal_outcome"] = "failed"
+
+
 def _discard_caller_pc16_metadata(metadata: dict[str, Any]) -> None:
     """Drop caller evidence before the server diagnostic is computed."""
 
@@ -3433,6 +3503,7 @@ def attach_pc16_generation_evidence(
         identity = _retarget_same_call_retry(identity, sealed_specs, call)
         matched_spec = _matched_sealed_spec(sealed_specs, identity, call)
         usage = _usage_for_matched_seal(identity, matched_spec, usage)
+        _relabel_billed_pre_send_as_failed(identity, metadata, call, matched_spec, usage)
         _assign_attempt_clocks(identity, matched_spec, call)
         if usage is None and isinstance(matched_spec, Mapping) and matched_spec.get("native_usage"):
             usage = matched_spec.get("native_usage")

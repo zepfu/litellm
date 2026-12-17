@@ -245,9 +245,14 @@ def _begin_router_invocation_retries(metadata: dict) -> None:
     """Replace a caller retry list and secret with this invocation's own.
 
     The secret is JSON-safe so a callback deepcopy still matches. object() does not.
+    Only a secret minted here is accepted as this invocation's retry history.
     """
 
-    metadata[_ROUTER_INVOCATION_SECRET_KEY] = uuid.uuid4().hex
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        mint_router_invocation_secret,
+    )
+
+    metadata[_ROUTER_INVOCATION_SECRET_KEY] = mint_router_invocation_secret()
     metadata[_ROUTER_INVOCATION_RETRIES_KEY] = []
 
 

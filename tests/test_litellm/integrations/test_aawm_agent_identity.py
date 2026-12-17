@@ -10190,6 +10190,49 @@ def test_log_failure_event_exact_pre_send_message_with_usage_stays_billed(monkey
     assert queued_record["response_cost_usd"] == pytest.approx(0.002)
 
 
+@pytest.mark.parametrize(
+    "exception",
+    [
+        {"error": {"code": 503, "message": "pre_send_aborted"}},
+        {"error": {"message": "pre_send_aborted"}},
+    ],
+)
+def test_log_failure_event_billed_pre_send_on_the_exception_stays_failed(
+    monkeypatch,
+    exception: dict,
+) -> None:
+    logger = AawmAgentIdentity()
+    kwargs = _base_kwargs()
+    kwargs["model"] = "openrouter/meta-llama/llama-3.3-70b-instruct"
+    kwargs["custom_llm_provider"] = "openrouter"
+    kwargs["litellm_call_id"] = "call-billed-pre-send-exception"
+    kwargs["response_cost"] = 0.002
+    kwargs["exception"] = exception
+    kwargs["litellm_params"]["metadata"]["session_id"] = "session-billed-pre-send-exception"
+    kwargs["litellm_params"]["metadata"]["response_cost"] = 0.002
+    enqueue_mock = MagicMock()
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        enqueue_mock,
+    )
+
+    logger.log_failure_event(
+        kwargs=kwargs,
+        response_obj={"usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26}},
+        start_time="2026-05-14T12:00:00Z",
+        end_time="2026-05-14T12:00:01Z",
+    )
+
+    queued_record = enqueue_mock.call_args.args[0]
+    evidence = queued_record["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "failed"
+    assert all(item["terminal_outcome"] == "failed" for item in evidence["attempts"].values())
+    assert queued_record["input_tokens"] == 21
+    assert queued_record["output_tokens"] == 5
+    assert queued_record["total_tokens"] == 26
+    assert queued_record["response_cost_usd"] == pytest.approx(0.002)
+
+
 def test_log_failure_event_pre_send_mention_stays_a_billed_failure(monkeypatch) -> None:
     logger = AawmAgentIdentity()
     kwargs = _base_kwargs()

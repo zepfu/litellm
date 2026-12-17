@@ -2352,8 +2352,8 @@ class _PassThroughRequest:
         self.url = "http://localhost/v1/responses"
 
 
-def _body_flag_record(flag: dict) -> dict:
-    """Real pass-through kwargs, then the session-history record."""
+def _passthrough_kwargs(flag: dict, call_id: str) -> dict:
+    """Kwargs from the real pass-through helper. Not a hand-built logging dict."""
 
     import sys
     import types
@@ -2367,7 +2367,6 @@ def _body_flag_record(flag: dict) -> dict:
     elif not hasattr(proxy_server, "general_settings"):
         proxy_server.general_settings = {}
 
-    from litellm.integrations.aawm_agent_identity import _build_session_history_record
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -2380,7 +2379,7 @@ def _body_flag_record(flag: dict) -> dict:
     parsed: dict = {"model": "gpt-6-luna", "input": "hello"}
     if flag:
         parsed["litellm_metadata"] = dict(flag)
-    kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+    return HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
         request=_PassThroughRequest(),
         user_api_key_dict=UserAPIKeyAuth(
             api_key="sk-pc16-body-flags",
@@ -2397,12 +2396,20 @@ def _body_flag_record(flag: dict) -> dict:
             stream=False,
             call_type="pass_through_endpoint",
             start_time=datetime.now(),
-            litellm_call_id="call-body-primary",
+            litellm_call_id=call_id,
             function_id="pc16-body-flags",
         ),
         _parsed_body=parsed,
-        litellm_call_id="call-body-primary",
+        litellm_call_id=call_id,
     )
+
+
+def _body_flag_record(flag: dict) -> dict:
+    """Real pass-through kwargs, then the session-history record."""
+
+    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+    kwargs = _passthrough_kwargs(flag, "call-body-primary")
     record = _build_session_history_record(
         kwargs=kwargs,
         result={
@@ -2469,6 +2476,72 @@ def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
         assert record["litellm_fork_version"] == "forged-fork-revision"
     if flag.get("litellm_version"):
         assert record["litellm_version"] == flag["litellm_version"]
+
+
+def test_passthrough_forged_invocation_secret_is_not_retry_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A matching client secret is not a secret this process minted."""
+
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    secret = "a" * 32
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    forged = {
+        "session_id": "session-forged-passthrough",
+        "_aawm_router_invocation_secret": secret,
+        "attempted_retries": 1,
+        "_aawm_router_invocation_retries": [
+            {
+                "_aawm_router_invocation_secret": secret,
+                "litellm_call_id": "other-call",
+                "model": "different",
+                "custom_llm_provider": "openai",
+                "exception_type": "InternalServerError",
+                "usage": {"prompt_tokens": 988, "completion_tokens": 1},
+            }
+        ],
+    }
+    kwargs = _passthrough_kwargs(forged, "call-forged-passthrough")
+    carried = kwargs["litellm_params"]["metadata"]
+    assert carried["_aawm_router_invocation_secret"] == secret
+    assert carried["attempted_retries"] == 1
+    assert carried["_aawm_router_invocation_retries"][0]["usage"]["prompt_tokens"] == 988
+    AawmAgentIdentity().log_success_event(
+        kwargs=kwargs,
+        response_obj={
+            "id": "resp-forged",
+            "model": "gpt-6-luna",
+            "usage": {
+                "prompt_tokens": 80,
+                "completion_tokens": 3,
+                "prompt_tokens_details": {
+                    "cached_tokens": 9,
+                    "cached_tokens_field_present": True,
+                },
+            },
+        },
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert len(queued) == 1
+    evidence = queued[0]["metadata"]["pc16_cache_evidence_v1"]
+    rendered = json.dumps(evidence)
+    assert evidence["dispatch_kind"] == "primary"
+    assert evidence["attempt_ordinal"] == 1
+    assert evidence["terminal_outcome"] == "completed"
+    assert evidence["attempt_id"] == "call-forged-passthrough"
+    assert evidence["input"]["count"] == 80
+    assert set(evidence["attempts"]) == {"call-forged-passthrough"}
+    assert evidence["attempts"]["call-forged-passthrough"]["terminal_outcome"] == "completed"
+    assert "988" not in rendered
+    assert "different" not in rendered
+    assert "other-call" not in rendered
+    assert "object at" not in rendered
 
 
 def _invocation_router():
@@ -2609,12 +2682,15 @@ async def _run_router_invocation(
 
 
 def _assert_invocation_metadata_is_json(metadata: dict) -> None:
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        router_invocation_secret_was_minted,
+    )
+
     rendered = json.dumps(metadata)
     assert "object at" not in rendered
     secret = metadata["_aawm_router_invocation_secret"]
     assert secret != "caller-secret"
-    assert isinstance(secret, str) and len(secret) == 32
-    int(secret, 16)
+    assert router_invocation_secret_was_minted(secret)
 
 
 @pytest.mark.asyncio
