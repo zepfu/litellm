@@ -1883,6 +1883,172 @@ def test_caller_unsent_flag_keeps_provider_usage_with_and_without_a_seal(
     assert sealed_attempts["call-unsent-sealed"]["cached_read"]["count"] == 4
 
 
+def _caller_previous_entry(call_id: str, ordinal: int, prompt_tokens: int) -> dict:
+    return {
+        "model": "gpt-6-luna",
+        "custom_llm_provider": "openai",
+        "exception_type": "InternalServerError",
+        "litellm_call_id": call_id,
+        "metadata": {"attempted_retries": ordinal - 1},
+        "usage": _native_provider_usage(prompt_tokens, 0, 1),
+    }
+
+
+def test_unsealed_failure_does_not_store_a_caller_988_attempt() -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+
+    call_id = "call-unsealed-988"
+    usage = _native_provider_usage(40, 4)
+    metadata = {
+        "session_id": "session-unsealed-988",
+        "logical_call_id": "logical-unsealed-988",
+        "previous_models": [_caller_previous_entry(call_id, 1, 988)],
+        "usage_input_tokens": 40,
+        "usage_output_tokens": 0,
+        "usage_total_tokens": 40,
+        "response_cost": 0.002,
+    }
+    record = identity._pc16_failure_generation_record(
+        {
+            "litellm_call_id": call_id,
+            "custom_llm_provider": "openai",
+            "model": "gpt-6-luna",
+            "response_cost": 0.002,
+            "exception": RuntimeError("upstream failed"),
+            "litellm_params": {"metadata": metadata},
+            "standard_logging_object": {
+                "metadata": {},
+                "request_tags": [],
+                "response_cost": 0.002,
+                "response": {"usage": usage},
+            },
+        },
+        {"usage": usage},
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert record is not None
+    attempts = record["metadata"]["pc16_cache_evidence_v1"]["attempts"]
+    assert set(attempts) == {call_id}
+    assert attempts[call_id]["input"]["count"] == 40
+    assert attempts[call_id]["cached_read"]["count"] == 4
+    assert record["input_tokens"] == 40
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+
+
+def test_same_call_caller_tail_does_not_replace_the_failed_seal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_id = "call-seal-repeat"
+    metadata = _publish_native_failure(
+        monkeypatch,
+        logical="verified-logical",
+        call_id=call_id,
+        outcome="failed",
+    )
+    metadata["previous_models"] = [
+        _caller_previous_entry(call_id, 1, 988),
+        _caller_previous_entry(call_id, 2, 989),
+        _caller_previous_entry(call_id, 3, 990),
+    ]
+    record = _native_failure_record(metadata, call_id)
+    assert record is not None
+    attempts = record["metadata"]["pc16_cache_evidence_v1"]["attempts"]
+    assert set(attempts) == {call_id}
+    attempt = attempts[call_id]
+    assert attempt["terminal_outcome"] == "failed"
+    assert attempt["input"]["count"] == 40
+    assert attempt["cached_read"]["count"] == 4
+    assert isinstance(attempt["started_at"], (int, float))
+    assert isinstance(attempt["completed_at"], (int, float))
+    assert record["input_tokens"] == 40
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+
+
+def test_output_only_usage_survives_a_caller_unsent_label() -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+
+    usage = {"prompt_tokens": 0, "completion_tokens": 8, "total_tokens": 8}
+    base = {
+        "session_id": "session-output-only",
+        "logical_call_id": "logical-output-only",
+    }
+
+    def _record(metadata: dict):
+        return identity._pc16_failure_generation_record(
+            {
+                "litellm_call_id": "call-output-only",
+                "custom_llm_provider": "openai",
+                "model": "gpt-6-luna",
+                "response_cost": 0.002,
+                "exception": RuntimeError("upstream failed"),
+                "litellm_params": {"metadata": metadata},
+                "standard_logging_object": {
+                    "metadata": {},
+                    "request_tags": [],
+                    "response_cost": 0.002,
+                    "response": {"usage": usage},
+                },
+            },
+            {"usage": usage},
+            "2026-12-16T00:00:00Z",
+            "2026-12-16T00:00:01Z",
+        )
+
+    control = _record(dict(base))
+    flagged = _record({**base, "terminal_outcome": "unsent"})
+    assert control is not None and flagged is not None
+    assert control["output_tokens"] == flagged["output_tokens"] == 8
+    assert control["response_cost_usd"] == pytest.approx(0.002)
+    assert flagged["response_cost_usd"] == pytest.approx(0.002)
+    assert flagged["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+
+
+def test_response_object_not_dispatched_is_unsent_without_a_kwargs_exception() -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+    from litellm.proxy._types import ProxyException
+
+    response_obj = ProxyException(
+        message="provider was not called",
+        type="invalid_request_error",
+        param="model",
+        code=400,
+    )
+    response_obj.attempted_provider_call = False
+    usage = _native_provider_usage(40, 4, 8)
+    record = identity._pc16_failure_generation_record(
+        {
+            "litellm_call_id": "call-response-unsent",
+            "custom_llm_provider": "openai",
+            "model": "gpt-6-luna",
+            "response_cost": 0.002,
+            "litellm_params": {
+                "metadata": {
+                    "session_id": "session-response-unsent",
+                    "logical_call_id": "logical-response-unsent",
+                    "usage_input_tokens": 40,
+                    "usage_output_tokens": 8,
+                    "response_cost": 0.002,
+                }
+            },
+            "standard_logging_object": {
+                "metadata": {},
+                "request_tags": [],
+                "response_cost": 0.002,
+                "response": {"usage": usage},
+            },
+        },
+        response_obj,
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert record is not None
+    assert record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
+    assert record["input_tokens"] == 0
+    assert record["output_tokens"] == 0
+    assert record.get("response_cost_usd") in (None, 0, 0.0)
+
+
 def test_caller_previous_models_do_not_displace_the_sealed_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

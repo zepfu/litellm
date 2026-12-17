@@ -1293,8 +1293,9 @@ _PC16_AUTO_REVIEW_ALIASES = frozenset(
     {"codex-auto-review", "auto-review", "chatgpt/codex-auto-review"}
 )
 _PC16_PROVIDER_SEND = "pc16_provider_send"
-# Router.log_retry keeps at most this many previous_models. List position is
-# not an attempt ordinal once the oldest entries have been dropped.
+# Router.log_retry pops only when the list is already longer than 3, then
+# appends, so the instance list holds four entries. Three distinct sealed
+# survivors are still the capped tail. Length alone is not that tail.
 _ROUTER_PREVIOUS_MODEL_CAP = 3
 _PC16_SESSION_RELATIONS = frozenset({"new_session", "idle_gap", "scope_change", "same_session", "unknown"})
 _CALLER_VALIDATION_KEYS = (
@@ -3033,6 +3034,12 @@ def _bind_sealed_identity(
             merged["sort"] = match.get("attempt_ordinal")
         if match.get("dispatch_kind") in _DISPATCH_KINDS:
             merged["dispatch_kind"] = match.get("dispatch_kind")
+        outcome = match.get("terminal_outcome")
+        if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
+            merged["terminal_outcome"] = outcome
+        # The seal owns the clocks. A caller list must not replace them.
+        merged["started_at"] = match.get("started_at")
+        merged["completed_at"] = match.get("completed_at")
         if merged.get("native_usage") is None and match.get("native_usage") is not None:
             merged["native_usage"] = match.get("native_usage")
         bound.append(merged)
@@ -3043,22 +3050,23 @@ def _capped_previous_matches_seals(
     previous: list[dict[str, Any]],
     sealed: list[dict[str, Any]],
 ) -> bool:
-    """True when a full router tail names sealed calls. A shorter caller list does not."""
+    """True when every tail entry is a different seal. One call repeated is not."""
 
     if len(previous) < _ROUTER_PREVIOUS_MODEL_CAP:
         return False
-    sealed_calls: set[str] = set()
-    for spec in sealed:
-        call_id = _clean_text(spec.get("litellm_call_id"))
-        if call_id is not None:
-            sealed_calls.add(call_id)
-    if not sealed_calls:
-        return False
+    used: set[int] = set()
     for spec in previous:
-        call_id = _clean_text(spec.get("litellm_call_id"))
-        if call_id is None or call_id not in sealed_calls:
+        match = _match_sealed_attempt(spec, sealed, used)
+        if match is None:
             return False
+        used.add(id(match))
     return True
+
+
+def _callback_recorded_failure(kwargs: Mapping[str, Any]) -> bool:
+    """This callback already failed. Caller history is not another dispatch."""
+
+    return kwargs.get("exception") is not None or kwargs.get("original_exception") is not None
 
 
 def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -3067,9 +3075,12 @@ def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) ->
     if not previous:
         return sealed
     if not sealed:
+        # A failed callback is this send. Do not store a caller attempt or its tokens.
+        if _callback_recorded_failure(kwargs):
+            return sealed
         return previous
-    # A capped router tail may bind onto the seals it still names. Any other
-    # caller previous_models list must not replace sealed ordinals or usage.
+    # A capped router tail may bind onto the distinct seals it still names.
+    # Any other caller list must not replace sealed counts, clocks, or outcomes.
     if _capped_previous_matches_seals(previous, sealed):
         return _bind_sealed_identity(previous, sealed)
     return sealed
