@@ -1,23 +1,30 @@
 """Generated transport rules follow the published compose bindings."""
 
+import re
 import subprocess
 from pathlib import Path
 
+import yaml
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO_ROOT / "scripts" / "litellm-dev-transport.sh"
+_SERVICES = {
+    "docker-compose.dev.yml": "litellm-dev",
+    "docker-compose.alpha.yml": "litellm-alpha",
+}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def _published_vip_ports(compose_name: str) -> set[tuple[str, str]]:
-    bindings: set[tuple[str, str]] = set()
-    for line in (_REPO_ROOT / compose_name).read_text(encoding="utf-8").splitlines():
-        entry = line.strip().removeprefix("- ").strip("'\"")
-        if entry.count(":") != 2 or not entry[0].isdigit():
+def _published_binding(compose_name: str, service_name: str) -> tuple[str, int]:
+    document = yaml.safe_load((_REPO_ROOT / compose_name).read_text(encoding="utf-8"))
+    bindings = set()
+    for entry in document["services"][service_name]["ports"]:
+        host, host_port, container_port = str(entry).rsplit(":", 2)
+        if host in _LOOPBACK_HOSTS or host_port != container_port:
             continue
-        host, port, container_port = entry.split(":")
-        if host in {"127.0.0.1", "0.0.0.0"} or port != container_port:
-            continue
-        bindings.add((host, port))
-    return bindings
+        bindings.add((host, int(host_port)))
+    (binding,) = bindings
+    return binding
 
 
 def _render_rules() -> str:
@@ -37,25 +44,26 @@ def _chain_text(rules: str, chain_name: str) -> str:
     return " ".join(line.strip() for line in lines[start + 1 : end])
 
 
-def test_render_rules_follow_published_compose_bindings() -> None:
-    dev_bindings = _published_vip_ports("docker-compose.dev.yml")
-    alpha_bindings = _published_vip_ports("docker-compose.alpha.yml")
-    assert len({*dev_bindings, *alpha_bindings}) == 2
-
-    published = dev_bindings | alpha_bindings
-    vips = {host for host, _port in published}
-    assert len(vips) == 1
-    vip = next(iter(vips))
-    dev_port = next(port for host, port in dev_bindings if host == vip)
-    ports = sorted(int(port) for _host, port in published)
+def test_render_rules_follow_published_service_ports() -> None:
+    dev_vip, dev_port = _published_binding("docker-compose.dev.yml", _SERVICES["docker-compose.dev.yml"])
+    alpha_vip, alpha_port = _published_binding("docker-compose.alpha.yml", _SERVICES["docker-compose.alpha.yml"])
+    assert dev_vip == alpha_vip
+    published_ports = {dev_port, alpha_port}
 
     rules = _render_rules()
     pre_dnat = _chain_text(rules, "pre_dnat")
     mark_clear = _chain_text(rules, "postroute_mark_clear")
+    (original_ports,) = re.findall(r"ct original proto-dst \{([^}]*)\}", mark_clear)
+    rendered_ports = {int(port) for port in original_ports.replace(",", " ").split()}
 
-    assert pre_dnat.count("drop") == 1
-    assert f"ip daddr {vip} tcp dport {dev_port}" in pre_dnat
-    assert str(next(port for port in ports if port != int(dev_port))) not in pre_dnat
-    assert "drop" not in mark_clear
-    assert f"ct original ip daddr {vip}" in mark_clear
-    assert all(str(port) in mark_clear for port in ports)
+    assert rendered_ports == published_ports
+    assert re.search(
+        r"ip saddr 100\.64\.0\.0/10 meta l4proto tcp\s+"
+        rf"ct original ip daddr {re.escape(dev_vip)}\s+"
+        r"ct original proto-dst \{[^}]*\}\s+"
+        r"meta mark & 0x00040000 == 0x00040000\s+"
+        r"meta mark set meta mark & 0xfffbffff",
+        mark_clear,
+    )
+    assert f"ip daddr {dev_vip} tcp dport {dev_port}" in pre_dnat
+    assert str(alpha_port) not in pre_dnat
