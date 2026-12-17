@@ -10191,15 +10191,29 @@ def test_log_failure_event_exact_pre_send_message_with_usage_stays_billed(monkey
 
 
 @pytest.mark.parametrize(
-    "exception",
+    ("exception", "response_obj"),
     [
-        {"error": {"code": 503, "message": "pre_send_aborted"}},
-        {"error": {"message": "pre_send_aborted"}},
+        (
+            {"error": {"code": 503, "message": "pre_send_aborted"}},
+            {"usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26}},
+        ),
+        (
+            {"error": {"message": "pre_send_aborted"}},
+            {"usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26}},
+        ),
+        (
+            RuntimeError("pre_send_aborted"),
+            {
+                "error": {"code": 503, "message": "pre_send_aborted"},
+                "usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26},
+            },
+        ),
     ],
 )
 def test_log_failure_event_billed_pre_send_on_the_exception_stays_failed(
     monkeypatch,
-    exception: dict,
+    exception: object,
+    response_obj: dict,
 ) -> None:
     logger = AawmAgentIdentity()
     kwargs = _base_kwargs()
@@ -10218,7 +10232,7 @@ def test_log_failure_event_billed_pre_send_on_the_exception_stays_failed(
 
     logger.log_failure_event(
         kwargs=kwargs,
-        response_obj={"usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26}},
+        response_obj=response_obj,
         start_time="2026-05-14T12:00:00Z",
         end_time="2026-05-14T12:00:01Z",
     )
