@@ -3073,6 +3073,14 @@ def _pc16_structured_error_message(value: Any) -> str:
     return message if isinstance(message, str) else ""
 
 
+def _pc16_response_was_not_dispatched(value: Any) -> bool:
+    """True when the failure object itself says the provider was not called."""
+
+    if value is None or isinstance(value, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
+        return False
+    return getattr(value, "attempted_provider_call", None) is False
+
+
 def _pc16_text_marks_unsent(value: Any) -> bool:
     lowered = " ".join(
         (
@@ -3098,7 +3106,9 @@ def _pc16_callback_has_native_usage(kwargs: Any, response_obj: Any) -> bool:
         count = part.get("count") if isinstance(part, dict) else None
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
             return True
-    return False
+    # Output-only usage is still provider usage. A caller unsent label must not drop it.
+    output_tokens = _extract_completion_tokens(usage)
+    return isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens > 0
 
 
 def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
@@ -3218,9 +3228,13 @@ def _pc16_failure_generation_record(
             build_kwargs.get("exception") is None
             and build_kwargs.get("original_exception") is None
         ):
-            message = _pc16_structured_error_message(response_obj)
-            if message and _pc16_text_marks_unsent(message):
-                build_kwargs["exception"] = {"error": {"message": message}}
+            # The failure object may be response_obj only. Identity reads kwargs.
+            if _pc16_response_was_not_dispatched(response_obj):
+                build_kwargs["exception"] = response_obj
+            else:
+                message = _pc16_structured_error_message(response_obj)
+                if message and _pc16_text_marks_unsent(message):
+                    build_kwargs["exception"] = {"error": {"message": message}}
     elif (
         kwargs.get("exception") is None
         and kwargs.get("original_exception") is None
@@ -3417,6 +3431,7 @@ def _install_record_functions() -> None:
         "_pc16_metadata_from_kwargs",
         "_pc16_status_text",
         "_pc16_structured_error_message",
+        "_pc16_response_was_not_dispatched",
         "_pc16_text_marks_unsent",
         "_pc16_callback_has_native_usage",
         "_pc16_failure_is_unsent",
