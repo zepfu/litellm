@@ -597,9 +597,12 @@ to the 1-hour window and the 24-hour window.
 
 The scheduled Thoth observer does not use that default.
 `prompt_cache_query_window` from THOTH-142 `9bb36bdc` passes
-`--statement-timeout-seconds 45` on both the current 1-hour window and the
-preceding 24-hour window, together with `--workload ordinary --phase warm
---limit 200` and without `--details`.
+`--statement-timeout-seconds 45`, `--workload ordinary`, `--phase warm`,
+`--limit 200`, and no `--details` on each query it runs.
+The live observer omits the preceding 24-hour baseline when a successful,
+valid current report has complete coverage and a literal empty groups
+array. No baseline comparison or recovery is inferred. Nonempty groups
+and incomplete coverage still require the prior window.
 
 `--via-docker` runs that container as the current user and refuses every
 database except `aawm_tristore`. In-cluster hostnames do not resolve on this
