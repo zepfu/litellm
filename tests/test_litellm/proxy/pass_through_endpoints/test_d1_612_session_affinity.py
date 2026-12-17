@@ -1525,15 +1525,24 @@ async def test_redis_failure_fail_closed_before_egress() -> None:
 
 
 @pytest.mark.asyncio
-async def test_real_redis_session_owner_failure_raises_409_before_openai_egress() -> None:
+@pytest.mark.parametrize(
+    ("get_error", "expected_get_count"),
+    [
+        (redis.exceptions.ConnectionError("redis unavailable"), 1),
+        (redis.exceptions.TimeoutError("redis read timed out"), 2),
+    ],
+    ids=["connection_error", "persistent_timeout"],
+)
+async def test_real_redis_session_owner_failure_raises_409_before_openai_egress(
+    get_error: Exception,
+    expected_get_count: int,
+) -> None:
     from types import SimpleNamespace
 
     from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pte
 
     async_redis_client = AsyncMock()
-    async_redis_client.get.side_effect = redis.exceptions.ConnectionError(
-        "redis unavailable"
-    )
+    async_redis_client.get.side_effect = get_error
     with patch(
         "litellm._redis.get_redis_client",
         return_value=MagicMock(),
@@ -1584,14 +1593,61 @@ async def test_real_redis_session_owner_failure_raises_409_before_openai_egress(
             url=request.url,
         )
 
-    assert async_redis_client.get.await_count == 1
+    assert async_redis_client.get.await_count == expected_get_count
     async_redis_client.set.assert_not_awaited()
+    async_redis_client.eval.assert_not_awaited()
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail["error"]["code"] == (
         "aawm_session_owner_redispatch_required"
     )
     assert exc_info.value.detail["redispatch_required"] is True
     assert exc_info.value.detail["attempted_provider_call"] is False
+
+
+@pytest.mark.asyncio
+async def test_session_owner_timeout_retry_recovers_owned_guard() -> None:
+    redis_cache = _FakeRedisCache()
+    attrs = _full_attrs()
+    with _patch_dual(redis_cache), patch.object(
+        durable_mod, "get_aawm_alias_routing_state_namespace", return_value="ns"
+    ):
+        reserved = await sa.guard_session_owner_before_egress(
+            session_identity="sess-redis-timeout-recovery",
+            requested_attributes=attrs,
+        )
+        promoted = await sa.promote_session_owner_reservation(
+            session_identity="sess-redis-timeout-recovery",
+            reservation_token=reserved.reservation_token,
+            attributes=attrs,
+        )
+    assert promoted.outcome is sa.SessionOwnerMutationOutcome.PROMOTED
+
+    original_get = redis_cache._client.get
+    get_calls = 0
+    set_calls_before_retry = len(redis_cache.set_calls)
+    eval_calls_before_retry = redis_cache.renewal_calls
+
+    async def get_with_one_timeout(name: str) -> Any:
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls == 1:
+            raise redis.exceptions.TimeoutError("redis read timed out")
+        return await original_get(name)
+
+    with _patch_dual(redis_cache), patch.object(
+        durable_mod, "get_aawm_alias_routing_state_namespace", return_value="ns"
+    ), patch.object(redis_cache._client, "get", side_effect=get_with_one_timeout):
+        guard = await sa.guard_session_owner_before_egress(
+            session_identity="sess-redis-timeout-recovery",
+            requested_attributes=attrs,
+        )
+
+    assert get_calls == 2
+    assert guard.decision is sa.SessionOwnerGuardDecision.COMPATIBLE_OWNER
+    assert guard.held_reservation is False
+    assert guard.owner_record == promoted.owner_record
+    assert len(redis_cache.set_calls) == set_calls_before_retry
+    assert redis_cache.renewal_calls == eval_calls_before_retry
 
 
 @pytest.mark.asyncio

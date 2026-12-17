@@ -47,6 +47,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Awaitable, Callable, Mapping, Optional, TypeVar, cast
 
+import redis.exceptions
 from fastapi import HTTPException
 
 from litellm._logging import verbose_aawm_route_logger, verbose_proxy_logger
@@ -2922,6 +2923,15 @@ async def _read_session_owner_record(
     namespaced = _namespaced_key(redis_cache, cache_key)
     try:
         raw = await client.get(namespaced)
+    except (redis.exceptions.TimeoutError, TimeoutError):
+        # Retry only this read-only GET once. Cancellation is a BaseException
+        # and propagates; all other failures keep their fail-closed handling.
+        try:
+            raw = await client.get(namespaced)
+        except Exception as retry_exc:
+            raise RuntimeError(
+                f"session_owner: redis get failed: {retry_exc}"
+            ) from retry_exc
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"session_owner: redis get failed: {exc}") from exc
     if raw is None:
