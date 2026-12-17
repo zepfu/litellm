@@ -1558,7 +1558,8 @@ class TestCodexSelectorFirstChoice:
         retained_image_outputs = [
             item["output"]
             for item in effective_body["input"]
-            if item.get("call_id") in {"call_exec_1", "call_wait_native"}
+            if item.get("type") in {"custom_tool_call_output", "function_call_output"}
+            and item.get("call_id") in {"call_exec_1", "call_wait_native"}
         ]
         assert retained_image_outputs == [
             exec_pair[1]["output"],
