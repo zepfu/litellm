@@ -440,11 +440,13 @@ def _nested_cached_token_value(details: Any) -> Any:
 
 
 def _unstamped_nested_cache_dict(usage: Any) -> bool:
-    """True when a nested key is not a real positive count.
+    """True when a nested counter cannot be a measured zero.
 
-    A positive integer is measured, including one wrapped in a cached_tokens
-    dict. Zero without a presence flag is a stored default, not an explicit
-    provider zero. An absent field is not this case.
+    ``_cached_token_presence`` already returns explicit_zero when the provider
+    set the field or ``cached_tokens_state`` is explicit_zero. An integer 0 in
+    that case is the report. A non-integer or negative nested value is not.
+    An absent field is not this case. A reconstructed default of 0, with no
+    provider field, stays unknown through ``_litellm_default_cache_zero``.
     """
 
     details = _detail_mapping(usage)
@@ -457,7 +459,7 @@ def _unstamped_nested_cache_dict(usage: Any) -> bool:
     if "cached_tokens" not in details and "cachedTokens" not in details:
         return False
     parsed = _exact_int(_nested_cached_token_value(details))
-    return parsed is None or parsed <= 0
+    return parsed is None or parsed < 0
 
 
 def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -496,7 +498,7 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
 
     presence = _presence(usage)
     state = presence.get("cached_tokens_state")
-    # An unstamped nested zero is stored history, not an explicit miss.
+    # A reported 0 stays explicit_zero. Only a non-integer nested value does not.
     if state == "explicit_zero" and _unstamped_nested_cache_dict(usage):
         state = "unknown"
     if state in {"positive", "explicit_zero"}:
@@ -3281,6 +3283,96 @@ def _retarget_same_call_retry(
     return identity
 
 
+def _cache_read_state(usage: Any) -> str | None:
+    if usage is None:
+        return None
+    state = _cached_read(usage, None).get("state")
+    return state if isinstance(state, str) else None
+
+
+def _trusted_callback_read(usage: Any) -> bool:
+    """A measured or invalid callback read. Missing and unknown are not."""
+
+    return _cache_read_state(usage) in {"positive", "explicit_zero", "invalid"}
+
+
+def _sealed_read_details(native_usage: Any) -> dict[str, Any] | None:
+    """Reported cached-token details from this matched seal only."""
+
+    if not isinstance(native_usage, Mapping):
+        return None
+    read = _cached_read(native_usage, None)
+    if read.get("state") not in {"positive", "explicit_zero"}:
+        return None
+    for key in _OPENAI_DETAIL_KEYS:
+        details = native_usage.get(key)
+        if not isinstance(details, Mapping):
+            continue
+        if details.get("cached_tokens_field_present") is not True:
+            continue
+        count = _exact_int(details.get("cached_tokens", details.get("cachedTokens")))
+        if count is None or count < 0:
+            continue
+        return dict(details)
+    return None
+
+
+def _usage_snapshot(usage: Any) -> dict[str, Any]:
+    """A private mapping. Nothing is written back onto ``usage``."""
+
+    if isinstance(usage, Mapping):
+        return dict(usage)
+    model_dump = getattr(usage, "model_dump", None)
+    if not callable(model_dump):
+        return {}
+    try:
+        dumped = model_dump(exclude_none=True)
+    except TypeError:
+        dumped = model_dump()
+    return dict(dumped) if isinstance(dumped, dict) else {}
+
+
+def _private_pc16_usage(usage: Any, details: Mapping[str, Any]) -> dict[str, Any]:
+    """Count view for this seal. The caller's usage instance stays as it was.
+
+    A missing stamp or a reconstructed zero is not a measured read. Those
+    signals stay on the caller and are omitted here so they cannot hide a
+    sealed zero or disagree with a sealed positive count. Inputs and writes
+    stay.
+    """
+
+    private = _usage_snapshot(usage)
+    for key in (
+        *_OPENAI_DETAIL_KEYS,
+        *_ANTHROPIC_READ_KEYS,
+        *_GEMINI_READ_KEYS,
+        "cached_tokens",
+        "cachedTokens",
+        "cached_tokens_state",
+    ):
+        private.pop(key, None)
+    private["input_tokens_details"] = dict(details)
+    return private
+
+
+def _add_matched_native_read(usage: Any, native_usage: Any) -> Any:
+    """Return a private count view when this seal has the only trusted read.
+
+    A missing partial callback and an unknown unstamped 0 are not trusted
+    reads. A sealed 0 or a sealed positive count fills that gap. A trusted
+    positive, explicit zero, or invalid callback read stays. No read on the
+    matched seal leaves the callback unchanged. The original usage object is
+    not given cached tokens or token-detail fields.
+    """
+
+    if usage is None or _trusted_callback_read(usage):
+        return usage
+    details = _sealed_read_details(native_usage)
+    if details is None:
+        return usage
+    return _private_pc16_usage(usage, details)
+
+
 def _usage_for_matched_seal(
     identity: dict[str, Any],
     matched_spec: Mapping[str, Any] | None,
@@ -3299,6 +3391,8 @@ def _usage_for_matched_seal(
         kind = matched_spec.get("dispatch_kind")
         if kind in _DISPATCH_KINDS:
             identity["dispatch_kind"] = kind
+    elif outcome == "completed":
+        return _add_matched_native_read(usage, matched_spec.get("native_usage"))
     else:
         return usage
     sealed_usage = matched_spec.get("native_usage")

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 import litellm
 from litellm._logging import verbose_aawm_route_logger
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    _PC16_VALIDATION_HEADER,
     place_pc16_reduced_server_context,
     stamp_pc16_server_validation_marker,
 )
@@ -2568,6 +2569,14 @@ def install(
     host_globals.setdefault(
         "_cohere_proxy_server_request",
         _cohere_proxy_server_request,
+    )
+    host_globals.setdefault(
+        "_headers_without_pc16_validation",
+        _headers_without_pc16_validation,
+    )
+    host_globals.setdefault(
+        "_completion_adapter_proxy_server_request",
+        _completion_adapter_proxy_server_request,
     )
     for _name in (
         "_perform_codex_auto_agent_cursor_agent_request",
@@ -8751,10 +8760,11 @@ async def _perform_codex_nvidia_completion_adapter_call(
                 api_key=api_key,
                 api_base=api_base,
                 litellm_metadata=litellm_metadata,
-                proxy_server_request={
-                    "headers": {},
-                    "body": prepared_request_body,
-                },
+                proxy_server_request=_completion_adapter_proxy_server_request(
+                    request=request,
+                    body=prepared_request_body,
+                    litellm_metadata=litellm_metadata,
+                ),
                 shared_session=_get_proxy_shared_aiohttp_session(),
             )
         except Exception:
@@ -10463,10 +10473,12 @@ async def _perform_codex_kimi_chat_completions_adapter_call(
         api_key=api_key,
         api_base=api_base,
         litellm_metadata=litellm_metadata,
-        proxy_server_request={
-            "headers": dict(request.headers),
-            "body": prepared_request_body,
-        },
+        proxy_server_request=_completion_adapter_proxy_server_request(
+            request=request,
+            body=prepared_request_body,
+            litellm_metadata=litellm_metadata,
+            headers=getattr(request, "headers", None),
+        ),
         shared_session=_get_proxy_shared_aiohttp_session(),
     )
     _identity_request_body = (
@@ -10854,10 +10866,12 @@ async def _perform_codex_alibaba_token_plan_adapter_call(
         api_key=api_key,
         api_base=api_base,
         litellm_metadata=litellm_metadata,
-        proxy_server_request={
-            "headers": dict(request.headers),
-            "body": prepared_request_body,
-        },
+        proxy_server_request=_completion_adapter_proxy_server_request(
+            request=request,
+            body=prepared_request_body,
+            litellm_metadata=litellm_metadata,
+            headers=getattr(request, "headers", None),
+        ),
         shared_session=_get_proxy_shared_aiohttp_session(),
     )
     # Each ciphertext-repair generation is its own quota-consuming subattempt
@@ -11069,10 +11083,12 @@ async def _perform_codex_zai_coding_plan_adapter_call(
             api_key=api_key,
             api_base=api_base,
             litellm_metadata=litellm_metadata,
-            proxy_server_request={
-                "headers": dict(request.headers),
-                "body": prepared_request_body,
-            },
+            proxy_server_request=_completion_adapter_proxy_server_request(
+                request=request,
+                body=prepared_request_body,
+                litellm_metadata=litellm_metadata,
+                headers=getattr(request, "headers", None),
+            ),
             shared_session=_get_proxy_shared_aiohttp_session(),
         )
     except Exception as exc:
@@ -11445,6 +11461,48 @@ def _prepare_opencode_zen_direct_observability_metadata(
     updated_body = dict(prepared_request_body)
     updated_body["litellm_metadata"] = litellm_metadata
     return updated_body, accepted_trace_user_id
+
+
+def _headers_without_pc16_validation(headers: Any) -> dict[str, Any]:
+    """Drop the validation header. Keep authorization and every other header."""
+
+    if not isinstance(headers, Mapping):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == _PC16_VALIDATION_HEADER:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _completion_adapter_proxy_server_request(
+    *,
+    request: Any,
+    body: Any,
+    litellm_metadata: Any,
+    headers: Any = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Stamp this request, then place reduced context on the logging carrier."""
+
+    metadata = litellm_metadata if isinstance(litellm_metadata, dict) else {}
+    stamp_pc16_server_validation_marker(
+        metadata,
+        getattr(request, "headers", None),
+        request=request,
+    )
+    proxy_server_request: dict[str, Any] = {
+        "headers": _headers_without_pc16_validation(headers),
+        "body": body,
+    }
+    if isinstance(extra, Mapping):
+        for key, value in extra.items():
+            if key in {"headers", "body"}:
+                continue
+            proxy_server_request[key] = value
+    place_pc16_reduced_server_context(proxy_server_request, request)
+    return proxy_server_request
 
 
 def stamp_grok_native_pc16_validation(request: Any, request_body: dict[str, Any]) -> dict[str, Any]:
@@ -11999,7 +12057,7 @@ def _build_opencode_go_egress_plan(
         adapter_config as go_adapter_config,
     )
 
-    _ = request, endpoint
+    _ = endpoint
     config = go_adapter_config.CODEX_OPENCODE_GO
     try:
         resolved_target_base = str(target_base)
@@ -12015,7 +12073,8 @@ def _build_opencode_go_egress_plan(
         )
     try:
         resolved_headers = {
-            str(key): str(value) for key, value in dict(headers).items()
+            str(key): str(value)
+            for key, value in _headers_without_pc16_validation(headers).items()
         }
         if not resolved_headers:
             raise ValueError("OpenCode Go egress headers are empty")
@@ -12053,10 +12112,11 @@ def _build_opencode_go_egress_plan(
                 caller_managed_hidden_retry=True,
                 retryable_upstream_status_codes=retryable,
             ),
-            proxy_server_request={
-                "headers": {},
-                "body": dict(canonical_request_body),
-            },
+            proxy_server_request=_completion_adapter_proxy_server_request(
+                request=request,
+                body=dict(canonical_request_body),
+                litellm_metadata=litellm_metadata,
+            ),
             shared_session=_get_proxy_shared_aiohttp_session(),
             litellm_metadata=dict(litellm_metadata),
             completion_kwargs=(
@@ -13590,6 +13650,41 @@ async def _handle_codex_nous_chat_completions_adapter_route(  # noqa: PLR0915
     )
     if isinstance(getattr(_watermark_egress, "body", None), dict):
         completion_call_kwargs = _watermark_egress.body
+    # Empty logging headers are not the trust source. The reduced context is.
+    _validation_metadata_seen: set[int] = set()
+    for _validation_metadata in (
+        completion_call_kwargs.get("litellm_metadata"),
+        completion_call_kwargs.get("metadata"),
+    ):
+        if (
+            isinstance(_validation_metadata, dict)
+            and id(_validation_metadata) not in _validation_metadata_seen
+        ):
+            _validation_metadata_seen.add(id(_validation_metadata))
+            stamp_pc16_server_validation_marker(
+                _validation_metadata,
+                getattr(request, "headers", None),
+                request=request,
+            )
+    if not _validation_metadata_seen:
+        stamp_pc16_server_validation_marker(
+            {},
+            getattr(request, "headers", None),
+            request=request,
+        )
+    _proxy_server_request = {"headers": {}, "body": request_body}
+    place_pc16_reduced_server_context(_proxy_server_request, request)
+    completion_call_kwargs["proxy_server_request"] = _proxy_server_request
+    for _header_field in ("headers", "extra_headers"):
+        _egress_headers = completion_call_kwargs.get(_header_field)
+        if not isinstance(_egress_headers, dict):
+            continue
+        for _header_name in list(_egress_headers):
+            if (
+                isinstance(_header_name, str)
+                and _header_name.lower() == "x-aawm-cache-validation"
+            ):
+                _egress_headers.pop(_header_name, None)
     try:
         completion_response = await litellm.acompletion(**completion_call_kwargs)
     except Exception as exc:
@@ -13933,10 +14028,12 @@ async def _perform_codex_auto_agent_openrouter_completion_request(  # noqa: PLR0
             api_base=f"{target_base_url.rstrip('/')}/v1",
             headers=_build_openrouter_default_headers(),
             litellm_metadata=litellm_metadata,
-            proxy_server_request={
-                "headers": dict(request.headers),
-                "body": request_body,
-            },
+            proxy_server_request=_completion_adapter_proxy_server_request(
+                request=request,
+                body=request_body,
+                litellm_metadata=litellm_metadata,
+                headers=getattr(request, "headers", None),
+            ),
             shared_session=_get_proxy_shared_aiohttp_session(),
         ),
         log_warnings=not use_alias_candidate_probe,
