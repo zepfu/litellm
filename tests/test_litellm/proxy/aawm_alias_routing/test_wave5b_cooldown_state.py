@@ -125,6 +125,33 @@ class TestCodexCooldown:
             )
         assert first == (0.0, "local_fallback")
         assert second == (0.0, "negative_cache")
+        assert not first.recovery
+        assert not second.recovery
+
+    @pytest.mark.parametrize("recovery_signal", ["pending", "evidence"])
+    @pytest.mark.asyncio()
+    async def test_negative_cache_preserves_other_recovery_signals(
+        self,
+        fresh_manager: AliasRoutingStateManager,
+        recovery_signal: str,
+    ) -> None:
+        family = fresh_manager.codex
+        family.cooldown_negative_until_monotonic_by_key["key-negative-recovery"] = (
+            time.monotonic() + 10.0
+        )
+        if recovery_signal == "pending":
+            family.pending_recovery_by_key["key-negative-recovery"] = 1
+        else:
+            family.evidence_events_by_key["key-negative-recovery"] = [
+                time.monotonic()
+            ]
+
+        state = await _get_codex_auto_agent_active_cooldown_state(
+            "key-negative-recovery"
+        )
+
+        assert state == (0.0, "negative_cache")
+        assert state.recovery
 
     @pytest.mark.asyncio()
     async def test_set_then_read_memory(

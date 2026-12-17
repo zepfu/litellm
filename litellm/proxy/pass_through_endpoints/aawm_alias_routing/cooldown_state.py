@@ -228,7 +228,10 @@ def _classify_and_pop_expired_cooldown(
         family.cooldown_until_monotonic_by_key.pop(cooldown_key, None)
     neg_until = family.cooldown_negative_until_monotonic_by_key.get(cooldown_key, 0.0)
     negative = neg_until > now and last_good_until <= now
-    recovery = leftover_expired or pending_already or evidence or negative
+    # A negative cache entry records a confirmed durable miss.  It suppresses
+    # repeat reads, but does not indicate a provider failure or require a
+    # recovery probe.  Expired cooldowns and failure evidence remain probes.
+    recovery = leftover_expired or pending_already or evidence
     held_pending = False
     if leftover_expired and not negative:
         family.pending_recovery_by_key[cooldown_key] = (
@@ -271,7 +274,7 @@ async def _get_codex_auto_agent_active_cooldown_state(
         )
         # RR-054 #30: negative-cache durable misses so healthy keys do not Redis-hit every call.
         if negative:
-            return _state_cls(0.0, "negative_cache", recovery=True)
+            return _state_cls(0.0, "negative_cache", recovery=recovery)
 
     def _result(seconds: float, source: str) -> ActiveCooldownState:
         return _state_cls(float(seconds), str(source), recovery=recovery)
