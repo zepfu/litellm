@@ -103,11 +103,12 @@ Hypercorn 0.15.0 as `fd://<fd>`. The listener therefore accepts new TCP
 connections throughout child shutdown and initialization. Other LiteLLM
 environments and unsupervised startup continue binding `host:port`.
 
-On reload, Watchfiles waits 65 seconds after SIGINT before sending SIGKILL.
-This bounds the stop while accommodating Hypercorn 0.15.0's defaults of three
-seconds for active connections and 60 seconds for lifespan shutdown, plus two
-seconds for process teardown. Watchfiles then retains its one-second SIGKILL
-timeout. Both the Compose command and image default use this deadline.
+On reload, Watchfiles waits 65 seconds after SIGINT before sending SIGKILL,
+then waits one more second for the worker to exit. The Compose command and
+image default use the same deadlines. On Python 3.13, Hypercorn 0.15.0 waits
+for open connections to close before its three-second task grace period and
+60-second lifespan shutdown timeout begin. A long request can therefore
+consume the entire Watchfiles deadline before the proxy starts cleanup.
 
 ## Langfuse delivery
 
@@ -116,11 +117,18 @@ Alpha sets `LANGFUSE_THREADS=2` and `LANGFUSE_TIMEOUT=45` in
 while the first waits for a response. The timeout is in seconds. The SDK
 still batches up to 15 events and uses its existing retry policy.
 
-An upload timeout can delay a trace after the model has answered. Compare
-the request's `trace_id` in `aawm_tristore.public.session_history` with
-the Langfuse trace and generation. The SDK queues pending uploads in memory.
-The session-history spool stores request records separately and cannot
-replay a Langfuse batch.
+An upload timeout can delay a trace after the model has answered. The
+configured Langfuse callback records
+[batch outcomes and queue delays](aawm-runtime-error-logs.md).
+Match `accepted_after_failure` to the failed attempt by
+`langfuse_upload_batch_id`. To verify delivery, compare the request's
+`trace_id` in `aawm_tristore.public.session_history` with the Langfuse trace
+and generation.
+
+During graceful shutdown the proxy asks the configured SDK client to flush
+pending uploads. The queue lives in worker memory. SIGKILL can discard unsent
+events even if the model answered and session history was saved. The
+session-history spool cannot replay a Langfuse batch.
 
 ## Caller addresses on the shared VIP
 

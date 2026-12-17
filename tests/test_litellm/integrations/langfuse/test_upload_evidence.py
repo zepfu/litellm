@@ -230,9 +230,12 @@ def test_pending_ingestion_backlog_sample_is_persisted_and_throttled(
         assert "private-content-" not in persisted_line
 
 
-@pytest.mark.parametrize("failure_kind", ["http_rejected", "timeout"])
+@pytest.mark.parametrize(
+    "failure_kind, use_config_callback",
+    [("http_rejected", False), ("timeout", False), ("timeout", True)],
+)
 def test_sdk_ingestion_failure_and_recovery_share_batch_identity(  # noqa: PLR0915
-    failure_kind,
+    failure_kind, use_config_callback,
     tmp_path, caplog, monkeypatch
 ):
     from langfuse._task_manager import ingestion_consumer
@@ -259,13 +262,20 @@ def test_sdk_ingestion_failure_and_recovery_share_batch_identity(  # noqa: PLR09
 
     monkeypatch.setattr(ingestion_consumer.time, "sleep", lambda _: None)
     monkeypatch.setattr(litellm, "initialized_langfuse_clients", 0)
-    monkeypatch.setattr(integration, "should_use_langfuse_mock", lambda: False)
     monkeypatch.delenv("UPSTREAM_LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_MOCK", raising=False)
     monkeypatch.setenv("LANGFUSE_PROJECT_ID", "prior-project")
     monkeypatch.delenv("LANGFUSE_DEBUG", raising=False)
     monkeypatch.setenv("LANGFUSE_FLUSH_INTERVAL", "1")
+
+    def mocked_send(self, request, **kwargs):
+        # The config callback's bare Langfuse(**parameters) owns its httpx
+        # client. Route its sends through the same mocked transport.
+        response = send(request)
+        response.request = request
+        return response
+
     with httpx.Client(transport=httpx.MockTransport(send)) as client:
-        monkeypatch.setattr(integration, "_get_httpx_client", lambda: SimpleNamespace(client=client))
         sdk_logger = logging.getLogger("langfuse")
         existing_intake_handlers = []
         current_logger = sdk_logger
@@ -281,17 +291,36 @@ def test_sdk_ingestion_failure_and_recovery_share_batch_identity(  # noqa: PLR09
             )
         handler = AawmErrorLogFileHandler()
         sdk_logger.addHandler(handler)
-        integration_logger = integration.LangFuseLogger(
-            langfuse_public_key="pk-lf-probe",
-            langfuse_secret="sk-lf-private-marker",
-            langfuse_host="https://langfuse.invalid",
-        )
+        if use_config_callback:
+            from litellm.integrations.langfuse import (
+                langfuse_prompt_management as langfuse_pm,
+            )
+
+            langfuse_pm.langfuse_client_init.cache_clear()
+            monkeypatch.setattr(httpx.Client, "send", mocked_send)
+            integration_logger = langfuse_pm.LangfusePromptManagement(
+                langfuse_public_key="pk-lf-config-probe",
+                langfuse_secret="sk-lf-config-private-marker",
+                langfuse_host="https://config.langfuse.invalid",
+            )
+        else:
+            monkeypatch.setattr(
+                integration, "_get_httpx_client", lambda: SimpleNamespace(client=client)
+            )
+            monkeypatch.setattr(integration, "should_use_langfuse_mock", lambda: False)
+            integration_logger = integration.LangFuseLogger(
+                langfuse_public_key="pk-lf-probe",
+                langfuse_secret="sk-lf-private-marker",
+                langfuse_host="https://langfuse.invalid",
+            )
         try:
             with caplog.at_level("WARNING", logger="langfuse"):
                 integration_logger.Langfuse.trace(id=str(uuid4()), input="private-input-marker")
                 integration_logger.Langfuse.flush()
         finally:
             integration_logger.Langfuse.shutdown()
+            if use_config_callback:
+                langfuse_pm.langfuse_client_init.cache_clear()
             sdk_logger.removeHandler(handler)
             handler.close()
             for existing_logger, existing_handler in existing_intake_handlers:

@@ -711,6 +711,44 @@ _description = (
 )
 
 
+def _flush_initialized_langfuse_clients() -> None:
+    """Flush the initialized Langfuse SDK clients exactly once.
+
+    YAML ``success_callback`` registration stores a
+    ``LangfusePromptManagement`` instance on the callback lists without the
+    ``"langfuse"`` string, and the same instance is registered on both the
+    sync and async lists. The legacy global logger is still reached through
+    the string guard.
+    """
+    from contextlib import suppress
+
+    from litellm.integrations.langfuse.langfuse import LangFuseLogger
+
+    callbacks: list[LangFuseLogger] = []
+    with suppress(Exception):
+        if "langfuse" in litellm.success_callback:
+            from litellm.litellm_core_utils.litellm_logging import langFuseLogger
+            if langFuseLogger is not None:
+                callbacks.append(langFuseLogger)
+
+    callbacks.extend(
+        callback
+        for callback in (*litellm.success_callback, *litellm._async_success_callback)
+        if isinstance(callback, LangFuseLogger)
+    )
+
+    seen_client_ids: set[int] = set()
+    for callback in callbacks:
+        with suppress(Exception):
+            # [DO NOT BLOCK shutdown events for this]
+            langfuse_client = callback.Langfuse
+            client_id = id(langfuse_client)
+            if client_id in seen_client_ids:
+                continue
+            seen_client_ids.add(client_id)
+            langfuse_client.flush()
+
+
 def cleanup_router_config_variables():
     global master_key, user_config_file_path, otel_logging, user_custom_auth, user_custom_auth_path, user_custom_key_generate, user_custom_sso, user_custom_ui_sso_sign_in_handler, use_background_health_checks, use_shared_health_check, health_check_interval, health_check_concurrency, prisma_client
 
@@ -795,16 +833,7 @@ async def proxy_shutdown_event():
         await db_writer_client.close()  # type: ignore[reportGeneralTypeIssues]
 
     # flush remaining langfuse logs
-    if "langfuse" in litellm.success_callback:
-        try:
-            # flush langfuse logs on shutdow
-            from litellm.litellm_core_utils.litellm_logging import langFuseLogger
-
-            if langFuseLogger is not None:
-                langFuseLogger.Langfuse.flush()
-        except Exception:
-            # [DO NOT BLOCK shutdown events for this]
-            pass
+    _flush_initialized_langfuse_clients()
 
     ## RESET CUSTOM VARIABLES ##
     cleanup_router_config_variables()

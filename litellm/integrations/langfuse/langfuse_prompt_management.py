@@ -158,6 +158,19 @@ def langfuse_client_init(
         parameters["sdk_integration"] = "litellm"
 
     client = Langfuse(**parameters)
+    from litellm.integrations.langfuse.langfuse_mock_client import (
+        should_use_langfuse_mock,
+    )
+
+    if (
+        not should_use_langfuse_mock()
+        and Version(langfuse.version.__version__).major == 2
+    ):
+        from litellm.integrations.langfuse.upload_evidence import (
+            observe_langfuse_uploads,
+        )
+
+        observe_langfuse_uploads(client)
 
     return client
 
