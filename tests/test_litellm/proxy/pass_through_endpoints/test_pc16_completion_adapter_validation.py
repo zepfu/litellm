@@ -128,15 +128,35 @@ class _CapturedCalls:
         self.calls: list[dict[str, Any]] = []
 
 
+def _completion_double() -> Any:
+    """A completion object for the handler. This does not start a logging worker."""
+
+    from litellm.types.utils import ModelResponse
+
+    return ModelResponse(
+        id="chatcmpl-pc16-adapter",
+        object="chat.completion",
+        created=1,
+        model="gpt-4o-mini",
+        choices=[
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+        usage={"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+    )
+
+
 def _install_capture(monkeypatch: pytest.MonkeyPatch) -> _CapturedCalls:
     import litellm
 
     captured = _CapturedCalls()
-    original = litellm.acompletion
 
     async def _capture(**kwargs: Any) -> Any:
         captured.calls.append(kwargs)
-        return await original(**{**kwargs, "mock_response": "ok"})
+        return _completion_double()
 
     monkeypatch.setattr(litellm, "acompletion", _capture)
     return captured
