@@ -253,7 +253,7 @@ session_floor AS (
         WHERE sh.session_id = seeds.session_id
           AND sh.litellm_environment = b.environment
           AND sh.start_time IS NOT NULL
-          AND sh.start_time <= b.since_ts - make_interval(secs => b.lookbehind_seconds::double precision)
+          AND COALESCE(sh.start_time, sh.created_at) <= b.since_ts - make_interval(secs => b.lookbehind_seconds::double precision)
         LIMIT 1
     ) AS older ON TRUE
 ),
