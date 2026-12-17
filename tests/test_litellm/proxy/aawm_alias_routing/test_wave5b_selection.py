@@ -364,6 +364,41 @@ def _rebound_passthrough_host(**overrides: Any) -> Iterator[None]:
         sys.setprofile(previous)
 
 
+def _stock_fork_history_report(variant: str) -> dict:
+    """Build one earlier report fixture for the stock-fork history cases."""
+    if variant == "normalized_message":
+        report_text = (
+            "Message Type: MESSAGE\nTask name: /root\n"
+            "Sender: /root/previous\nPayload:\nThe first count is 13."
+        )
+        report_task = "/root"
+    else:
+        report_kind = {
+            "unknown_report": "NOTE",
+            "extra_new_task": "NEW_TASK",
+        }.get(variant, "FINAL_ANSWER")
+        report_task = "/root/other" if variant in {
+            "extra_new_task",
+            "unrelated_report",
+        } else "/root"
+        report_text = (
+            f"Message Type: {report_kind}\nTask name: {report_task}\n"
+            "Sender: /root/previous\nPayload:\nThe first count is 13."
+        )
+        if variant == "unknown_report":
+            report_text = "NOTE from /root/previous: The first count is 13."
+        elif variant == "malformed_report":
+            report_text = "Earlier report without an envelope."
+    return {
+        "type": "agent_message",
+        "id": "report_previous",
+        "recipient": report_task,
+        "author": "/root/previous",
+        "content": [{"type": "input_text", "text": report_text}],
+    }
+
+
+
 @pytest.fixture(autouse=True)
 def _configure_selection():
     """Configure selection runtime with fresh stubs before each test."""
@@ -947,16 +982,25 @@ class TestCodexSelectorFirstChoice:
         assert result["candidate"]["provider"] == "openai"
         assert result["candidate"]["model"] == "gpt-4o"
 
+
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "variant",
         (
             "portable",
+            "plain_final_answer",
+            "normalized_message",
             "opaque_history",
             "mismatched_output",
             "owner_conflict",
             "exec_output_extra_part_key",
             "js_output_extra_part_key",
+            "unknown_report",
+            "extra_new_task",
+            "unrelated_report",
+            "malformed_report",
+            "post_spawn_report",
         ),
     )
     async def test_stock_fork_uses_initial_routing_only_for_portable_history(
@@ -1033,7 +1077,19 @@ class TestCodexSelectorFirstChoice:
                 },
             ],
         }
-        if variant == "opaque_history":
+        if variant in {
+            "plain_final_answer",
+            "normalized_message",
+            "unknown_report",
+            "extra_new_task",
+            "unrelated_report",
+            "malformed_report",
+            "post_spawn_report",
+        }:
+            report = _stock_fork_history_report(variant)
+            insert_at = len(body["input"]) if variant == "post_spawn_report" else 0
+            body["input"].insert(insert_at, report)
+        elif variant == "opaque_history":
             body["input"].insert(
                 0, {"type": "item_reference", "id": "rs_opaque"}
             )
@@ -1103,7 +1159,14 @@ class TestCodexSelectorFirstChoice:
             )
         effective_body = normalize_codex_collaboration_dispatch_body(body)
 
-        if variant == "portable":
+        if variant in {"portable", "plain_final_answer", "normalized_message"}:
+            if variant != "portable":
+                report = next(
+                    item for item in effective_body["input"]
+                    if item.get("id") == "report_previous"
+                )
+                assert report["content"][0]["text"].endswith("The first count is 13.")
+                assert "classification" not in report
             result = await selection._select_codex_auto_agent_candidate(
                 request=request, request_body=effective_body
             )
