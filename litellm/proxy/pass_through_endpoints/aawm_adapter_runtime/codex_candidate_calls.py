@@ -13650,6 +13650,41 @@ async def _handle_codex_nous_chat_completions_adapter_route(  # noqa: PLR0915
     )
     if isinstance(getattr(_watermark_egress, "body", None), dict):
         completion_call_kwargs = _watermark_egress.body
+    # Empty logging headers are not the trust source. The reduced context is.
+    _validation_metadata_seen: set[int] = set()
+    for _validation_metadata in (
+        completion_call_kwargs.get("litellm_metadata"),
+        completion_call_kwargs.get("metadata"),
+    ):
+        if (
+            isinstance(_validation_metadata, dict)
+            and id(_validation_metadata) not in _validation_metadata_seen
+        ):
+            _validation_metadata_seen.add(id(_validation_metadata))
+            stamp_pc16_server_validation_marker(
+                _validation_metadata,
+                getattr(request, "headers", None),
+                request=request,
+            )
+    if not _validation_metadata_seen:
+        stamp_pc16_server_validation_marker(
+            {},
+            getattr(request, "headers", None),
+            request=request,
+        )
+    _proxy_server_request = {"headers": {}, "body": request_body}
+    place_pc16_reduced_server_context(_proxy_server_request, request)
+    completion_call_kwargs["proxy_server_request"] = _proxy_server_request
+    for _header_field in ("headers", "extra_headers"):
+        _egress_headers = completion_call_kwargs.get(_header_field)
+        if not isinstance(_egress_headers, dict):
+            continue
+        for _header_name in list(_egress_headers):
+            if (
+                isinstance(_header_name, str)
+                and _header_name.lower() == "x-aawm-cache-validation"
+            ):
+                _egress_headers.pop(_header_name, None)
     try:
         completion_response = await litellm.acompletion(**completion_call_kwargs)
     except Exception as exc:
