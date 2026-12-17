@@ -179,6 +179,17 @@ def _message(text):
 
 
 def _accept(metadata, end_time=1_000.0, start_time=None):
+    evidence = metadata.get("pc16_cache_evidence_v1") if isinstance(metadata, dict) else None
+    bounded = evidence.get("bounded_attempt") if isinstance(evidence, dict) else None
+    # A row clock must not be the only clock, and it must not replace one the
+    # attempt already stored. Compaction keeps an explicit null so a later
+    # stamp can order it. These arguments are the dispatch clocks for the
+    # other attempts in this file.
+    if isinstance(bounded, dict) and bounded.get("compaction") is not True:
+        if start_time is not None and bounded.get("started_at") is None:
+            bounded["started_at"] = start_time
+        if bounded.get("completed_at") is None:
+            bounded["completed_at"] = end_time
     record = {"metadata": metadata, "end_time": end_time}
     if start_time is not None:
         record["start_time"] = start_time
