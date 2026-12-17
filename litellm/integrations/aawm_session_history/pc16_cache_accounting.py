@@ -794,10 +794,8 @@ def _int_or_none(value: Any) -> int | None:
 # Same strings as litellm.router. Importing the router here would cycle.
 _ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
 _ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
+_ROUTER_FALLBACK_DEPTH_KEY = "_aawm_router_fallback_depth"
 _ROUTER_INVOCATION_MAC_KEY = secrets.token_bytes(32)
-_EXPLICIT_UNSENT_STATES = frozenset(
-    {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"}
-)
 
 
 def mint_router_invocation_secret() -> str:
@@ -875,6 +873,18 @@ def _router_attempted_retries(metadata: Mapping[str, Any], kwargs: Mapping[str, 
     return len(_router_previous_entries(metadata, kwargs))
 
 
+def _router_fallback_depth(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> int:
+    """Depth this router wrote while continuing a minted invocation. A caller value is not one."""
+
+    if _router_invocation_secret(metadata, kwargs) is None:
+        return 0
+    for source in _retry_metadata_sources(metadata, kwargs):
+        depth = source.get(_ROUTER_FALLBACK_DEPTH_KEY)
+        if isinstance(depth, int) and not isinstance(depth, bool) and depth > 0:
+            return depth
+    return 0
+
+
 def _dispatch_and_ordinal(
     metadata: Mapping[str, Any],
     standard: Mapping[str, Any],
@@ -889,7 +899,9 @@ def _dispatch_and_ordinal(
     retries = _router_attempted_retries(metadata, kwargs)
     if retries is None:
         retries = _int_or_none(standard.get("attempted_retries"))
-    fallback = (
+    # fallback_model_group on caller metadata is not a fallback. The router
+    # depth is. standard_logging still carries an explicit fallback fact.
+    fallback = _router_fallback_depth(metadata, kwargs) > 0 or (
         standard.get("is_fallback") is True
         or standard.get("fallback") is True
         or standard.get("failover") is True
@@ -906,7 +918,7 @@ def _dispatch_and_ordinal(
         kind = "retry"
     else:
         kind = "primary"
-    if kind == "retry":
+    if kind == "retry" or (kind == "fallback" and retries):
         return kind, (retries or 1) + 1
     return kind, 1
 
@@ -1440,10 +1452,6 @@ _PC16_PROCESS_MARKER_KEYS = frozenset(
     {
         "_pc16_memory_token",
         "_pc16_validation_token",
-        # Same string as litellm.router._ROUTER_OWNED_RETRY_KEY. Importing the
-        # router here would cycle. The value stays a process object; only the
-        # key is stripped before JSON.
-        "_aawm_router_owned_retry",
         *(key for key, _token in _PC16_WORKLOAD_TOKENS.values()),
     }
 )
@@ -3019,16 +3027,14 @@ def _nested_attempt_mappings(item: Mapping[str, Any]) -> list[Mapping[str, Any]]
 
 
 def _previous_attempt_ordinal(item: Mapping[str, Any]) -> int | None:
-    """Ordinal carried on the failed call. List position is not an ordinal."""
+    """Ordinal from the router's attempted_retries. A caller attempt_ordinal is not one."""
 
     for source in _nested_attempt_mappings(item):
-        ordinal = _ordinal_int(source.get("attempt_ordinal"), 0)
-        if ordinal >= 1:
-            return ordinal
-        if "attempted_retries" in source:
-            retries = _int_or_none(source.get("attempted_retries"))
-            if retries is not None and retries >= 0:
-                return retries + 1
+        if "attempted_retries" not in source:
+            continue
+        retries = _int_or_none(source.get("attempted_retries"))
+        if retries is not None and retries >= 0:
+            return retries + 1
     return None
 
 
@@ -3100,20 +3106,10 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
             if capped:
                 continue
             ordinal = index
-        nested_meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
-        litellm_nested = item.get("litellm_metadata") if isinstance(item.get("litellm_metadata"), Mapping) else {}
-        fallback = (
-            item.get("is_fallback") is True
-            or nested_meta.get("is_fallback") is True
-            or litellm_nested.get("is_fallback") is True
-            or bool(item.get("fallback_model_group") or nested_meta.get("fallback_model_group"))
-        )
         call_id = _previous_call_id(item)
         native_usage = _provider_shaped_usage(item)
-        kind = "fallback" if fallback else "retry"
-        # The first failed send is the primary even when the provider returned no usage.
-        if not fallback and ordinal == 1:
-            kind = "primary"
+        # Caller is_fallback and fallback_model_group do not reclassify a send.
+        kind = "primary" if ordinal == 1 else "retry"
         outcome = (
             "cancelled"
             if _cancelled_dispatch(item.get("exception_type")) or _cancelled_dispatch(item.get("exception_string"))
@@ -3289,6 +3285,9 @@ def _retarget_same_call_retry(
             return _with_sealed_target(identity, matched, logical)
     prior_failures = _same_call_specs(specs, current_call, frozenset({"failed", "cancelled"}))
     if identity.get("terminal_outcome") == "completed" and prior_failures:
+        # The router already classified this send as the fallback. Do not rename it to a retry.
+        if identity.get("dispatch_kind") == "fallback":
+            return identity
         return _mint_retry_ordinal(identity, specs, logical)
     return identity
 
@@ -3414,8 +3413,7 @@ def _explicit_unsent_override(
 
     if isinstance(matched_spec, Mapping) and matched_spec.get("terminal_outcome") == "unsent":
         return True
-    if metadata.get("dispatch_state") in _EXPLICIT_UNSENT_STATES:
-        return True
+    # Caller dispatch_state is not an unsent seal. A used upstream error stays failed.
     for key in ("exception", "original_exception"):
         if _provider_call_attempted(call.get(key)) is False:
             return True
@@ -3434,7 +3432,8 @@ def _relabel_billed_pre_send_as_failed(
     """A row that keeps provider usage is a failed send, not an unsent preflight.
 
     The exact message may sit on ``exception`` while the tokens sit on the
-    response. An explicit preflight flag, dispatch state, or unsent seal wins.
+    response. An explicit preflight flag or an unsent seal wins. Caller
+    dispatch_state does not.
     """
 
     if identity.get("terminal_outcome") != "unsent":

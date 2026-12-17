@@ -3073,6 +3073,38 @@ def _pc16_structured_error_message(value: Any) -> str:
     return message if isinstance(message, str) else ""
 
 
+def _pc16_response_error_code(value: Any) -> Any:
+    """error.code on a response dict. Metadata and exception text are not a code."""
+
+    if not isinstance(value, dict):
+        return None
+    error = value.get("error")
+    if not isinstance(error, dict):
+        return None
+    return error.get("code")
+
+
+def _pc16_response_has_upstream_code(value: Any) -> bool:
+    """True when the response object itself carries an upstream error code.
+
+    Metadata and exception text are not a code. No single HTTP status is special.
+    """
+
+    code = _pc16_response_error_code(value)
+    if isinstance(code, bool) or code is None:
+        return False
+    if isinstance(code, int):
+        return True
+    return isinstance(code, str) and code.strip().isdigit()
+
+
+def _pc16_response_is_provider_503(value: Any) -> bool:
+    """True when this response object is an HTTP 503, not an ingress label."""
+
+    code = _pc16_response_error_code(value)
+    return code == 503 or code == "503"
+
+
 _PC16_EXPLICIT_PRE_SEND_MESSAGES = frozenset({"pre_send_aborted", "pre-send aborted"})
 
 
@@ -3160,14 +3192,19 @@ def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
         candidates.append(kwargs.get("original_exception"))
     flags = [_pc16_attempted_provider_flag(item) for item in candidates]
     # Missing attempted_provider_call is not unsent. Only an explicit False.
-    # That flag and an explicit dispatch_state win over stale usage.
     if any(flag is False for flag in flags):
         return True
+    # Caller dispatch_state does not unbill a provider payload that has usage.
+    # Any upstream error code on that payload counts. The stale preflight has no code.
+    response_has_usage = _pc16_callback_has_native_usage({}, response_obj)
+    exact_pre_send = any(_pc16_text_marks_unsent(item) for item in candidates)
+    upstream_code = _pc16_response_has_upstream_code(response_obj)
+    if response_has_usage and (any(flag is True for flag in flags) or not exact_pre_send or upstream_code):
+        return False
     if metadata.get("dispatch_state") in _PC16_UNSENT_OUTCOMES:
         return True
-    # A billed upstream payload beats a bare exact pre_send message. Usage that
-    # exists only on the logging kwargs does not, so a no-usage preflight stays unsent.
-    if _pc16_callback_has_native_usage({}, response_obj):
+    # Usage that exists only on the logging kwargs does not, so a no-usage preflight stays unsent.
+    if response_has_usage:
         return False
     # attempted_provider_call=True means the provider was called. A mention of
     # pre_send_aborted in the error text does not undo that.
@@ -3467,6 +3504,9 @@ def _install_record_functions() -> None:
         "_pc16_metadata_from_kwargs",
         "_pc16_status_text",
         "_pc16_structured_error_message",
+        "_pc16_response_error_code",
+        "_pc16_response_has_upstream_code",
+        "_pc16_response_is_provider_503",
         "_pc16_attempted_provider_flag",
         "_pc16_response_was_not_dispatched",
         "_pc16_explicit_pre_send_message",

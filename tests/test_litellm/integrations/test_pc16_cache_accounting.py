@@ -2352,7 +2352,7 @@ class _PassThroughRequest:
         self.url = "http://localhost/v1/responses"
 
 
-def _passthrough_kwargs(flag: dict, call_id: str) -> dict:
+def _passthrough_kwargs(flag: dict, call_id: str, *, body_metadata: dict | None = None) -> dict:
     """Kwargs from the real pass-through helper. Not a hand-built logging dict."""
 
     import sys
@@ -2379,6 +2379,8 @@ def _passthrough_kwargs(flag: dict, call_id: str) -> dict:
     parsed: dict = {"model": "gpt-6-luna", "input": "hello"}
     if flag:
         parsed["litellm_metadata"] = dict(flag)
+    if body_metadata:
+        parsed["metadata"] = dict(body_metadata)
     return HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
         request=_PassThroughRequest(),
         user_api_key_dict=UserAPIKeyAuth(
@@ -2544,6 +2546,234 @@ def test_passthrough_forged_invocation_secret_is_not_retry_history(
     assert "object at" not in rendered
 
 
+def _provider_503(
+    prompt_tokens: int = 21,
+    completion_tokens: int = 5,
+    message: str = "upstream service unavailable",
+    code: int = 503,
+) -> dict:
+    return {
+        "error": {"code": code, "message": message},
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("carrier", "attempted"),
+    [
+        ("litellm_metadata", None),
+        ("litellm_metadata", True),
+        ("metadata", None),
+        ("metadata", True),
+        (None, None),
+    ],
+)
+def test_passthrough_caller_dispatch_state_does_not_unbill_a_provider_503(
+    monkeypatch: pytest.MonkeyPatch,
+    carrier: str | None,
+    attempted: bool | None,
+) -> None:
+    """Caller dispatch_state does not replace a provider 503 that has usage."""
+
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    client = {"session_id": "session-dispatch-state", "response_cost": 0.002}
+    if carrier is not None:
+        client["dispatch_state"] = "pre_send_aborted"
+    litellm_metadata = client if carrier != "metadata" else {"session_id": client["session_id"]}
+    body_metadata = client if carrier == "metadata" else None
+    kwargs = _passthrough_kwargs(
+        litellm_metadata,
+        "call-dispatch-state",
+        body_metadata=body_metadata,
+    )
+    kwargs["response_cost"] = 0.002
+    metadata = kwargs["litellm_params"]["metadata"]
+    metadata["response_cost"] = 0.002
+    if carrier is not None:
+        assert metadata["dispatch_state"] == "pre_send_aborted"
+    else:
+        assert metadata.get("dispatch_state") is None
+    if attempted is True:
+        error = RuntimeError("upstream service unavailable")
+        error.attempted_provider_call = True  # type: ignore[attr-defined]
+        kwargs["exception"] = error
+    AawmAgentIdentity().log_failure_event(
+        kwargs=kwargs,
+        response_obj=_provider_503(),
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert len(queued) == 1
+    record = queued[0]
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "failed"
+    assert all(item["terminal_outcome"] == "failed" for item in evidence["attempts"].values())
+    assert record["input_tokens"] == 21
+    assert record["output_tokens"] == 5
+    assert record["total_tokens"] == 26
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+
+
+@pytest.mark.parametrize("carrier", ["litellm_metadata", "metadata", None])
+def test_passthrough_exact_pre_send_503_with_usage_stays_a_failed_send(
+    monkeypatch: pytest.MonkeyPatch,
+    carrier: str | None,
+) -> None:
+    """A 503 body with usage stays billed when the caller also says pre_send_aborted."""
+
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    client = {"session_id": "session-exact-503", "response_cost": 0.002}
+    if carrier is not None:
+        client["dispatch_state"] = "pre_send_aborted"
+    litellm_metadata = client if carrier != "metadata" else {"session_id": client["session_id"]}
+    body_metadata = client if carrier == "metadata" else None
+    kwargs = _passthrough_kwargs(
+        litellm_metadata,
+        "call-exact-503",
+        body_metadata=body_metadata,
+    )
+    kwargs["response_cost"] = 0.002
+    metadata = kwargs["litellm_params"]["metadata"]
+    metadata["response_cost"] = 0.002
+    if carrier is not None:
+        assert metadata["dispatch_state"] == "pre_send_aborted"
+    else:
+        assert metadata.get("dispatch_state") is None
+    assert kwargs.get("exception") is None
+    assert kwargs.get("original_exception") is None
+    AawmAgentIdentity().log_failure_event(
+        kwargs=kwargs,
+        response_obj=_provider_503(message="pre_send_aborted"),
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert len(queued) == 1
+    record = queued[0]
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "failed"
+    assert all(item["terminal_outcome"] == "failed" for item in evidence["attempts"].values())
+    assert record["input_tokens"] == 21
+    assert record["output_tokens"] == 5
+    assert record["total_tokens"] == 26
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+    if carrier is not None:
+        assert metadata["dispatch_state"] == "pre_send_aborted"
+
+
+@pytest.mark.parametrize("code", [400, 429])
+@pytest.mark.parametrize("carrier", ["litellm_metadata", "metadata", None])
+def test_passthrough_upstream_code_with_pre_send_message_stays_billed(
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    carrier: str | None,
+) -> None:
+    """Any upstream code with usage stays billed. The caller dispatch_state does not unsend it."""
+
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    client = {"session_id": f"session-upstream-{code}", "response_cost": 0.002}
+    if carrier is not None:
+        client["dispatch_state"] = "pre_send_aborted"
+    litellm_metadata = client if carrier != "metadata" else {"session_id": client["session_id"]}
+    body_metadata = client if carrier == "metadata" else None
+    kwargs = _passthrough_kwargs(
+        litellm_metadata,
+        f"call-upstream-{code}",
+        body_metadata=body_metadata,
+    )
+    kwargs["response_cost"] = 0.002
+    metadata = kwargs["litellm_params"]["metadata"]
+    metadata["response_cost"] = 0.002
+    assert kwargs.get("exception") is None
+    AawmAgentIdentity().log_failure_event(
+        kwargs=kwargs,
+        response_obj=_provider_503(message="pre_send_aborted", code=code),
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert len(queued) == 1
+    record = queued[0]
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "failed"
+    assert all(item["terminal_outcome"] == "failed" for item in evidence["attempts"].values())
+    assert record["input_tokens"] == 21
+    assert record["output_tokens"] == 5
+    assert record["total_tokens"] == 26
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+    if carrier is not None:
+        assert metadata["dispatch_state"] == "pre_send_aborted"
+    else:
+        assert metadata.get("dispatch_state") is None
+
+
+@pytest.mark.parametrize("carrier", ["litellm_metadata", "metadata", None])
+def test_passthrough_pre_send_exception_on_used_upstream_error_stays_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    carrier: str | None,
+) -> None:
+    """A pre_send exception beside a used upstream body is the failure, not an unsent send."""
+
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    client = {"session_id": "session-exception-503", "response_cost": 0.002}
+    if carrier is not None:
+        client["dispatch_state"] = "pre_send_aborted"
+    litellm_metadata = client if carrier != "metadata" else {"session_id": client["session_id"]}
+    body_metadata = client if carrier == "metadata" else None
+    kwargs = _passthrough_kwargs(
+        litellm_metadata,
+        "call-exception-503",
+        body_metadata=body_metadata,
+    )
+    kwargs["response_cost"] = 0.002
+    metadata = kwargs["litellm_params"]["metadata"]
+    metadata["response_cost"] = 0.002
+    kwargs["exception"] = RuntimeError("pre_send_aborted")
+    AawmAgentIdentity().log_failure_event(
+        kwargs=kwargs,
+        response_obj=_provider_503(message="pre_send_aborted"),
+        start_time="2026-12-16T00:00:00Z",
+        end_time="2026-12-16T00:00:01Z",
+    )
+    assert len(queued) == 1
+    record = queued[0]
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "failed"
+    assert all(item["terminal_outcome"] == "failed" for item in evidence["attempts"].values())
+    assert record["input_tokens"] == 21
+    assert record["output_tokens"] == 5
+    assert record["total_tokens"] == 26
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+    if carrier is not None:
+        assert metadata["dispatch_state"] == "pre_send_aborted"
+
+
 def _invocation_router():
     from litellm import Router
 
@@ -2584,7 +2814,9 @@ def _callback_copy(kwargs: dict) -> dict:
     import copy
 
     copied = copy.deepcopy(kwargs)
-    metadata = copied.get("metadata")
+    metadata = copied.get("litellm_metadata")
+    if not isinstance(metadata, dict):
+        metadata = copied.get("metadata")
     if isinstance(metadata, dict):
         copied["litellm_params"] = {"metadata": metadata}
     return copied
@@ -2841,3 +3073,244 @@ async def test_router_log_retry_usage_does_not_cross_calls(monkeypatch: pytest.M
         ("second-model", "cohere", "primary", "failed", 1, 21),
         ("second-model", "cohere", "retry", "completed", 2, 6),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [1, 2])
+async def test_caller_ordinal_and_fallback_do_not_reclassify_router_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    failures: int,
+) -> None:
+    """A caller ordinal and is_fallback do not renumber this router's sends."""
+
+    import litellm
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    monkeypatch.setattr("litellm.router.asyncio.sleep", _zero_router_sleep)
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    router = _invocation_router()
+    logger = AawmAgentIdentity()
+    call_id = f"call-caller-shape-{failures}"
+    metadata = {
+        "session_id": f"session-{call_id}",
+        "attempt_ordinal": 2,
+        "is_fallback": True,
+    }
+    cursor = {"n": 0}
+    steps = ["fail"] * failures + [80]
+    call = {
+        "model": "first-model",
+        "custom_llm_provider": "openai",
+        "litellm_call_id": call_id,
+        "metadata": metadata,
+        "num_retries": failures,
+        "usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26},
+    }
+
+    async def original_function(**kwargs):
+        step = steps[cursor["n"]]
+        cursor["n"] += 1
+        if step == "fail":
+            logger.log_failure_event(
+                kwargs=_callback_copy(kwargs),
+                response_obj=_provider_503(),
+                start_time="2026-12-16T00:00:00Z",
+                end_time="2026-12-16T00:00:01Z",
+            )
+            raise litellm.ServiceUnavailableError(
+                message="upstream service unavailable",
+                llm_provider="openai",
+                model="first-model",
+            )
+        response = {
+            "id": f"resp-{call_id}",
+            "usage": {"prompt_tokens": 80, "completion_tokens": 1, "total_tokens": 81},
+        }
+        logger.log_success_event(
+            kwargs=_callback_copy(kwargs),
+            response_obj=response,
+            start_time="2026-12-16T00:00:00Z",
+            end_time="2026-12-16T00:00:02Z",
+        )
+        return response
+
+    call["original_function"] = original_function
+    await router.async_function_with_retries(**call)
+    evidence = _evidence_for(queued, call_id, "completed")
+    failed = [("first-model", "openai", "primary", "failed", 1, 21)]
+    failed.extend(
+        ("first-model", "openai", "retry", "failed", ordinal, 21) for ordinal in range(2, failures + 1)
+    )
+    failed.append(("first-model", "openai", "retry", "completed", failures + 1, 80))
+    assert _attempt_rows(evidence) == failed
+    assert "object at" not in json.dumps(evidence)
+    assert metadata["attempt_ordinal"] == 2
+    assert metadata["is_fallback"] is True
+
+
+@pytest.mark.asyncio
+async def test_caller_fallback_model_group_does_not_relabel_router_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Caller fallback_model_group does not turn a retry into a fallback."""
+
+    import litellm
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    monkeypatch.setattr("litellm.router.asyncio.sleep", _zero_router_sleep)
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    router = _invocation_router()
+    logger = AawmAgentIdentity()
+    call_id = "call-caller-fallback-group"
+    litellm_metadata = {
+        "session_id": "session-caller-fallback-group",
+        "fallback_model_group": ["caller-test"],
+    }
+    cursor = {"n": 0}
+    steps = ["fail", "fail", 80]
+    call = {
+        "model": "first-model",
+        "custom_llm_provider": "openai",
+        "litellm_call_id": call_id,
+        "litellm_metadata": litellm_metadata,
+        "num_retries": 2,
+        "usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26},
+    }
+
+    async def original_function(**kwargs):
+        step = steps[cursor["n"]]
+        cursor["n"] += 1
+        if step == "fail":
+            logger.log_failure_event(
+                kwargs=_callback_copy(kwargs),
+                response_obj=_provider_503(),
+                start_time="2026-12-16T00:00:00Z",
+                end_time="2026-12-16T00:00:01Z",
+            )
+            raise litellm.ServiceUnavailableError(
+                message="upstream service unavailable",
+                llm_provider="openai",
+                model="first-model",
+            )
+        response = {
+            "id": f"resp-{call_id}",
+            "usage": {"prompt_tokens": 80, "completion_tokens": 1, "total_tokens": 81},
+        }
+        logger.log_success_event(
+            kwargs=_callback_copy(kwargs),
+            response_obj=response,
+            start_time="2026-12-16T00:00:00Z",
+            end_time="2026-12-16T00:00:02Z",
+        )
+        return response
+
+    call["original_function"] = original_function
+    await router.async_function_with_retries(**call)
+    evidence = _evidence_for(queued, call_id, "completed")
+    assert _attempt_rows(evidence) == [
+        ("first-model", "openai", "primary", "failed", 1, 21),
+        ("first-model", "openai", "retry", "failed", 2, 21),
+        ("first-model", "openai", "retry", "completed", 3, 80),
+    ]
+    assert all(item["dispatch_kind"] != "fallback" for item in evidence["attempts"].values())
+    assert evidence["logical_call_id"] == call_id
+    assert "object at" not in json.dumps(evidence)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_retries", [0, 1])
+async def test_router_fallback_keeps_the_failed_send_and_the_alt_success(
+    monkeypatch: pytest.MonkeyPatch,
+    num_retries: int,
+) -> None:
+    """A real fallback keeps each first-model failure and the alt success, with no skipped ordinal."""
+
+    import litellm
+    from litellm import Router
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    async def _healthy_deployments(self, *args, **kwargs):
+        del self, args, kwargs
+        deployment = {
+            "model_info": {"id": "healthy-1"},
+            "litellm_params": {"model": "openai/demo"},
+        }
+        return [deployment], [deployment]
+
+    def _no_retry_wait(self, *args, **kwargs):
+        del self, args, kwargs
+        return 0
+
+    monkeypatch.setattr(Router, "_async_get_healthy_deployments", _healthy_deployments)
+    monkeypatch.setattr(Router, "_time_to_sleep_before_retry", _no_retry_wait)
+    monkeypatch.setattr("litellm.router.asyncio.sleep", _zero_router_sleep)
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    router = Router(
+        model_list=[],
+        num_retries=num_retries,
+        fallbacks=[{"first-model": ["alt"]}],
+        retry_after=0,
+    )
+    logger = AawmAgentIdentity()
+    seen: list[tuple] = []
+
+    async def original_function(**kwargs):
+        seen.append((kwargs.get("model"), kwargs.get("fallback_depth", 0)))
+        if kwargs.get("model") == "first-model":
+            raise litellm.InternalServerError(
+                message="upstream failed",
+                llm_provider="openai",
+                model="first-model",
+            )
+        response = {
+            "id": "resp-alt",
+            "usage": {"prompt_tokens": 80, "completion_tokens": 1, "total_tokens": 81},
+        }
+        logger.log_success_event(
+            kwargs=_callback_copy(kwargs),
+            response_obj=response,
+            start_time="2026-12-16T00:00:00Z",
+            end_time="2026-12-16T00:00:02Z",
+        )
+        return response
+
+    await router.async_function_with_fallbacks(
+        max_fallbacks=1,
+        num_retries=num_retries,
+        model="first-model",
+        custom_llm_provider="openai",
+        litellm_call_id="first",
+        litellm_metadata={"session_id": "session-first"},
+        original_function=original_function,
+    )
+    failed_rows = [("first-model", "openai", "primary", "failed", 1, None)]
+    failed_rows.extend(
+        ("first-model", "openai", "retry", "failed", ordinal, None) for ordinal in range(2, num_retries + 2)
+    )
+    failed_rows.append(("alt", "openai", "fallback", "completed", num_retries + 2, 80))
+    assert seen == [("first-model", 0)] * (num_retries + 1) + [("alt", 1)]
+    evidence = _evidence_for(queued, "first", "completed")
+    assert _attempt_rows(evidence) == failed_rows
+    assert evidence["logical_call_id"] == "first"
+    assert {item["logical_call_id"] for item in evidence["attempts"].values()} == {"first"}
+    assert len(evidence["attempts"]) == num_retries + 2
+    assert len({item["attempt_id"] for item in evidence["attempts"].values()}) == num_retries + 2
+    assert [row[4] for row in _attempt_rows(evidence)] == list(range(1, num_retries + 3))
+    # The fallback breadcrumb still reaches the spend-log list, and it is not an extra send.
+    assert len(router.previous_models) == num_retries + 1 + int(num_retries > 0)
+    rendered = json.dumps(evidence)
+    assert "object at" not in rendered
+    assert "caller-test" not in rendered
+    assert "second-model" not in rendered
