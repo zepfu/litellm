@@ -300,9 +300,12 @@ and the client's matching `aborted` placeholder alongside its own readable
 assignment. When stock Codex omits `fork_turns`, the child inherits the
 parent's turns. Portable history includes completed `exec` exchanges,
 earlier collaboration calls with their outputs, and the bare `goal_objective`
-output. A completed `mcp__cua_repl.js` call is also portable when its matching
-output contains only text parts. The child sees the result without running
-the call again.
+output. An `exec` result can be the stock notice that a background cell is
+running. A completed native `wait` call with its matching text result
+remains readable even if compaction removed the original cell notice.
+A completed `mcp__cua_repl.js` call is also portable when its matching
+output contains only text parts. The child sees these results without
+running the calls again.
 
 The parent may already have received a child's plain `FINAL_ANSWER` or
 validated `MESSAGE` before spawning another child. These reports remain
