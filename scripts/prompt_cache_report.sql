@@ -121,6 +121,7 @@ window_rows AS MATERIALIZED (
     CROSS JOIN bounds AS b
     CROSS JOIN LATERAL (
         SELECT (ARRAY[sh.metadata])[1] AS meta
+        OFFSET 0
     ) AS opened
     WHERE b.ok
       AND sh.litellm_environment = b.environment
@@ -193,6 +194,7 @@ lookbehind_rows AS MATERIALIZED (
     CROSS JOIN bounds AS b
     CROSS JOIN LATERAL (
         SELECT (ARRAY[sh.metadata])[1] AS meta
+        OFFSET 0
     ) AS opened
     WHERE b.ok
       AND sh.litellm_environment = b.environment
