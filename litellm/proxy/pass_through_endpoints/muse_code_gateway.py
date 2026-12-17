@@ -345,12 +345,6 @@ def _completed_muse_terminal(raw: bytes) -> dict[str, Any] | None:
     return _terminal_from_completed_response(response)
 
 
-def _remember_muse_validation(request: Request) -> None:
-    """Keep a server validation header on this request. Do not store the header."""
-
-    stamp_pc16_server_validation_marker({}, dict(request.headers), request=request)
-
-
 def _bounded_native_identity(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -368,7 +362,7 @@ def _build_native_muse_session_history_kwargs(
     upstream_request_id: str | None,
     provider_bound_body: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    _remember_muse_validation(request)
+    _stamp_muse_responses_validation(request)
     session_id = _bounded_native_identity(
         _muse_code_session_id(request, provider_bound_body=provider_bound_body)
     )
@@ -2204,7 +2198,7 @@ def _retried_muse_dispatch_kwargs(
     start_time: datetime,
     call_id: str | None = None,
 ) -> dict[str, Any] | None:
-    _remember_muse_validation(request)
+    _stamp_muse_responses_validation(request)
     resolved_session = session_id or _codex_body_session_id(provider_bound_body)
     resolved_session = _bounded_native_identity(resolved_session) or ""
     model = _bounded_native_identity(request_payload.get("model"))
