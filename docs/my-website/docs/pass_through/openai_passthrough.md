@@ -39,6 +39,15 @@ affinity remain request-scoped while the stream is active. A completed terminal
 can promote the owner and commit affinity. Failed, incomplete, cancelled, or
 disconnected streams release the reservation and do not write new affinity.
 
+Codex can interrupt a native Grok stream to deliver a pending message after
+receiving a completed reasoning item. LiteLLM keeps a short-lived record of
+the producing route keyed by the session and a digest of the delivered
+encrypted content. If the session has no owner or affinity, a follow-up
+with that single reasoning item and no other provider-bound state can
+return to the same producer. A missing or mismatched record leaves the
+usual continuation checks in force. The interrupted request remains
+unsuccessful.
+
 Native OpenAI and alias-owned xAI Responses cleanup explicitly retires the
 original chunk processor after response wrappers close, keeping its
 finalization out of garbage collection.
