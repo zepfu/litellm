@@ -788,15 +788,26 @@ def _int_or_none(value: Any) -> int | None:
     return value
 
 
-def _router_owned_retry(value: Mapping[str, Any]) -> bool:
-    """True when this process's router wrote the dict. A caller value is not that token."""
+# Same strings as litellm.router. Importing the router here would cycle.
+_ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
+_ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
 
-    try:
-        module = importlib.import_module("litellm.router")
-        key, token = module.router_owned_retry_marker()
-    except Exception:  # noqa: BLE001 - router ownership is absent when the marker cannot load
-        return False
-    return value.get(key) is token
+
+def _invocation_secret(source: Mapping[str, Any]) -> str | None:
+    secret = source.get(_ROUTER_INVOCATION_SECRET_KEY)
+    if isinstance(secret, str) and secret.strip():
+        return secret
+    return None
+
+
+def _router_invocation_secret(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> str | None:
+    """Secret this router installed for the invocation. A caller secret is replaced first."""
+
+    for source in _retry_metadata_sources(metadata, kwargs):
+        secret = _invocation_secret(source)
+        if secret is not None:
+            return secret
+    return None
 
 
 def _mapping_sources(*values: Any) -> list[Mapping[str, Any]]:
@@ -828,15 +839,11 @@ def _retry_metadata_sources(
 
 
 def _router_attempted_retries(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> int | None:
-    """attempted_retries only from a dict this router marked. Caller integers are not retries."""
+    """Failures already logged for this invocation. A caller integer is not a retry."""
 
-    for source in _retry_metadata_sources(metadata, kwargs):
-        if not _router_owned_retry(source):
-            continue
-        retries = _int_or_none(source.get("attempted_retries"))
-        if retries is not None:
-            return retries
-    return None
+    if _router_invocation_secret(metadata, kwargs) is None:
+        return None
+    return len(_router_previous_entries(metadata, kwargs))
 
 
 def _dispatch_and_ordinal(
@@ -847,7 +854,7 @@ def _dispatch_and_ordinal(
     """Kind and ordinal from a router-owned retry write, else the logging payload.
 
     Merged request metadata is not a dispatch. A caller attempted_retries integer
-    stays ignored unless this process's router marker is on that dict.
+    stays ignored. This invocation's logged failures are the retry count.
     """
 
     retries = _router_attempted_retries(metadata, kwargs)
@@ -1029,6 +1036,35 @@ def _server_error_message(value: Any) -> str:
     return message if isinstance(message, str) else ""
 
 
+def _usage_carried_on(value: Any) -> Any:
+    """Usage on this object. Logging kwargs are not this object's usage."""
+
+    if isinstance(value, dict):
+        return value.get("usage")
+    if value is None or isinstance(value, (str, bytes, bytearray, list, tuple, int, float, bool)):
+        return None
+    return getattr(value, "usage", None)
+
+
+def _value_has_native_usage(value: Any) -> bool:
+    """Provider tokens on the failure object itself, not a stale logging copy."""
+
+    usage = _usage_carried_on(value)
+    counts = normalize_pc16_native_counts(usage)
+    for key in ("input", "cached_read", "cache_write"):
+        part = counts.get(key)
+        count = part.get("count") if isinstance(part, dict) else None
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            return True
+    found = _first_explicit(usage, ("completion_tokens", "output_tokens"))
+    return (
+        found is not None
+        and isinstance(found[1], int)
+        and not isinstance(found[1], bool)
+        and found[1] > 0
+    )
+
+
 def _exception_was_not_dispatched(value: Any) -> bool:
     """Server exception fact. A caller string or metadata flag is not one."""
 
@@ -1039,6 +1075,9 @@ def _exception_was_not_dispatched(value: Any) -> bool:
         return True
     # An upstream sentence that mentions the words is still a dispatched failure.
     if flag is True:
+        return False
+    # Billed usage on this payload beats a bare exact pre_send message.
+    if _value_has_native_usage(value):
         return False
     return _explicit_pre_send_message(value) in _EXPLICIT_PRE_SEND_MESSAGES
 
@@ -2988,28 +3027,23 @@ def _previous_call_id(item: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _previous_model_lists(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[list[Any]]:
-    """Candidate previous_models lists. The first router-owned one wins."""
-
-    lists: list[list[Any]] = []
-
-    def add(value: Any) -> None:
-        if isinstance(value, list) and all(value is not item for item in lists):
-            lists.append(value)
-
-    add(metadata.get("previous_models"))
-    for source in _retry_metadata_sources(metadata, kwargs):
-        add(source.get("previous_models"))
-    return lists
-
-
 def _router_previous_entries(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """Entries log_retry marked. An unmarked caller list is not retry history."""
+    """This invocation's failed sends. The shared previous_models list is not history."""
 
-    for previous in _previous_model_lists(metadata, kwargs):
-        owned = [item for item in previous if isinstance(item, Mapping) and _router_owned_retry(item)]
-        if owned:
-            return owned
+    secret = _router_invocation_secret(metadata, kwargs)
+    if secret is None:
+        return []
+    for source in _retry_metadata_sources(metadata, kwargs):
+        if _invocation_secret(source) != secret:
+            continue
+        invocation = source.get(_ROUTER_INVOCATION_RETRIES_KEY)
+        if not isinstance(invocation, list):
+            continue
+        return [
+            item
+            for item in invocation
+            if isinstance(item, Mapping) and item.get(_ROUTER_INVOCATION_SECRET_KEY) == secret
+        ]
     return []
 
 
@@ -3048,13 +3082,8 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
         call_id = _previous_call_id(item)
         native_usage = _provider_shaped_usage(item)
         kind = "fallback" if fallback else "retry"
-        if (
-            not fallback
-            and ordinal == 1
-            and native_usage is not None
-            and call_id is not None
-            and call_id == current_call
-        ):
+        # The first failed send is the primary even when the provider returned no usage.
+        if not fallback and ordinal == 1:
             kind = "primary"
         outcome = (
             "cancelled"
@@ -3084,108 +3113,14 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
     return specs
 
 
-def _match_sealed_attempt(
-    spec: Mapping[str, Any],
-    sealed_specs: list[dict[str, Any]],
-    used: set[int],
-) -> dict[str, Any] | None:
-    spec_attempt = _clean_text(spec.get("attempt_id"))
-    for sealed in sealed_specs:
-        if id(sealed) in used:
-            continue
-        if spec_attempt is not None and spec_attempt == _clean_text(sealed.get("attempt_id")):
-            return sealed
-    for sealed in sealed_specs:
-        if id(sealed) in used:
-            continue
-        ordinal = spec.get("attempt_ordinal")
-        if not isinstance(ordinal, int) or ordinal != sealed.get("attempt_ordinal"):
-            continue
-        spec_call = _clean_text(spec.get("litellm_call_id"))
-        sealed_call = _clean_text(sealed.get("litellm_call_id"))
-        # Same ordinal on a different call is not this sealed attempt.
-        if spec_call is not None and sealed_call is not None and spec_call != sealed_call:
-            continue
-        return sealed
-    spec_call = _clean_text(spec.get("litellm_call_id"))
-    if spec_call is None:
-        return None
-    matches = [
-        sealed
-        for sealed in sealed_specs
-        if id(sealed) not in used and _clean_text(sealed.get("litellm_call_id")) == spec_call
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    return None
-
-
-def _bind_sealed_identity(
-    specs: list[dict[str, Any]],
-    sealed_specs: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Keep sealed attempt ids for survivors. Do not add attempts the cap dropped."""
-
-    if not sealed_specs:
-        return specs
-    used: set[int] = set()
-    bound: list[dict[str, Any]] = []
-    for spec in specs:
-        match = _match_sealed_attempt(spec, sealed_specs, used)
-        if match is None:
-            bound.append(spec)
-            continue
-        used.add(id(match))
-        merged = dict(spec)
-        if match.get("attempt_id"):
-            merged["attempt_id"] = match.get("attempt_id")
-        if isinstance(match.get("attempt_ordinal"), int):
-            merged["attempt_ordinal"] = match.get("attempt_ordinal")
-            merged["sort"] = match.get("attempt_ordinal")
-        if match.get("dispatch_kind") in _DISPATCH_KINDS:
-            merged["dispatch_kind"] = match.get("dispatch_kind")
-        outcome = match.get("terminal_outcome")
-        if isinstance(outcome, str) and outcome in _TERMINAL_OUTCOMES:
-            merged["terminal_outcome"] = outcome
-        # The seal owns the clocks. A caller list must not replace them.
-        merged["started_at"] = match.get("started_at")
-        merged["completed_at"] = match.get("completed_at")
-        if merged.get("native_usage") is None and match.get("native_usage") is not None:
-            merged["native_usage"] = match.get("native_usage")
-        bound.append(merged)
-    return bound
-
-
-def _capped_previous_matches_seals(
-    previous: list[dict[str, Any]],
-    sealed: list[dict[str, Any]],
-) -> bool:
-    """True when every tail entry is a different seal. One call repeated is not."""
-
-    if len(previous) < _ROUTER_PREVIOUS_MODEL_CAP:
-        return False
-    used: set[int] = set()
-    for spec in previous:
-        match = _match_sealed_attempt(spec, sealed, used)
-        if match is None:
-            return False
-        used.add(id(match))
-    return True
-
-
 def _prior_dispatches(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Sealed attempts stay authoritative. Invocation history is used only when nothing was sealed."""
+
     sealed = _codex_attempt_specs(metadata)
-    previous = _previous_model_specs(metadata, kwargs)
-    if not previous:
+    if sealed:
         return sealed
-    if not sealed:
-        # Router-owned history survives a later failure. Caller lists never reach here.
-        return previous
-    # A capped router tail may bind onto the distinct seals it still names.
-    # Any other list must not replace sealed counts, clocks, or outcomes.
-    if _capped_previous_matches_seals(previous, sealed):
-        return _bind_sealed_identity(previous, sealed)
-    return sealed
+    # Caller previous_models never reach here. The invocation list is this call's failures.
+    return _previous_model_specs(metadata, kwargs)
 
 
 def _sealed_same_call_success(

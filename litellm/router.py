@@ -206,8 +206,14 @@ else:
 
 
 # Process token for retry fields this router wrote. A caller JSON value is not it.
+# Ownership is the per-invocation secret below. This token is not that mechanism.
 _ROUTER_OWNED_RETRY_KEY = "_aawm_router_owned_retry"
 _ROUTER_OWNED_RETRY_TOKEN = object()
+_ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
+_ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
+_ROUTER_RETRY_METADATA_SKIP = frozenset(
+    {"previous_models", _ROUTER_INVOCATION_RETRIES_KEY}
+)
 
 
 def router_owned_retry_marker() -> tuple[str, object]:
@@ -221,6 +227,28 @@ def mark_router_owned_retry(entry: dict) -> None:
 
     key, token = router_owned_retry_marker()
     entry[key] = token
+
+
+def _router_call_metadata(kwargs: dict) -> dict:
+    """Metadata log_retry updates. Create it when this call has none."""
+
+    if isinstance(kwargs.get("litellm_metadata"), dict):
+        return kwargs["litellm_metadata"]
+    if isinstance(kwargs.get("metadata"), dict):
+        return kwargs["metadata"]
+    metadata: dict = {}
+    kwargs["metadata"] = metadata
+    return metadata
+
+
+def _begin_router_invocation_retries(metadata: dict) -> None:
+    """Replace a caller retry list and secret with this invocation's own.
+
+    The secret is JSON-safe so a callback deepcopy still matches. object() does not.
+    """
+
+    metadata[_ROUTER_INVOCATION_SECRET_KEY] = uuid.uuid4().hex
+    metadata[_ROUTER_INVOCATION_RETRIES_KEY] = []
 
 
 class RoutingArgs(enum.Enum):
@@ -5513,7 +5541,7 @@ class Router:
         num_retries = kwargs.pop("num_retries")
 
         ## ADD MODEL GROUP SIZE TO METADATA - used for model_group_rate_limit_error tracking
-        _metadata: dict = kwargs.get("litellm_metadata", kwargs.get("metadata")) or {}
+        _metadata = _router_call_metadata(kwargs)
         if "model_group" in _metadata and isinstance(_metadata["model_group"], str):
             model_list = self.get_model_list(model_name=_metadata["model_group"])
             if model_list is not None:
@@ -5524,7 +5552,7 @@ class Router:
         )
         ## ADD RETRY TRACKING TO METADATA - used for spend logs retry tracking
         _metadata["attempted_retries"] = 0
-        mark_router_owned_retry(_metadata)
+        _begin_router_invocation_retries(_metadata)
         _metadata[
             "max_retries"
         ] = num_retries  # Updated after overrides in exception handler
@@ -5619,7 +5647,6 @@ class Router:
                 try:
                     # Update retry tracking metadata before each retry attempt
                     _metadata["attempted_retries"] = current_attempt + 1
-                    mark_router_owned_retry(_metadata)
                     _metadata["max_retries"] = num_retries
                     # if the function call is successful, no exception will be raised and we'll break out of the loop
                     response = await self.make_call(original_function, *args, **kwargs)
@@ -6235,13 +6262,17 @@ class Router:
                 elif k == _metadata_var and isinstance(v, dict):
                     previous_model[_metadata_var] = {}  # type: ignore
                     for metadata_k, metadata_v in kwargs[_metadata_var].items():
-                        if metadata_k != "previous_models":
+                        if metadata_k not in _ROUTER_RETRY_METADATA_SKIP:
                             previous_model[k][metadata_k] = metadata_v  # type: ignore
 
-            # The entry token is not a routing input. It only identifies this write.
-            mark_router_owned_retry(previous_model)
-            if isinstance(kwargs.get(_metadata_var), dict):
-                mark_router_owned_retry(kwargs[_metadata_var])
+            # The shared list is not this invocation's history. PC16 reads the
+            # per-call list, and only entries whose secret matches.
+            metadata = kwargs.get(_metadata_var)
+            secret = None
+            if isinstance(metadata, dict):
+                secret = metadata.get(_ROUTER_INVOCATION_SECRET_KEY)
+            if isinstance(secret, str) and secret:
+                previous_model[_ROUTER_INVOCATION_SECRET_KEY] = secret
 
             # check current size of self.previous_models, if it's larger than 3, remove the first element
             if len(self.previous_models) > 3:
@@ -6249,6 +6280,10 @@ class Router:
 
             self.previous_models.append(previous_model)
             kwargs[_metadata_var]["previous_models"] = self.previous_models
+            if isinstance(metadata, dict) and isinstance(secret, str) and secret:
+                invocation = metadata.get(_ROUTER_INVOCATION_RETRIES_KEY)
+                if isinstance(invocation, list):
+                    invocation.append(previous_model)
             return kwargs
         except Exception as e:
             raise e

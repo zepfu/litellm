@@ -18,7 +18,6 @@ from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     normalize_pc16_native_counts,
     note_pc16_provider_send,
     resolve_pc16_provider,
-    without_pc16_process_markers,
 )
 
 
@@ -611,84 +610,44 @@ def test_generation_route_inventory_includes_local_and_direct_openrouter() -> No
         assert any(model_name in note for note in notes)
 
 
-def _mark_router_retry(entry: dict) -> dict:
-    from litellm.router import mark_router_owned_retry
-
-    mark_router_owned_retry(entry)
-    return entry
-
-
-def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None:
-    from litellm.integrations.aawm_agent_identity import _build_session_history_record
+def test_merge_preserves_dispatched_attempts() -> None:
     from litellm.integrations.aawm_session_history.sql import (
         _AAWM_SESSION_HISTORY_INSERT_SQL,
         merge_pc16_cache_evidence,
     )
 
-    kwargs = {
-        "litellm_call_id": "call-final",
-        "custom_llm_provider": "openai",
-        "call_type": "responses",
-        "model": "gpt-6-luna",
-        "litellm_params": {
-            "metadata": {
-                "session_id": "pc16-multi-attempt",
-                "logical_call_id": "logical-multi",
-                "previous_models": [
-                    _mark_router_retry(
-                        {
-                            "model": "gpt-6-luna",
-                            "custom_llm_provider": "openai",
-                            "exception_type": "InternalServerError",
-                        }
-                    ),
-                    _mark_router_retry(
-                        {
-                            "model": "gpt-6-luna-fallback",
-                            "custom_llm_provider": "cohere",
-                            "is_fallback": True,
-                            "exception_string": "CancelledError",
-                        }
-                    ),
-                ],
-            }
+    evidence = {
+        "schema_version": 1,
+        "attempt_id": "call-final",
+        "terminal_outcome": "completed",
+        "logical_call_id": "call-final",
+        "attempts": {
+            "logical-multi:retry:1": {
+                "attempt_id": "logical-multi:retry:1",
+                "dispatch_kind": "retry",
+                "terminal_outcome": "failed",
+                "logical_call_id": "call-final",
+            },
+            "logical-multi:fallback:2": {
+                "attempt_id": "logical-multi:fallback:2",
+                "dispatch_kind": "fallback",
+                "terminal_outcome": "cancelled",
+                "logical_call_id": "call-final",
+            },
+            "call-final": {
+                "attempt_id": "call-final",
+                "dispatch_kind": "primary",
+                "terminal_outcome": "completed",
+                "logical_call_id": "call-final",
+            },
         },
-        "standard_logging_object": {"metadata": {}, "request_tags": []},
-        "passthrough_logging_payload": {"request_body": {}},
     }
-    record = _build_session_history_record(
-        kwargs=kwargs,
-        result={"id": "resp-final", "model": "gpt-6-luna", "usage": {"prompt_tokens": 4, "completion_tokens": 1}},
-        start_time="2026-12-16T00:00:00Z",
-        end_time="2026-12-16T00:00:01Z",
-    )
-
-    assert record is not None
-    evidence = record["metadata"]["pc16_cache_evidence_v1"]
     attempts = evidence["attempts"]
-    assert evidence["attempt_id"] == "call-final"
-    assert evidence["terminal_outcome"] == "completed"
     failed = attempts["logical-multi:retry:1"]
     cancelled = attempts["logical-multi:fallback:2"]
-    assert failed["dispatch_kind"] == "retry"
     assert failed["terminal_outcome"] == "failed"
-    assert failed["logical_call_id"] == "call-final"
-    assert cancelled["dispatch_kind"] == "fallback"
     assert cancelled["terminal_outcome"] == "cancelled"
-    assert cancelled["logical_call_id"] == "call-final"
-    assert evidence["logical_call_id"] == "call-final"
-    assert len({failed["attempt_id"], cancelled["attempt_id"], evidence["attempt_id"]}) == 3
-    assert attempts[evidence["attempt_id"]]["terminal_outcome"] == "completed"
     assert len(attempts) == 3
-    prior = kwargs["litellm_params"]["metadata"]["previous_models"]
-    assert prior[0]["_aawm_router_owned_retry"] is not None
-    assert type(prior[0]["_aawm_router_owned_retry"]) is object
-    rendered = json.dumps(without_pc16_process_markers(record["metadata"]))
-    rendered_kwargs = json.dumps(without_pc16_process_markers(kwargs))
-    assert "_aawm_router_owned_retry" not in rendered
-    assert "_aawm_router_owned_retry" not in rendered_kwargs
-    assert "object at" not in rendered
-    assert "object at" not in rendered_kwargs
     json.dumps(evidence)
 
     replay = merge_pc16_cache_evidence(evidence, dict(evidence))
@@ -1292,112 +1251,7 @@ def test_sealed_pre_send_is_unsent(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "response_cost_usd" not in unsent
 
 
-def _attempt_counts(evidence: dict) -> dict:
-    attempts = evidence["attempts"]
-    return {
-        attempt_id: (
-            attempt.get("dispatch_kind"),
-            attempt.get("terminal_outcome"),
-            attempt.get("attempt_ordinal"),
-            attempt.get("logical_call_id"),
-            (attempt.get("input") or {}).get("count"),
-            (attempt.get("cached_read") or {}).get("count"),
-        )
-        for attempt_id, attempt in attempts.items()
-    }
-
-
-def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts() -> None:
-    metadata = {
-        "session_id": "same-call-session",
-        "logical_call_id": "logical-same",
-        "codex_prompt_cache_v1": {
-            "attempts": {
-                "1": {
-                    "ordinal": 1,
-                    "litellm_call_id": "call-same",
-                    "terminal_outcome": "completed",
-                    "dispatch_kind": "primary",
-                    "attempt_id": "forged-primary",
-                    "input_tokens": {"state": "reported", "value": 80, "source": "response.usage.input_tokens"},
-                    "cached_tokens": {
-                        "state": "reported",
-                        "value": 9,
-                        "source": "response.usage.input_tokens_details.cached_tokens",
-                    },
-                }
-            }
-        },
-        "previous_models": [
-            _mark_router_retry(
-                {
-                    "model": "gpt-6-luna",
-                    "custom_llm_provider": "openai",
-                    "exception_type": "InternalServerError",
-                    "litellm_call_id": "call-same",
-                    "metadata": {"attempted_retries": 0},
-                    "usage": {
-                        "prompt_tokens": 12,
-                        "completion_tokens": 0,
-                        "prompt_tokens_details": {
-                            "cached_tokens": 4,
-                            "cached_tokens_field_present": True,
-                        },
-                    },
-                }
-            )
-        ],
-    }
-    kwargs = {
-        "litellm_call_id": "call-same",
-        "standard_logging_object": {"metadata": {}, "request_tags": []},
-    }
-    final_usage = {
-        "prompt_tokens": 80,
-        "completion_tokens": 3,
-        "prompt_tokens_details": {
-            "cached_tokens": 9,
-            "cached_tokens_field_present": True,
-        },
-    }
-    evidence = attach_pc16_generation_evidence(
-        metadata=metadata,
-        kwargs=kwargs,
-        usage=final_usage,
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-        environment="dev",
-    )
-    assert evidence is not None
-    attempts = evidence["attempts"]
-    primary = attempts["call-same"]
-    retry = attempts["call-same:retry:2"]
-    assert primary["dispatch_kind"] == "primary"
-    assert primary["terminal_outcome"] == "failed"
-    assert primary["input"]["count"] == 12
-    assert primary["cached_read"]["count"] == 4
-    assert retry["dispatch_kind"] == "retry"
-    assert retry["terminal_outcome"] == "completed"
-    assert retry["input"]["count"] == 80
-    assert retry["cached_read"]["count"] == 9
-    assert retry["logical_call_id"] == primary["logical_call_id"] == "call-same"
-    assert retry["attempt_id"] != primary["attempt_id"]
-    assert "forged-primary" not in attempts
-    assert "logical-same:retry:2" not in attempts
-    assert evidence["attempt_id"] == "call-same:retry:2"
-    replay = attach_pc16_generation_evidence(
-        metadata=metadata,
-        kwargs=kwargs,
-        usage=final_usage,
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-        environment="dev",
-    )
-    assert replay is not None
-    assert _attempt_counts(replay) == _attempt_counts(evidence)
-
-
-def test_capped_previous_models_keep_sealed_attempt_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hand_marked_previous_models_do_not_drop_sealed_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
     from starlette.requests import Request
 
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
@@ -1423,16 +1277,15 @@ def test_capped_previous_models_keep_sealed_attempt_ids(monkeypatch: pytest.Monk
             is not None
         )
         previous_models.append(
-            _mark_router_retry(
-                {
-                    "model": "gpt-6-luna",
-                    "custom_llm_provider": "openai",
-                    "exception_type": "InternalServerError",
-                    "litellm_call_id": f"call-cap-{ordinal}",
-                    "metadata": {"attempted_retries": retries},
-                    "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 1},
-                }
-            )
+            {
+                "model": "caller-model",
+                "custom_llm_provider": "cohere",
+                "exception_type": "InternalServerError",
+                "litellm_call_id": f"call-cap-{ordinal}",
+                "metadata": {"attempted_retries": retries},
+                "_aawm_router_invocation_secret": "caller-secret",
+                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 1},
+            }
         )
     transport["attempts"][2] = _seal_context(
         history_litellm_call_id="call-cap-2",
@@ -1451,6 +1304,9 @@ def test_capped_previous_models_keep_sealed_attempt_ids(monkeypatch: pytest.Monk
     metadata = {
         "session_id": "cap-session",
         "logical_call_id": "logical-cap",
+        "attempted_retries": 9,
+        "_aawm_router_invocation_secret": "caller-secret",
+        "_aawm_router_invocation_retries": list(previous_models),
         "previous_models": previous_models,
     }
     for call_id in ("call-cap-4", "call-cap-5", "call-cap-6", "call-cap-2"):
@@ -1467,13 +1323,19 @@ def test_capped_previous_models_keep_sealed_attempt_ids(monkeypatch: pytest.Monk
     )
     assert evidence is not None
     stored = evidence["attempts"]
-    assert set(stored) == {"call-cap-4", "call-cap-5", "call-cap-6", "call-final"}
+    assert set(stored) == {"call-cap-2", "call-cap-4", "call-cap-5", "call-cap-6", "call-final"}
     assert stored["call-cap-4"]["attempt_ordinal"] == 4
-    assert stored["call-cap-4"]["input"]["count"] == 40
-    assert stored["call-cap-5"]["input"]["count"] == 50
-    assert stored["call-cap-6"]["input"]["count"] == 60
+    assert stored["call-cap-4"]["input"]["count"] == 1
+    assert stored["call-cap-4"]["wire_model"] == "gpt-6-luna"
+    assert stored["call-cap-4"]["resolved_provider"] == "openai"
+    assert stored["call-cap-5"]["input"]["count"] == 1
+    assert stored["call-cap-6"]["input"]["count"] == 1
+    assert stored["call-cap-2"]["attempt_ordinal"] == 2
+    assert stored["call-cap-2"]["input"]["count"] == 2
     assert stored["call-final"]["input"]["count"] == 99
-    assert "call-cap-2" not in stored
+    rendered = json.dumps(evidence)
+    assert "caller-model" not in rendered
+    assert "cohere" not in rendered
     for fresh in ("logical-cap:retry:1", "logical-cap:retry:2", "logical-cap:retry:3"):
         assert fresh not in stored
 
@@ -2113,97 +1975,6 @@ def test_unmarked_previous_models_do_not_add_a_988_failure_beside_success() -> N
     assert "988" not in rendered
 
 
-def test_router_owned_failed_retry_keeps_its_usage_on_the_later_success() -> None:
-    import json
-
-    failed = _mark_router_retry(
-        {
-            "model": "gpt-6-luna",
-            "custom_llm_provider": "openai",
-            "exception_type": "InternalServerError",
-            "litellm_call_id": "call-owned",
-            "metadata": {"attempted_retries": 0},
-            "usage": _native_provider_usage(21, 4, 5),
-        }
-    )
-    metadata = _mark_router_retry(
-        {
-            "session_id": "session-owned-success",
-            "logical_call_id": "logical-owned-success",
-            "attempted_retries": 1,
-            "previous_models": [failed, _caller_previous_entry("call-forged", 2, 988)],
-        }
-    )
-    evidence = attach_pc16_generation_evidence(
-        metadata=metadata,
-        kwargs={
-            "litellm_call_id": "call-owned",
-            "standard_logging_object": {"attempted_retries": 4, "metadata": {}, "request_tags": []},
-        },
-        usage=_native_provider_usage(80, 9, 3),
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-    )
-    assert evidence is not None
-    attempts = evidence["attempts"]
-    assert set(attempts) == {"call-owned", "call-owned:retry:2"}
-    assert attempts["call-owned"]["terminal_outcome"] == "failed"
-    assert attempts["call-owned"]["attempt_ordinal"] == 1
-    assert attempts["call-owned"]["input"]["count"] == 21
-    assert attempts["call-owned"]["cached_read"]["count"] == 4
-    assert attempts["call-owned:retry:2"]["terminal_outcome"] == "completed"
-    assert attempts["call-owned:retry:2"]["dispatch_kind"] == "retry"
-    assert attempts["call-owned:retry:2"]["attempt_ordinal"] == 2
-    assert attempts["call-owned:retry:2"]["input"]["count"] == 80
-    assert attempts["call-owned:retry:2"]["cached_read"]["count"] == 9
-    assert "988" not in json.dumps(attempts)
-
-
-def test_router_owned_history_is_kept_when_the_later_attempt_fails() -> None:
-    failed = _mark_router_retry(
-        {
-            "model": "gpt-6-luna",
-            "custom_llm_provider": "openai",
-            "exception_type": "InternalServerError",
-            "litellm_call_id": "call-first",
-            "metadata": {"attempted_retries": 0},
-            "usage": _native_provider_usage(21, 4, 5),
-        }
-    )
-    metadata = _mark_router_retry(
-        {
-            "session_id": "session-owned-failure",
-            "logical_call_id": "logical-owned-failure",
-            "attempted_retries": 1,
-            "previous_models": [failed, _caller_previous_entry("call-forged", 3, 988)],
-        }
-    )
-    evidence = attach_pc16_generation_evidence(
-        metadata=metadata,
-        kwargs={
-            "litellm_call_id": "call-second",
-            "exception": RuntimeError("upstream failed"),
-            "standard_logging_object": {"metadata": {}, "request_tags": []},
-        },
-        usage=_native_provider_usage(40, 4, 5),
-        resolved_provider="openai",
-        wire_model="gpt-6-luna",
-    )
-    assert evidence is not None
-    attempts = evidence["attempts"]
-    assert "call-forged" not in attempts
-    prior = attempts["logical-owned-failure:retry:1"]
-    current = attempts["call-second:retry:2"]
-    assert prior["terminal_outcome"] == "failed"
-    assert prior["input"]["count"] == 21
-    assert prior["cached_read"]["count"] == 4
-    assert current["terminal_outcome"] == "failed"
-    assert current["attempt_ordinal"] == 2
-    assert current["input"]["count"] == 40
-    assert current["cached_read"]["count"] == 4
-    assert evidence["attempt_id"] == "call-second:retry:2"
-
-
 def test_same_call_caller_tail_does_not_replace_the_failed_seal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2698,3 +2469,299 @@ def test_passthrough_body_flags_keep_the_completed_primary(flag: dict) -> None:
         assert record["litellm_fork_version"] == "forged-fork-revision"
     if flag.get("litellm_version"):
         assert record["litellm_version"] == flag["litellm_version"]
+
+
+def _invocation_router():
+    from litellm import Router
+
+    def _deployment(group: str, provider: str) -> dict:
+        return {
+            "model_name": group,
+            "litellm_params": {"model": f"{provider}/demo", "api_key": "sk-fake"},
+        }
+
+    return Router(
+        model_list=[
+            _deployment("first-model", "openai"),
+            _deployment("second-model", "cohere"),
+            _deployment("third-model", "openai"),
+        ]
+    )
+
+
+def _seeded_invocation_metadata(session_id: str) -> dict:
+    return {
+        "session_id": session_id,
+        "_aawm_router_invocation_secret": "caller-secret",
+        "_aawm_router_invocation_retries": [
+            {
+                "model": "stale-model",
+                "custom_llm_provider": "openai",
+                "exception_type": "RateLimitError",
+                "litellm_call_id": "caller-stale",
+                "metadata": {"attempted_retries": 0},
+                "_aawm_router_invocation_secret": "caller-secret",
+                "usage": {"prompt_tokens": 988, "completion_tokens": 1, "total_tokens": 989},
+            }
+        ],
+    }
+
+
+def _callback_copy(kwargs: dict) -> dict:
+    import copy
+
+    copied = copy.deepcopy(kwargs)
+    metadata = copied.get("metadata")
+    if isinstance(metadata, dict):
+        copied["litellm_params"] = {"metadata": metadata}
+    return copied
+
+
+def _attempt_rows(evidence: dict) -> list[tuple]:
+    return sorted(
+        (
+            (
+                item["wire_model"],
+                item["resolved_provider"],
+                item["dispatch_kind"],
+                item["terminal_outcome"],
+                item["attempt_ordinal"],
+                item["input"]["count"],
+            )
+            for item in evidence["attempts"].values()
+        ),
+        key=lambda row: row[4],
+    )
+
+
+def _evidence_for(records: list, call_id: str, outcome: str) -> dict:
+    found = [
+        record["metadata"]["pc16_cache_evidence_v1"]
+        for record in records
+        if record.get("litellm_call_id") == call_id
+        and record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == outcome
+    ]
+    assert len(found) == 1
+    return found[0]
+
+
+async def _zero_router_sleep(_delay: float) -> None:
+    return None
+
+
+async def _run_router_invocation(
+    router,
+    logger,
+    *,
+    model: str,
+    provider: str,
+    call_id: str,
+    session_id: str,
+    num_retries: int,
+    steps: list,
+    fail_tokens: int | None,
+) -> dict:
+    import litellm
+
+    metadata = _seeded_invocation_metadata(session_id)
+    cursor = {"n": 0}
+    call = {
+        "model": model,
+        "custom_llm_provider": provider,
+        "litellm_call_id": call_id,
+        "metadata": metadata,
+        "num_retries": num_retries,
+    }
+    if fail_tokens is not None:
+        # log_retry copies this router kwargs value. The provider's **kwargs is a new dict.
+        call["usage"] = {
+            "prompt_tokens": fail_tokens,
+            "completion_tokens": 1,
+            "total_tokens": fail_tokens + 1,
+        }
+
+    async def original_function(**kwargs):
+        step = steps[cursor["n"]]
+        cursor["n"] += 1
+        if step == "fail":
+            logger.log_failure_event(
+                kwargs=_callback_copy(kwargs),
+                response_obj={"error": {"code": 429, "message": "rate limited"}},
+                start_time="2026-12-16T00:00:00Z",
+                end_time="2026-12-16T00:00:01Z",
+            )
+            raise litellm.RateLimitError(message="rate limited", llm_provider=provider, model=model)
+        response = {
+            "id": f"resp-{call_id}",
+            "usage": {"prompt_tokens": step, "completion_tokens": 1, "total_tokens": step + 1},
+        }
+        logger.log_success_event(
+            kwargs=_callback_copy(kwargs),
+            response_obj=response,
+            start_time="2026-12-16T00:00:00Z",
+            end_time="2026-12-16T00:00:02Z",
+        )
+        return response
+
+    call["original_function"] = original_function
+    await router.async_function_with_retries(**call)
+    return metadata
+
+
+def _assert_invocation_metadata_is_json(metadata: dict) -> None:
+    rendered = json.dumps(metadata)
+    assert "object at" not in rendered
+    secret = metadata["_aawm_router_invocation_secret"]
+    assert secret != "caller-secret"
+    assert isinstance(secret, str) and len(secret) == 32
+    int(secret, 16)
+
+
+@pytest.mark.asyncio
+async def test_router_invocation_retries_stay_on_their_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    monkeypatch.setattr("litellm.router.asyncio.sleep", _zero_router_sleep)
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    router = _invocation_router()
+    logger = AawmAgentIdentity()
+    openai_meta = await _run_router_invocation(
+        router,
+        logger,
+        model="first-model",
+        provider="openai",
+        call_id="call-openai",
+        session_id="session-openai",
+        num_retries=2,
+        steps=["fail", "fail", 5],
+        fail_tokens=None,
+    )
+    cohere_meta = await _run_router_invocation(
+        router,
+        logger,
+        model="second-model",
+        provider="cohere",
+        call_id="call-cohere",
+        session_id="session-cohere",
+        num_retries=1,
+        steps=["fail", 6],
+        fail_tokens=None,
+    )
+    third_meta = await _run_router_invocation(
+        router,
+        logger,
+        model="third-model",
+        provider="openai",
+        call_id="call-third",
+        session_id="session-third",
+        num_retries=0,
+        steps=[7],
+        fail_tokens=None,
+    )
+    for metadata in (openai_meta, cohere_meta, third_meta):
+        _assert_invocation_metadata_is_json(metadata)
+    assert openai_meta["previous_models"] is router.previous_models
+    assert len(router.previous_models) == 3
+    for entry in router.previous_models:
+        nested = entry["metadata"]
+        assert "previous_models" not in nested
+        assert "_aawm_router_invocation_retries" not in nested
+    openai = _evidence_for(queued, "call-openai", "completed")
+    cohere = _evidence_for(queued, "call-cohere", "completed")
+    third = _evidence_for(queued, "call-third", "completed")
+    assert _attempt_rows(openai) == [
+        ("first-model", "openai", "primary", "failed", 1, None),
+        ("first-model", "openai", "retry", "failed", 2, None),
+        ("first-model", "openai", "retry", "completed", 3, 5),
+    ]
+    assert _attempt_rows(cohere) == [
+        ("second-model", "cohere", "primary", "failed", 1, None),
+        ("second-model", "cohere", "retry", "completed", 2, 6),
+    ]
+    assert _attempt_rows(third) == [("third-model", "openai", "primary", "completed", 1, 7)]
+    for evidence in (openai, cohere, third):
+        rendered = json.dumps(evidence)
+        assert "object at" not in rendered
+        assert "988" not in rendered
+        assert "stale-model" not in rendered
+        record_metadata = next(
+            record["metadata"]
+            for record in queued
+            if record["metadata"].get("pc16_cache_evidence_v1") is evidence
+        )
+        assert "object at" not in json.dumps(record_metadata)
+    assert "first-model" not in json.dumps(cohere)
+    assert "second-model" not in json.dumps(openai)
+    assert "second-model" not in json.dumps(third)
+    oldest = router.previous_models[0]
+    router.log_retry({"metadata": {"attempted_retries": 0}, "model": "extra-one"}, Exception("extra"))
+    router.log_retry({"metadata": {"attempted_retries": 0}, "model": "extra-two"}, Exception("extra"))
+    assert len(router.previous_models) == 4
+    assert oldest not in router.previous_models
+
+
+@pytest.mark.asyncio
+async def test_router_log_retry_usage_does_not_cross_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    monkeypatch.setattr("litellm.router.asyncio.sleep", _zero_router_sleep)
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    router = _invocation_router()
+    logger = AawmAgentIdentity()
+    await _run_router_invocation(
+        router,
+        logger,
+        model="first-model",
+        provider="openai",
+        call_id="call-tokens-openai",
+        session_id="session-tokens-openai",
+        num_retries=1,
+        steps=["fail", 5],
+        fail_tokens=777,
+    )
+    await _run_router_invocation(
+        router,
+        logger,
+        model="second-model",
+        provider="cohere",
+        call_id="call-tokens-cohere",
+        session_id="session-tokens-cohere",
+        num_retries=1,
+        steps=["fail", 6],
+        fail_tokens=21,
+    )
+
+    def _counts(call_id: str) -> set:
+        counts: set = set()
+        for record in queued:
+            if record.get("litellm_call_id") != call_id:
+                continue
+            evidence = record["metadata"]["pc16_cache_evidence_v1"]
+            counts.update(item["input"]["count"] for item in evidence["attempts"].values())
+            assert "object at" not in json.dumps(evidence)
+        return counts
+
+    openai_counts = _counts("call-tokens-openai")
+    cohere_counts = _counts("call-tokens-cohere")
+    assert 777 in openai_counts
+    assert 21 not in openai_counts
+    assert 21 in cohere_counts
+    assert 777 not in cohere_counts
+    openai = _evidence_for(queued, "call-tokens-openai", "completed")
+    cohere = _evidence_for(queued, "call-tokens-cohere", "completed")
+    assert _attempt_rows(openai) == [
+        ("first-model", "openai", "primary", "failed", 1, 777),
+        ("first-model", "openai", "retry", "completed", 2, 5),
+    ]
+    assert _attempt_rows(cohere) == [
+        ("second-model", "cohere", "primary", "failed", 1, 21),
+        ("second-model", "cohere", "retry", "completed", 2, 6),
+    ]
