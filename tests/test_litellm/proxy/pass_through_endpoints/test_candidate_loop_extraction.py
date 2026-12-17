@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import ast
 import json
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +38,7 @@ from starlette.responses import Response
 from litellm.proxy.pass_through_endpoints import aawm_alias_routing as package
 from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as lpe
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing import candidate_loop
+from litellm.proxy.pass_through_endpoints.aawm_alias_routing import selection as selection_mod
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
     pre_commit_retry as pre_commit_retry_module,
 )
@@ -2007,14 +2009,22 @@ def _session_owner_no_redis_seam() -> SimpleNamespace:
 
 
 class _ConcurrentProviderProbe:
-    def __init__(self) -> None:
+    def __init__(self, *, manual_release: bool = False) -> None:
         self.total = 0
         self.current = 0
         self.max_current = 0
         self.lock_acquires = 0
+        self.manual_release = manual_release
         self._guard = asyncio.Lock()
         self._entered = asyncio.Event()
         self._release = asyncio.Event()
+
+    @property
+    def first_entered(self) -> asyncio.Event:
+        return self._entered
+
+    def release_provider(self) -> None:
+        self._release.set()
 
     async def perform(self, *, candidate: dict[str, Any], **_kwargs: Any) -> object:
         from starlette.responses import Response
@@ -2028,14 +2038,48 @@ class _ConcurrentProviderProbe:
         try:
             if self.total == 1:
                 await self._entered.wait()
-                await asyncio.sleep(0.05)
-                self._release.set()
+                if not self.manual_release:
+                    await asyncio.sleep(0.05)
+                    self._release.set()
+                await self._release.wait()
             else:
                 await self._release.wait()
             return Response(content=b'{"ok":true}', media_type="application/json")
         finally:
             async with self._guard:
                 self.current -= 1
+
+
+async def _run_staggered_provider_requests(
+    route_request: Callable[[str], Awaitable[object]],
+    *,
+    probe: _ConcurrentProviderProbe,
+    second_selection_built: asyncio.Event,
+    dual_cache: Any,
+) -> list[object]:
+    first_request = asyncio.create_task(route_request("probe-1"))
+    second_request = None
+    try:
+        await asyncio.wait_for(probe.first_entered.wait(), timeout=5.0)
+        second_request = asyncio.create_task(route_request("probe-2"))
+        await asyncio.wait_for(second_selection_built.wait(), timeout=5.0)
+        assert probe.total == 1
+        assert dual_cache.reads == 1
+        probe.release_provider()
+        return await asyncio.wait_for(
+            asyncio.gather(
+                first_request, second_request, return_exceptions=True
+            ),
+            timeout=5.0,
+        )
+    finally:
+        probe.release_provider()
+        pending_requests = [first_request]
+        if second_request is not None:
+            pending_requests.append(second_request)
+        await asyncio.wait_for(
+            asyncio.gather(*pending_requests, return_exceptions=True), timeout=5.0
+        )
 
 
 def _wrap_probe_lock(state: AliasRoutingStateManager, counter: _ConcurrentProviderProbe):
@@ -2338,13 +2382,7 @@ async def test_half_open_post_expiry_probes_single_flight_provider_io(
         "route_family": "codex_openrouter_completion_adapter",
     }
     cooldown_key = "openrouter:openrouter/owl-alpha:openrouter"
-    selection = {
-        "candidate": candidate,
-        "cooldown_key": cooldown_key,
-        "lane_key": "openrouter",
-        "selection_reason": "first_available",
-    }
-    probe = _ConcurrentProviderProbe()
+    probe = _ConcurrentProviderProbe(manual_release=True)
     state = AliasRoutingStateManager()
     # Expired leftover cooldown: currently cool, but still a recovery probe.
     state.family("codex").cooldown_until_monotonic_by_key[cooldown_key] = (
@@ -2353,16 +2391,31 @@ async def test_half_open_post_expiry_probes_single_flight_provider_io(
     previous_manager = cooldown_state_mod._manager
     configure_cooldown_state_runtime(manager=state)
     monkeypatch.setattr(candidate_loop, "alias_routing_state", state)
+    monkeypatch.setattr(
+        selection_mod,
+        "_get_codex_active_cooldown_state",
+        cooldown_state_mod._get_codex_auto_agent_active_cooldown_state,
+    )
+    monkeypatch.setattr(
+        selection_mod,
+        "resolve_openrouter_credential_lane_key",
+        lambda: "openrouter",
+    )
 
     class _YieldingMissDualCache:
+        def __init__(self) -> None:
+            self.reads = 0
+
         async def async_get_cache(self, key, raise_on_error=False, **_kwargs: Any):
+            self.reads += 1
             await asyncio.sleep(0.05)
             return None
 
+    dual_cache = _YieldingMissDualCache()
     monkeypatch.setattr(
         cooldown_state_mod,
         "get_aawm_alias_routing_dual_cache",
-        lambda: _YieldingMissDualCache(),
+        lambda: dual_cache,
     )
     monkeypatch.setattr(
         candidate_loop,
@@ -2393,8 +2446,18 @@ async def test_half_open_post_expiry_probes_single_flight_provider_io(
     monkeypatch.setattr(lpe, "_record_auto_agent_alias_attempt_failure", lambda **_k: None)
     monkeypatch.setattr(lpe, "_emit_auto_agent_alias_route_event", lambda *_a, **_k: None)
 
+    selection_calls = 0
+    second_selection_built = asyncio.Event()
+
     async def _select(**_kwargs: Any) -> dict[str, Any]:
-        return selection
+        nonlocal selection_calls
+        selection_calls += 1
+        selected = await selection_mod._build_codex_auto_agent_candidate_state(
+            _starlette_request(), candidate_template=candidate
+        )
+        if selection_calls == 2:
+            second_selection_built.set()
+        return selected
 
     async def _noop_async(*_a: Any, **_k: Any) -> None:
         return None
@@ -2427,8 +2490,11 @@ async def test_half_open_post_expiry_probes_single_flight_provider_io(
         )
 
     try:
-        responses = await asyncio.gather(
-            _one("probe-1"), _one("probe-2"), return_exceptions=True
+        responses = await _run_staggered_provider_requests(
+            _one,
+            probe=probe,
+            second_selection_built=second_selection_built,
+            dual_cache=dual_cache,
         )
         successes = [r for r in responses if getattr(r, "body", None) == b'{"ok":true}']
         failures = [r for r in responses if isinstance(r, BaseException)]

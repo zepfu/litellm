@@ -4112,10 +4112,8 @@ async def handle_alias_route(  # noqa: PLR0915
                         reason=_NO_IO_SKIP_PRECHECK_COOLDOWN,
                     )
 
-                # Healthy traffic is currently cool with no leftover
-                # cooldown/evidence. Expired cooldown, negative cache, or
-                # failure evidence is a half-open/recovery probe and must
-                # stay single-flight. Sticky generation is not that state.
+                # A bounded recovery marker bridges an expired selection read
+                # into admission; the leader clears it when claiming the probe.
                 healthy_same_key_traffic = (
                     probe_failure_exc is None
                     and not skip_after_probe_wait
@@ -4283,6 +4281,10 @@ async def handle_alias_route(  # noqa: PLR0915
                         break
                     assert _claim.intent is not None
                     intent = _claim.intent
+                    if _claim.outcome is ClaimOutcome.LEADER:
+                        family_state.clear_cooldown_recovery(
+                            selection["cooldown_key"]
+                        )
 
                     # TOCTOU guard: the pre-check ran BEFORE probe lock acquisition.
                     # A concurrent leader may have completed publication (cooldown

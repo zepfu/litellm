@@ -343,6 +343,11 @@ class AliasFamilyState:
     # key refuses a hydrated generation that is not strictly newer.
     cooldown_publication_by_key: dict[str, dict[str, Any]] = field(default_factory=dict)
     cooldown_negative_until_monotonic_by_key: dict[str, float] = field(default_factory=dict)
+    # Bounded bridge from an expired local cooldown read to admission. The
+    # probe leader clears it after claiming a publication intent.
+    cooldown_recovery_until_monotonic_by_key: dict[str, float] = field(
+        default_factory=dict
+    )
     candidate_semantic_ineligibility_by_key: dict[str, dict[str, Any]] = field(
         default_factory=dict
     )
@@ -493,6 +498,34 @@ class AliasFamilyState:
     def clear_negative_cache(self, cooldown_key: str) -> None:
         self.cooldown_negative_until_monotonic_by_key.pop(cooldown_key, None)
 
+    def mark_cooldown_recovery(
+        self,
+        cooldown_key: str,
+        *,
+        ttl_seconds: float,
+        max_size: int = DEFAULT_MEMORY_STATE_MAX_SIZE,
+    ) -> None:
+        until = time.monotonic() + max(0.0, float(ttl_seconds))
+        current_until = self.cooldown_recovery_until_monotonic_by_key.get(
+            cooldown_key, 0.0
+        )
+        self.cooldown_recovery_until_monotonic_by_key[cooldown_key] = max(
+            until, current_until
+        )
+        bound_memory_map(
+            self.cooldown_recovery_until_monotonic_by_key, max_size=max_size
+        )
+
+    def has_cooldown_recovery(self, cooldown_key: str) -> bool:
+        until = self.cooldown_recovery_until_monotonic_by_key.get(cooldown_key, 0.0)
+        if until <= time.monotonic():
+            self.cooldown_recovery_until_monotonic_by_key.pop(cooldown_key, None)
+            return False
+        return True
+
+    def clear_cooldown_recovery(self, cooldown_key: str) -> None:
+        self.cooldown_recovery_until_monotonic_by_key.pop(cooldown_key, None)
+
     def set_cooldown_memory(
         self,
         cooldown_key: str,
@@ -506,6 +539,7 @@ class AliasFamilyState:
         if allow_ttl_shrink or until > current_until:
             self.cooldown_until_monotonic_by_key[cooldown_key] = until
             self.clear_negative_cache(cooldown_key)
+            self.clear_cooldown_recovery(cooldown_key)
             bound_memory_map(self.cooldown_until_monotonic_by_key, max_size=max_size)
 
     def record_cooldown_publication(
@@ -584,7 +618,12 @@ class AliasFamilyState:
             expires_at_epoch=expires_at_epoch,
             max_size=max_size,
         )
-        return remaining_cooldown_seconds(self.cooldown_until_monotonic_by_key, cooldown_key)
+        remaining = remaining_cooldown_seconds(
+            self.cooldown_until_monotonic_by_key, cooldown_key
+        )
+        if remaining > 0:
+            self.clear_cooldown_recovery(cooldown_key)
+        return remaining
 
     def record_failure_evidence(
         self,
@@ -647,6 +686,7 @@ class AliasFamilyState:
                 positive_cleared.append(key)
             if self.cooldown_negative_until_monotonic_by_key.pop(key, None) is not None:
                 negative_cleared.append(key)
+            self.clear_cooldown_recovery(key)
             if self.evidence_events_by_key.pop(key, None) is not None:
                 evidence_cleared.append(key)
             self.pending_recovery_by_key.pop(key, None)
@@ -711,6 +751,7 @@ class AliasFamilyState:
         self.cooldown_until_monotonic_by_key.clear()
         self.cooldown_publication_by_key.clear()
         self.cooldown_negative_until_monotonic_by_key.clear()
+        self.cooldown_recovery_until_monotonic_by_key.clear()
         self.candidate_semantic_ineligibility_by_key.clear()
         self.session_affinity_by_key.clear()
         self.evidence_events_by_key.clear()
