@@ -105,6 +105,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 )
 from litellm.proxy.pass_through_endpoints.common_utils import get_litellm_virtual_key
 from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
+    _direct_muse_responses_principal,
     maybe_proxy_muse_code_responses,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -6807,7 +6808,13 @@ async def openai_proxy_route(  # noqa: PLR0915
                 request=request,
                 user_api_key_dict=user_api_key_dict,
             )
-            muse_passthrough = await maybe_proxy_muse_code_responses(request)
+            muse_passthrough = await maybe_proxy_muse_code_responses(
+                request,
+                principal=_direct_muse_responses_principal(
+                    user_api_key_dict,
+                    request,
+                ),
+            )
             if muse_passthrough is not None:
                 return muse_passthrough
         is_oa_xai_request = _is_oa_xai_request_body(request_body)

@@ -1216,6 +1216,275 @@ async def test_muse_return_keeps_the_established_workload(
     assert "object at" not in rendered
 
 
+class _MuseByteStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: tuple[bytes, ...]) -> None:
+        self._chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _muse_completed_sse() -> bytes:
+    event = {
+        "type": "response.completed",
+        "response": {
+            "id": "resp_pc16_muse_ingress",
+            "object": "response",
+            "status": "completed",
+            "model": "muse-spark-1.3-contributor",
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+        },
+    }
+    return (
+        b"event: response.completed\n"
+        b"data: " + json.dumps(event, separators=(",", ":")).encode() + b"\n\n"
+        b"data: [DONE]\n\n"
+    )
+
+
+def _install_muse_transport(monkeypatch: pytest.MonkeyPatch) -> list:
+    from litellm.proxy.pass_through_endpoints import muse_code_gateway as muse
+
+    sent: list = []
+    sse = _muse_completed_sse()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200,
+            stream=_MuseByteStream((sse,)),
+            headers={
+                "content-type": "text/event-stream",
+                "x-request-id": "upstream-pc16-muse",
+            },
+            request=request,
+        )
+
+    monkeypatch.setenv(muse.AAWM_MUSE_CODE_FACADE_ENABLED_ENV, "1")
+    monkeypatch.setenv(muse.AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS_ENV, "0")
+    monkeypatch.setattr(muse, "load_muse_code_server_bearer", lambda: "server-bearer")
+    monkeypatch.setattr(muse, "_get_upstream_transport", lambda: httpx.MockTransport(_handler))
+    return sent
+
+
+async def _consume_streaming_response(response) -> None:
+    iterator = getattr(response, "body_iterator", None)
+    if iterator is None:
+        return
+    async for _chunk in iterator:
+        pass
+
+
+async def _capture_stream_callbacks(invoke) -> list[dict]:
+    from litellm.integrations.aawm_agent_identity import aawm_agent_identity_instance
+
+    captured: list[dict] = []
+
+    async def _capture(callback_kwargs, _response, _start, _end):
+        captured.append(callback_kwargs)
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(aawm_agent_identity_instance, "async_log_success_event", _capture)
+    try:
+        await invoke()
+    finally:
+        patch.undo()
+    return captured
+
+
+def _muse_stream_body() -> dict:
+    return {"model": "muse-spark-1.3-contributor", "input": "ping", "stream": True}
+
+
+def _codex_muse_request(session_id: str):
+    return _http_request(
+        "/openai_passthrough/v1/responses",
+        _muse_stream_body(),
+        {
+            "content-type": "application/json",
+            "originator": "codex_cli",
+            "session_id": session_id,
+        },
+    )
+
+
+def _assert_callbacks(callbacks: list[dict], *, workload: str, marker: str, principal) -> None:
+    from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
+        _MUSE_CARRIED_PROJECTION,
+    )
+
+    assert callbacks
+    for callback_kwargs in callbacks:
+        assert "request" not in callback_kwargs
+        assert callback_kwargs.get("user_api_key_dict") == principal
+        classified = _history_classification(callback_kwargs)
+        assert classified["workload"] == workload
+        assert classified["validation_marker"] == marker
+        rendered = json.dumps(callback_kwargs.get("user_api_key_dict"))
+        assert "object at" not in rendered
+        assert "sk-" not in rendered
+        assert "server-bearer" not in rendered
+        assert "muse-client-bearer" not in rendered
+        assert _MUSE_CARRIED_PROJECTION not in (callback_kwargs.get("user_api_key_dict") or {})
+
+
+async def _post_openai_muse(route: dict, request, principal):
+    from fastapi import Response
+
+    response = await route["routes"].openai_proxy_route(
+        "v1/responses",
+        request,
+        Response(),
+        principal,
+    )
+    await _consume_streaming_response(response)
+
+
+@pytest.mark.asyncio
+async def test_openai_route_carries_only_the_verified_muse_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints import muse_code_gateway as muse
+
+    route = _install_responses_route(monkeypatch)
+    sent = _install_muse_transport(monkeypatch)
+    monkeypatch.setattr(
+        route["routes"],
+        "maybe_proxy_muse_code_responses",
+        muse.maybe_proxy_muse_code_responses,
+    )
+    request = _codex_muse_request("pc16-muse-verified-principal")
+    callbacks = await _capture_stream_callbacks(
+        lambda: _post_openai_muse(route, request, route["principal"])
+    )
+    hashed = route["principal"].token
+    assert isinstance(hashed, str)
+    outbound = sent[-1]
+    assert hashed.encode("utf-8") not in outbound.content
+    assert hashed not in json.dumps(dict(outbound.headers))
+    assert b"sk-pc16-server-principal" not in outbound.content
+    _assert_callbacks(
+        callbacks,
+        workload="ordinary",
+        marker="absent",
+        principal={"token": hashed},
+    )
+    assert not isinstance(callbacks[0].get("user_api_key_dict"), UserAPIKeyAuth)
+    assert callbacks[0] and _history_classification(callbacks[0])["workload_source"] == "ingress"
+
+
+@pytest.mark.asyncio
+async def test_unverified_openai_route_does_not_carry_a_muse_principal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints import muse_code_gateway as muse
+
+    route = _install_responses_route(monkeypatch)
+    _install_muse_transport(monkeypatch)
+    monkeypatch.setattr(
+        route["routes"],
+        "maybe_proxy_muse_code_responses",
+        muse.maybe_proxy_muse_code_responses,
+    )
+    request = _codex_muse_request("pc16-muse-unverified-principal")
+    request.state.aawm_prompt_cache_auth_unverified = True
+    callbacks = await _capture_stream_callbacks(
+        lambda: _post_openai_muse(route, request, route["principal"])
+    )
+    _assert_callbacks(callbacks, workload="unknown", marker="absent", principal=None)
+    hashed = route["principal"].token
+    assert isinstance(hashed, str)
+    assert hashed not in json.dumps(callbacks, default=str)
+
+
+@pytest.mark.asyncio
+async def test_forged_muse_token_projection_stays_untrusted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints import muse_code_gateway as muse
+
+    route = _install_responses_route(monkeypatch)
+    _install_muse_transport(monkeypatch)
+    hashed = route["principal"].token
+    assert isinstance(hashed, str)
+    request = _codex_muse_request("pc16-muse-forged-principal")
+
+    async def _forged():
+        response = await muse.maybe_proxy_muse_code_responses(
+            request,
+            principal={"token": hashed},
+        )
+        await _consume_streaming_response(response)
+
+    callbacks = await _capture_stream_callbacks(_forged)
+    _assert_callbacks(callbacks, workload="unknown", marker="absent", principal=None)
+
+
+@pytest.mark.asyncio
+async def test_native_muse_responses_validation_survives_auth_entrypoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marked = await _native_muse_auth_case(monkeypatch, validation=True)
+    _assert_native_muse_case(marked, workload="validation", marker="present")
+    unmarked = await _native_muse_auth_case(monkeypatch, validation=False)
+    _assert_native_muse_case(unmarked, workload="unknown", marker="absent")
+
+
+async def _native_muse_auth_case(monkeypatch: pytest.MonkeyPatch, *, validation: bool) -> dict:
+    from litellm.proxy.pass_through_endpoints import muse_code_gateway as muse
+
+    bearer = "muse-client-bearer-not-a-principal"
+    headers = {
+        "content-type": "application/json",
+        "authorization": f"Bearer {bearer}",
+        "user-agent": "muse-build/1.4.25",
+        "x-client-id": "tbh:exec",
+        "x-tbh-session-id": "11111111-1111-1111-1111-111111111111",
+    }
+    if validation:
+        headers["x-aawm-cache-validation"] = "1"
+    sent = _install_muse_transport(monkeypatch)
+    request = _http_request("/v1/responses", _muse_stream_body(), headers)
+    captured: dict = {}
+
+    async def _invoke():
+        captured["auth"] = await muse.muse_code_or_user_api_key_auth(request)
+        await _consume_streaming_response(request.scope.get("muse_code_passthrough_response"))
+
+    callbacks = await _capture_stream_callbacks(_invoke)
+    return {
+        "auth": captured["auth"],
+        "callbacks": callbacks,
+        "outbound": sent[-1],
+        "bearer": bearer,
+        "validation": validation,
+    }
+
+
+def _assert_native_muse_case(case: dict, *, workload: str, marker: str) -> None:
+    from litellm.proxy._types import aawm_check_api_key_rewrote_credential
+
+    auth = case["auth"]
+    outbound = case["outbound"]
+    assert auth.api_key is None
+    assert auth.token is None
+    assert aawm_check_api_key_rewrote_credential(auth) is False
+    assert case["bearer"].encode("utf-8") not in outbound.content
+    if case["validation"]:
+        assert b"x-aawm-cache-validation" not in outbound.content
+        assert "x-aawm-cache-validation" not in {name.lower() for name in outbound.headers}
+    _assert_callbacks(case["callbacks"], workload=workload, marker=marker, principal=None)
+    if workload == "validation":
+        assert _history_classification(case["callbacks"][0])["workload_source"] == "ingress"
+        rendered = json.dumps(case["callbacks"], default=str)
+        assert "pc16_server_validation_marker" not in rendered
+
+
 def _muse_terminal() -> dict:
     return {
         "response_id": "resp-muse-history",
