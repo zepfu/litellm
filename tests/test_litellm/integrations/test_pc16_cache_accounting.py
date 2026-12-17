@@ -3700,9 +3700,66 @@ def _attached_read(metadata: dict, call_id: str, usage) -> dict:
     return evidence
 
 
+def _matched_seal_ignores_untrusted_read_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing stamp or reconstructed zero does not replace the matched seal."""
+
+    from litellm.integrations.aawm_agent_identity.usage_extract import (
+        _coerce_usage_object_to_dict,
+    )
+    from litellm.types.utils import Usage
+    from openai.types.completion_usage import PromptTokensDetails
+
+    typed_missing = _coerce_usage_object_to_dict(
+        Usage(
+            prompt_tokens=127,
+            completion_tokens=8,
+            total_tokens=135,
+            prompt_tokens_details=PromptTokensDetails(audio_tokens=11),
+        )
+    )
+    reconstructed = {
+        "input_tokens": 127,
+        "output_tokens": 8,
+        "cache_read_input_tokens": 0,
+        "input_tokens_details": {"cached_tokens": 0},
+    }
+    stamped_missing = _attached_read(
+        _publish_completed_openai_read(
+            monkeypatch,
+            suffix="typed-missing",
+            call_id="call-typed-missing",
+            cached_tokens=0,
+        ),
+        "call-typed-missing",
+        typed_missing,
+    )
+    sealed_over_pair = _attached_read(
+        _publish_completed_openai_read(
+            monkeypatch,
+            suffix="reconstructed",
+            call_id="call-reconstructed",
+            cached_tokens=64,
+        ),
+        "call-reconstructed",
+        reconstructed,
+    )
+
+    assert stamped_missing["cached_read"]["state"] == "explicit_zero"
+    assert stamped_missing["cached_read"]["count"] == 0
+    assert stamped_missing["input"]["count"] == 127
+    assert typed_missing["cached_tokens_state"] == "missing"
+    assert typed_missing["prompt_tokens_details"]["audio_tokens"] == 11
+    assert sealed_over_pair["cached_read"]["state"] == "positive"
+    assert sealed_over_pair["cached_read"]["count"] == 64
+    assert sealed_over_pair["input"]["count"] == 127
+    assert reconstructed["cache_read_input_tokens"] == 0
+    assert reconstructed["input_tokens_details"]["cached_tokens"] == 0
+
+
 def test_partial_callback_keeps_the_matched_sealed_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """A partial callback keeps its own totals and the matched seal's read."""
 
+    _matched_seal_ignores_untrusted_read_signals(monkeypatch)
     partial = {"input_tokens": 127, "output_tokens": 8}
     unstamped = {**partial, "input_tokens_details": {"cached_tokens": 0}}
     positive = {

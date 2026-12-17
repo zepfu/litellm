@@ -3333,10 +3333,23 @@ def _usage_snapshot(usage: Any) -> dict[str, Any]:
 
 
 def _private_pc16_usage(usage: Any, details: Mapping[str, Any]) -> dict[str, Any]:
-    """Count view for this seal. The caller's usage instance stays as it was."""
+    """Count view for this seal. The caller's usage instance stays as it was.
+
+    A missing stamp or a reconstructed zero is not a measured read. Those
+    signals stay on the caller and are omitted here so they cannot hide a
+    sealed zero or disagree with a sealed positive count. Inputs and writes
+    stay.
+    """
 
     private = _usage_snapshot(usage)
-    for key in _OPENAI_DETAIL_KEYS:
+    for key in (
+        *_OPENAI_DETAIL_KEYS,
+        *_ANTHROPIC_READ_KEYS,
+        *_GEMINI_READ_KEYS,
+        "cached_tokens",
+        "cachedTokens",
+        "cached_tokens_state",
+    ):
         private.pop(key, None)
     private["input_tokens_details"] = dict(details)
     return private
