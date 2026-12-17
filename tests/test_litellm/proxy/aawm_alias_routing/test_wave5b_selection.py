@@ -389,6 +389,67 @@ def _stock_fork_history_report(variant: str) -> dict:
     }
 
 
+NEW_REJECT_VARIANTS = frozenset(
+    {"yielded_exec_output_prose", "native_wait_unknown_argument", "native_wait_namespaced"}
+)
+
+
+def _stock_fork_yielded_exec_and_native_wait(
+    variant: str = "yielded_exec_and_native_wait",
+) -> list[dict]:
+    """Build the observed 0.178.0 yielded-exec and native-wait exchange."""
+    yielded_exec_output: dict = {
+        "type": "custom_tool_call_output",
+        "id": "ctco_yield",
+        "call_id": "call_exec_yield",
+        "output": (
+            "Script running with cell ID g16:177\n"
+            "Wall time 0.0 seconds\n"
+            "Output:\n"
+        ),
+    }
+    wait_arguments: dict = {"cell_id": "g16:177", "max_tokens": 2000}
+    if variant == "portable":
+        # The public wait schema also admits optional terminate and
+        # yield_time_ms fields, with no declared minimum for either number.
+        wait_arguments.update(yield_time_ms=5000.5, terminate=False)
+    wait_call: dict = {
+        "type": "function_call",
+        "id": "fc_wait_native",
+        "call_id": "call_wait_native",
+        "name": "wait",
+        "status": "completed",
+        "arguments": json.dumps(wait_arguments),
+    }
+    wait_output: dict = {
+        "type": "function_call_output",
+        "id": "fco_wait_native",
+        "call_id": "call_wait_native",
+        "output": [{"type": "input_text", "text": "Script completed"}],
+    }
+    if variant == "yielded_exec_output_prose":
+        yielded_exec_output["output"] = "Script running with cell ID g16:177\nOutput:\n"
+    elif variant == "native_wait_unknown_argument":
+        wait_call["arguments"] = json.dumps(
+            {"cell_id": "g16:177", "max_tokens": 2000, "poll": True}
+        )
+    elif variant == "native_wait_namespaced":
+        wait_call["namespace"] = "collaboration"
+    return [
+        {
+            "type": "custom_tool_call",
+            "id": "ctc_yield",
+            "call_id": "call_exec_yield",
+            "name": "exec",
+            "input": "sleep 30",
+            "status": "completed",
+        },
+        yielded_exec_output,
+        wait_call,
+        wait_output,
+    ]
+
+
 @pytest.fixture(autouse=True)
 def _configure_selection():
     """Configure selection runtime with fresh stubs before each test."""
@@ -991,6 +1052,7 @@ class TestCodexSelectorFirstChoice:
             "unrelated_report",
             "malformed_report",
             "post_spawn_report",
+            *NEW_REJECT_VARIANTS,
         ),
     )
     async def test_stock_fork_uses_initial_routing_only_for_portable_history(
@@ -1032,6 +1094,11 @@ class TestCodexSelectorFirstChoice:
             "model": "basic",
             "client_metadata": {"thread_id": "child", "x-codex-parent-thread-id": "parent"},
             "input": [
+                *(
+                    _stock_fork_yielded_exec_and_native_wait("portable")
+                    if variant == "portable"
+                    else []
+                ),
                 {
                     "type": "function_call",
                     "id": "fc_1",
@@ -1101,10 +1168,15 @@ class TestCodexSelectorFirstChoice:
             "unrelated_report",
             "malformed_report",
             "post_spawn_report",
+            *NEW_REJECT_VARIANTS,
         }:
-            report = _stock_fork_history_report(variant)
+            history_items = (
+                _stock_fork_yielded_exec_and_native_wait(variant)
+                if variant in NEW_REJECT_VARIANTS
+                else [_stock_fork_history_report(variant)]
+            )
             insert_at = -1 if variant == "post_spawn_report" else 0
-            body["input"].insert(insert_at, report)
+            body["input"][insert_at:insert_at] = history_items
         elif variant == "opaque_history":
             body["input"].insert(
                 0, {"type": "item_reference", "id": "rs_opaque"}
@@ -1332,6 +1404,7 @@ class TestCodexSelectorFirstChoice:
                 "output": [{"type": "input_text", "text": "State: ready"}],
             },
         )
+        yielded_exec_and_native_wait = _stock_fork_yielded_exec_and_native_wait()
         opaque_reasoning = {
             "type": "reasoning",
             "id": "rs_parent",
@@ -1356,6 +1429,7 @@ class TestCodexSelectorFirstChoice:
                 {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": []},
                 *exec_pair,
                 *js_pair,
+                *yielded_exec_and_native_wait,
                 {
                     "type": "function_call_output",
                     "id": "fco_goal",
