@@ -412,6 +412,12 @@ upstream catalog; its configured presence does not establish availability.
 
 ## Candidate failure fall-through
 
+When a Codex cooldown lookup finds no record, the router caches that result
+to avoid repeated reads. Healthy requests for the same candidate may proceed
+concurrently within the configured limits. An expired cooldown, a pending
+recovery check, or recorded failure evidence still requires a single recovery
+probe.
+
 For a fresh Codex alias request, exhausting the bounded same-route retry can
 authorize a transition to the next eligible configured candidate. Reselection
 excludes the failed candidate through nested `alias_reference` branches while
