@@ -600,6 +600,13 @@ async def _record_native_muse_session_history_success(
     }
     if response_id is not None:
         result["id"] = response_id
+    _seal_muse_dispatch(
+        request,
+        kwargs,
+        started_at=start_time,
+        ended_at=end_time,
+        outcome="completed",
+    )
     try:
         from litellm.integrations.aawm_agent_identity import (
             aawm_agent_identity_instance,
@@ -687,6 +694,13 @@ async def _record_adapted_muse_session_history_success(
     }
     if response_id is not None:
         result["id"] = response_id
+    _seal_muse_dispatch(
+        request,
+        kwargs,
+        started_at=start_time,
+        ended_at=end_time,
+        outcome="completed",
+    )
     try:
         from litellm.integrations.aawm_agent_identity import (
             aawm_agent_identity_instance,
@@ -1944,10 +1958,10 @@ def _native_muse_logical_call_id(
     session_id: str,
     start_time: datetime,
 ) -> str:
-    """One id for a native send and the success that retries it.
+    """One logical id for every send of this gateway call.
 
-    ``logical_call_id`` is the callback's ``litellm_call_id``. This value lives
-    on the request, not in caller metadata.
+    The value lives on the request. Each attempt keeps its own
+    ``litellm_call_id`` so an upsert does not collapse usage or timestamps.
     """
 
     current = getattr(request.state, "aawm_muse_native_logical_call_id", None)
@@ -1958,28 +1972,70 @@ def _native_muse_logical_call_id(
     return logical
 
 
-def _note_native_muse_abandoned_send(request: Request) -> None:
+def _muse_prior_sends(request: Request) -> int:
     prior = getattr(request.state, "aawm_muse_native_prior_sends", 0)
     if isinstance(prior, bool) or not isinstance(prior, int) or prior < 0:
-        prior = 0
-    request.state.aawm_muse_native_prior_sends = prior + 1
+        return 0
+    return prior
+
+
+def _note_native_muse_abandoned_send(request: Request) -> None:
+    request.state.aawm_muse_native_prior_sends = _muse_prior_sends(request) + 1
 
 
 def _bind_native_muse_retry_success(request: Request, built: dict[str, Any]) -> None:
-    """A native success after an abandoned send is the next ordinal, not a new call."""
+    """A later success is the next ordinal of this call, not a new primary."""
 
-    if not _is_muse_client_identity(request):
+    prior = _muse_prior_sends(request)
+    if prior < 1:
         return
-    prior = getattr(request.state, "aawm_muse_native_prior_sends", 0)
-    logical = getattr(request.state, "aawm_muse_native_logical_call_id", None)
-    if isinstance(prior, bool) or not isinstance(prior, int) or prior < 1:
-        return
-    if not isinstance(logical, str) or not logical:
-        return
-    built["litellm_call_id"] = logical
     standard = built.get("standard_logging_object")
     if isinstance(standard, dict):
         standard["attempted_retries"] = prior
+
+
+def _seal_muse_dispatch(
+    request: Request,
+    kwargs: dict[str, Any],
+    *,
+    started_at: datetime,
+    ended_at: datetime,
+    outcome: str,
+) -> None:
+    """Seal this send onto the call. A lone success stays its own primary."""
+
+    prior = _muse_prior_sends(request)
+    if outcome == "completed" and prior < 1:
+        return
+    params = kwargs.get("litellm_params")
+    metadata = params.get("metadata") if isinstance(params, dict) else None
+    if not isinstance(metadata, dict):
+        return
+    session_id = metadata.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return
+    logical = _native_muse_logical_call_id(request, session_id, started_at)
+    standard = kwargs.get("standard_logging_object")
+    if isinstance(standard, dict) and prior > 0:
+        standard["attempted_retries"] = prior
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        mark_pc16_server_sealed_attempt,
+    )
+
+    entry: dict[str, Any] = {
+        "ordinal": prior + 1,
+        "litellm_call_id": kwargs.get("litellm_call_id"),
+        "terminal_outcome": outcome,
+        "dispatched_at_utc": started_at,
+        "native_terminal_observed_at_utc": ended_at,
+    }
+    if prior > 0:
+        entry["retry_parent"] = logical
+    mark_pc16_server_sealed_attempt(entry)
+    metadata["codex_prompt_cache_v1"] = {
+        "logical_request_id": logical,
+        "attempts": {str(prior + 1): entry},
+    }
 
 
 def _remember_muse_attempt_start(logging_obj: Any | None, started_at: datetime) -> None:
@@ -2064,17 +2120,11 @@ def _retried_muse_dispatch_kwargs(
         if attribution.get("user_agent"):
             metadata["client_user_agent"] = attribution["user_agent"]
     if call_id is None:
-        if adapted:
-            call_id = (
-                f"muse_code:failed-send:{attempt + 1}:{resolved_session}:"
-                f"{start_time.timestamp():.6f}"
-            )
-        else:
-            call_id = _native_muse_logical_call_id(
-                request,
-                resolved_session,
-                start_time,
-            )
+        # Distinct from the logical id, so each send remains its own upsert row.
+        call_id = (
+            f"muse_code:failed-send:{_muse_prior_sends(request) + 1}:"
+            f"{resolved_session}:{start_time.timestamp():.6f}"
+        )
     kwargs: dict[str, Any] = {
         "model": model,
         "custom_llm_provider": "muse_code",
@@ -2105,34 +2155,68 @@ def _retried_muse_dispatch_kwargs(
     return kwargs
 
 
+def _bounded_stream_piece(chunk: Any, *, room: int) -> bytes | None:
+    """One already-queued body piece, clipped to the remaining usage cap."""
+
+    if isinstance(chunk, str):
+        piece = chunk.encode()
+    elif isinstance(chunk, (bytes, bytearray)):
+        piece = bytes(chunk)
+    else:
+        return None
+    if len(piece) > room:
+        return piece[:room]
+    return piece
+
+
+async def _next_ready_abandoned_chunk(iterator: Any) -> Any:
+    """Return a chunk that is already queued. Do not wait for a slow body."""
+
+    task = asyncio.ensure_future(iterator.__anext__())
+    done, _pending = await asyncio.wait({task}, timeout=0)
+    if task not in done:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - the unread tail is discarded
+            return None
+        return None
+    return task.result()
+
+
 async def _read_bounded_abandoned_muse_body(
     upstream_response: httpx.Response,
+    *,
+    deadline: float,
 ) -> bytes | None:
-    """Read at most the usage cap plus one byte. Do not drain the rest."""
+    """Use a buffered body, or bytes already queued before the retry deadline.
+
+    A slow error stream must not hold the next send. Bytes that are not
+    already available stay missing usage. Never read past the usage cap.
+    """
 
     cap = _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES + 1
     if upstream_response.is_stream_consumed:
-        # httpx already stored this body. aread() returns that cache and
-        # does not pull another chunk. Slice to the same cap as the stream.
         buffered = await upstream_response.aread()
         return buffered[:cap]
+    if deadline - asyncio.get_running_loop().time() <= 0:
+        return None
     chunks: list[bytes] = []
     total = 0
     iterator = upstream_response.aiter_raw()
     try:
-        async for chunk in iterator:
-            if isinstance(chunk, str):
-                piece = chunk.encode()
-            elif isinstance(chunk, (bytes, bytearray)):
-                piece = bytes(chunk)
-            else:
+        while total < cap and deadline - asyncio.get_running_loop().time() > 0:
+            try:
+                chunk = await _next_ready_abandoned_chunk(iterator)
+            except StopAsyncIteration:
+                break
+            if chunk is None:
+                break
+            piece = _bounded_stream_piece(chunk, room=cap - total)
+            if piece is None:
                 return None
             if not piece:
                 continue
-            room = cap - total
-            if len(piece) > room:
-                chunks.append(piece[:room])
-                break
             chunks.append(piece)
             total += len(piece)
             if total >= cap:
@@ -2146,6 +2230,8 @@ async def _read_bounded_abandoned_muse_body(
                 await aclose()
             except Exception:  # noqa: BLE001 - closing the unread tail must not stall the retry
                 pass
+    if not chunks:
+        return None
     return b"".join(chunks)
 
 
@@ -2161,6 +2247,7 @@ async def _record_retried_muse_provider_dispatch(
     upstream_response: httpx.Response | None,
     attempt: int,
     started_at: datetime,
+    usage_deadline: float,
 ) -> None:
     """Record one abandoned provider send before the next attempt replaces it."""
 
@@ -2169,7 +2256,10 @@ async def _record_retried_muse_provider_dispatch(
     try:
         raw = b""
         if upstream_response is not None:
-            read = await _read_bounded_abandoned_muse_body(upstream_response)
+            read = await _read_bounded_abandoned_muse_body(
+                upstream_response,
+                deadline=usage_deadline,
+            )
             if read:
                 raw = read
         usage = _usage_from_abandoned_muse_body(raw)
@@ -2196,6 +2286,14 @@ async def _record_retried_muse_provider_dispatch(
         }
         if usage is not None:
             result["usage"] = usage
+        ended_at = datetime.now(UTC)
+        _seal_muse_dispatch(
+            request,
+            kwargs,
+            started_at=started_at,
+            ended_at=ended_at,
+            outcome="failed",
+        )
         from litellm.integrations.aawm_agent_identity import (
             aawm_agent_identity_instance,
         )
@@ -2204,10 +2302,9 @@ async def _record_retried_muse_provider_dispatch(
             kwargs,
             result,
             started_at,
-            datetime.now(UTC),
+            ended_at,
         )
-        if _is_muse_client_identity(request):
-            _note_native_muse_abandoned_send(request)
+        _note_native_muse_abandoned_send(request)
     except Exception as exc:  # noqa: BLE001 - retry accounting must not change the retry
         verbose_proxy_logger.warning(
             "Muse Code retried provider-send dispatch was not recorded (%s)",
@@ -2268,6 +2365,14 @@ async def _record_terminal_muse_provider_failure(
         }
         if usage is not None:
             result["usage"] = usage
+        ended_at = datetime.now(UTC)
+        _seal_muse_dispatch(
+            request,
+            kwargs,
+            started_at=started_at,
+            ended_at=ended_at,
+            outcome="failed",
+        )
         from litellm.integrations.aawm_agent_identity import (
             aawm_agent_identity_instance,
         )
@@ -2276,7 +2381,7 @@ async def _record_terminal_muse_provider_failure(
             kwargs,
             result,
             started_at,
-            datetime.now(UTC),
+            ended_at,
         )
     except Exception as exc:  # noqa: BLE001 - failure accounting must not change the response
         verbose_proxy_logger.warning(
@@ -2333,11 +2438,11 @@ async def _log_terminal_muse_non_success(
 
 
 def _muse_transport_error_was_sent(exc: BaseException) -> bool:
-    """Connection setup is not a send. A read timeout means the request was written."""
+    """Connection setup is not a send. A read failure means the request was written."""
 
     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         return False
-    return isinstance(exc, httpx.ReadTimeout)
+    return isinstance(exc, (httpx.ReadError, httpx.ReadTimeout))
 
 
 async def _account_muse_transport_error(
@@ -2353,6 +2458,7 @@ async def _account_muse_transport_error(
     user_api_key_dict: Any | None,
     attempt: int,
     started_at: datetime,
+    usage_deadline: float,
 ) -> None:
     """History only. Does not decide whether the gateway retries."""
 
@@ -2370,6 +2476,7 @@ async def _account_muse_transport_error(
             upstream_response=None,
             attempt=attempt,
             started_at=started_at,
+            usage_deadline=usage_deadline,
         )
         return
     await _record_terminal_muse_provider_failure(
@@ -2423,6 +2530,7 @@ async def _send_upstream_with_transient_retry(
             await _account_muse_transport_error(
                 exc,
                 remaining=remaining,
+                usage_deadline=deadline,
                 request=request,
                 request_payload=request_payload,
                 session_id=session_id,
@@ -2467,6 +2575,7 @@ async def _send_upstream_with_transient_retry(
                 upstream_response=upstream_response,
                 attempt=attempt,
                 started_at=started_at,
+                usage_deadline=deadline,
             )
             wait_seconds = min(
                 _retry_after_seconds(upstream_response.headers, attempt=attempt),

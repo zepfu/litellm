@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,9 @@ from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
 )
 from litellm.proxy.response_api_endpoints import endpoints as responses_endpoints
 from litellm.types.utils import Usage
+
+# Captured before tests replace asyncio.sleep with the zero-wait retry stub.
+_REAL_ASYNCIO_SLEEP = asyncio.sleep
 
 _SECRET = "secret-muse-gateway-body"
 _BEARER = "muse-client-bearer-token"
@@ -856,7 +860,14 @@ def _assert_retry_dispatch_pair(
     assert failed["litellm_call_id"] != completed["litellm_call_id"]
     failed_evidence = failed["metadata"]["pc16_cache_evidence_v1"]
     completed_evidence = completed["metadata"]["pc16_cache_evidence_v1"]
+    assert failed_evidence["logical_call_id"] == completed_evidence["logical_call_id"]
     assert failed_evidence["attempt_id"] != completed_evidence["attempt_id"]
+    assert failed_evidence["dispatch_kind"] == "primary"
+    assert failed_evidence["attempt_ordinal"] == 1
+    assert failed_evidence["terminal_outcome"] == "failed"
+    assert completed_evidence["dispatch_kind"] == "retry"
+    assert completed_evidence["attempt_ordinal"] == 2
+    assert completed_evidence["terminal_outcome"] == "completed"
     assert failed_evidence["alias"] == "sota-meta"
     assert completed_evidence["alias"] == "sota-meta"
     assert failed["inbound_model_alias"] == "sota-meta"
@@ -1311,9 +1322,8 @@ def test_native_retry_is_one_logical_call(
     completed = by_outcome["completed"]
     failed_evidence = failed["metadata"]["pc16_cache_evidence_v1"]
     completed_evidence = completed["metadata"]["pc16_cache_evidence_v1"]
-    assert failed["litellm_call_id"] == completed["litellm_call_id"]
+    assert failed["litellm_call_id"] != completed["litellm_call_id"]
     assert failed_evidence["logical_call_id"] == completed_evidence["logical_call_id"]
-    assert failed_evidence["logical_call_id"] == failed["litellm_call_id"]
     assert failed_evidence["attempt_id"] != completed_evidence["attempt_id"]
     assert failed_evidence["dispatch_kind"] == "primary"
     assert failed_evidence["attempt_ordinal"] == 1
@@ -1380,12 +1390,21 @@ def test_adapted_retry_with_tools_counts_two_sends(
         record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"]: record
         for record in records
     }
+    failed_evidence = by_outcome["failed"]["metadata"]["pc16_cache_evidence_v1"]
+    completed_evidence = by_outcome["completed"]["metadata"]["pc16_cache_evidence_v1"]
     assert by_outcome["failed"]["litellm_call_id"] != by_outcome["completed"]["litellm_call_id"]
+    assert failed_evidence["logical_call_id"] == completed_evidence["logical_call_id"]
+    assert failed_evidence["attempt_id"] != completed_evidence["attempt_id"]
+    assert failed_evidence["dispatch_kind"] == "primary"
+    assert failed_evidence["attempt_ordinal"] == 1
+    assert completed_evidence["dispatch_kind"] == "retry"
+    assert completed_evidence["attempt_ordinal"] == 2
     assert by_outcome["completed"]["tool_names"] == ["exec_command"]
     assert by_outcome["completed"]["tool_call_count"] == 1
     report = _published_report(report_database, records)
     assert report["coverage"]["counted_sends"] == 2
-    assert _attempts_by_class(report) == {"failed": 1, "sent": 1}
+    assert _attempts_by_class(report) == {"failed": 1, "retry": 1}
+    assert _report_group(report, attempt_class="retry")["baseline"] is False
 
 
 def _assert_terminal_400(record: dict[str, Any]) -> None:
@@ -1469,12 +1488,22 @@ def test_transient_503_then_terminal_400_keeps_both_sends(
     assert len(records) == 2
     by_input = {record["metadata"]["pc16_cache_evidence_v1"]["input"]["count"]: record for record in records}
     assert set(by_input) == {17, 43}
-    _assert_terminal_400(by_input[43])
-    assert by_input[17]["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    first = by_input[17]["metadata"]["pc16_cache_evidence_v1"]
+    later = by_input[43]["metadata"]["pc16_cache_evidence_v1"]
+    assert first["terminal_outcome"] == "failed"
+    assert first["dispatch_kind"] == "primary"
+    assert first["attempt_ordinal"] == 1
+    assert later["terminal_outcome"] == "failed"
+    assert later["dispatch_kind"] == "retry"
+    assert later["attempt_ordinal"] == 2
+    assert first["logical_call_id"] == later["logical_call_id"]
+    assert first["attempt_id"] != later["attempt_id"]
     assert by_input[17]["litellm_call_id"] != by_input[43]["litellm_call_id"]
+    _assert_usage(by_input[43], input_tokens=43, cached=3, output_tokens=5)
     report = _published_report(report_database, records)
     assert report["coverage"]["counted_sends"] == 2
-    assert _attempts_by_class(report) == {"failed": 2}
+    assert _attempts_by_class(report) == {"failed": 1, "retry": 1}
+    assert _report_group(report, attempt_class="retry")["baseline"] is False
 
 
 def test_preflight_rejection_queues_no_send(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1682,3 +1711,233 @@ def test_terminal_read_timeout_is_one_failed_send_without_usage(
     assert report["coverage"]["counted_sends"] == 1
     assert _attempts_by_class(report) == {"failed": 1}
     assert _report_group(report, attempt_class="failed")["baseline"] is False
+
+
+_SECOND_ABANDONED_USAGE = {
+    "input_tokens": 34,
+    "input_tokens_details": {"cached_tokens": 6},
+    "output_tokens": 3,
+    "total_tokens": 37,
+}
+
+
+def _assert_one_logical_call(records: list[dict[str, Any]], ordinals: list[int]) -> None:
+    evidences = [record["metadata"]["pc16_cache_evidence_v1"] for record in records]
+    logical_ids = {evidence["logical_call_id"] for evidence in evidences}
+    attempt_ids = [evidence["attempt_id"] for evidence in evidences]
+    call_ids = [record["litellm_call_id"] for record in records]
+    assert len(logical_ids) == 1
+    assert len(set(attempt_ids)) == len(records)
+    assert len(set(call_ids)) == len(records)
+    by_ordinal = {evidence["attempt_ordinal"]: evidence for evidence in evidences}
+    assert sorted(by_ordinal) == ordinals
+    for ordinal in ordinals[1:]:
+        assert by_ordinal[ordinal]["dispatch_kind"] == "retry"
+    assert by_ordinal[1]["dispatch_kind"] == "primary"
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_three_sends_stay_one_logical_call(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+    native: bool,
+) -> None:
+    """503, 503, then 200 are ordinals 1, 2, and 3 of one call."""
+
+    _enable(monkeypatch)
+    monkeypatch.setenv("AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS", "12")
+    if not native:
+        _patch_host_bearer(monkeypatch)
+    raw = _completed_sse(_zero_usage())
+    calls = {"n": 0}
+    usages = [_ABANDONED_USAGE, _SECOND_ABANDONED_USAGE]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] <= len(usages):
+            return _json_error(503, usages[calls["n"] - 1])(request)
+        return _sse_upstream(raw)(request)
+
+    sent = _install_transport(monkeypatch, _handler)
+    queued = _capture_records(monkeypatch)
+    request = _native_request() if native else _starlette_request()
+    body = _native_body() if native else json.dumps(_alias_body(stream=True)).encode()
+
+    response, payload = asyncio.run(
+        _drive_proxy(
+            request,
+            body,
+            user_api_key_dict=None if native else _verified_auth(),
+            inbound_model_alias=None if native else "sota-meta",
+        )
+    )
+
+    assert response.status_code == 200
+    assert payload == raw
+    assert calls["n"] == 3
+    assert len(sent) == 3
+    records = _evidence_records(queued)
+    assert len(records) == 3
+    _assert_one_logical_call(records, [1, 2, 3])
+    by_input = {
+        record["metadata"]["pc16_cache_evidence_v1"]["input"]["count"]: record
+        for record in records
+    }
+    assert set(by_input) == {17, 34, 21976}
+    failed_17 = by_input[17]["metadata"]["pc16_cache_evidence_v1"]
+    failed_34 = by_input[34]["metadata"]["pc16_cache_evidence_v1"]
+    completed = by_input[21976]["metadata"]["pc16_cache_evidence_v1"]
+    assert failed_17["terminal_outcome"] == "failed"
+    assert failed_34["terminal_outcome"] == "failed"
+    assert completed["terminal_outcome"] == "completed"
+    assert completed["dispatch_kind"] == "retry"
+    assert by_input[17]["start_time"] <= by_input[34]["start_time"]
+    assert by_input[34]["start_time"] <= by_input[21976]["start_time"]
+    _assert_usage(by_input[17], input_tokens=17, cached=4, output_tokens=2)
+    _assert_usage(by_input[34], input_tokens=34, cached=6, output_tokens=3)
+    _assert_usage(by_input[21976], input_tokens=21976, cached=0, output_tokens=29)
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == 3
+    assert _attempts_by_class(report) == {"failed": 1, "retry": 2}
+    assert _report_group(report, attempt_class="retry")["baseline"] is False
+
+
+def test_native_read_error_then_success_is_two_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+) -> None:
+    """A response read error is a sent failure. The success is its retry."""
+
+    _enable(monkeypatch)
+    monkeypatch.setenv("AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS", "1")
+    raw = _completed_sse(_zero_usage())
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.ReadError("response read failed")
+        return _sse_upstream(raw)(request)
+
+    sent = _install_transport(monkeypatch, _handler)
+    queued = _capture_records(monkeypatch)
+
+    response, body = asyncio.run(_drive_proxy(_native_request(), _native_body()))
+
+    assert response.status_code == 200
+    assert body == raw
+    assert calls["n"] == 2
+    assert len(sent) == 2
+    records = _evidence_records(queued)
+    assert len(records) == 2
+    _assert_one_logical_call(records, [1, 2])
+    by_outcome = {
+        record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"]: record
+        for record in records
+    }
+    _assert_missing_usage(by_outcome["failed"])
+    _assert_usage(by_outcome["completed"], input_tokens=21976, cached=0, output_tokens=29)
+    completed = by_outcome["completed"]["metadata"]["pc16_cache_evidence_v1"]
+    assert completed["dispatch_kind"] == "retry"
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == 2
+    assert _attempts_by_class(report) == {"failed": 1, "retry": 1}
+
+
+def test_native_write_timeout_then_success_is_one_send(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+) -> None:
+    """A write timeout is not a response read. It stays an unsent transport error."""
+
+    _enable(monkeypatch)
+    monkeypatch.setenv("AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS", "1")
+    raw = _completed_sse(_zero_usage())
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.WriteTimeout("write timed out")
+        return _sse_upstream(raw)(request)
+
+    sent = _install_transport(monkeypatch, _handler)
+    queued = _capture_records(monkeypatch)
+
+    response, body = asyncio.run(_drive_proxy(_native_request(), _native_body()))
+
+    assert response.status_code == 200
+    assert body == raw
+    assert calls["n"] == 2
+    assert len(sent) == 2
+    records = _evidence_records(queued)
+    assert len(records) == 1
+    evidence = records[0]["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "completed"
+    assert evidence["dispatch_kind"] == "primary"
+    assert evidence["attempt_ordinal"] == 1
+    assert evidence["logical_call_id"] == records[0]["litellm_call_id"]
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == 1
+    assert _attempts_by_class(report) == {"sent": 1}
+
+
+def test_slow_error_stream_does_not_hold_the_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+) -> None:
+    """A 503 whose first byte is late must not spend the retry budget waiting."""
+
+    _enable(monkeypatch)
+    monkeypatch.setenv("AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS", "0.10")
+    raw = _completed_sse(_zero_usage())
+    calls = {"n": 0}
+    started: list[float] = []
+    yielded = {"n": 0}
+    late = json.dumps({"usage": _ABANDONED_USAGE}).encode()
+
+    class _LateErrorStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            await _REAL_ASYNCIO_SLEEP(0.55)
+            yielded["n"] += 1
+            yield late
+
+        async def aclose(self) -> None:
+            return None
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        started.append(time.perf_counter())
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                503,
+                stream=_LateErrorStream(),
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+        return _sse_upstream(raw)(request)
+
+    sent = _install_transport(monkeypatch, _handler)
+    queued = _capture_records(monkeypatch)
+
+    response, body = asyncio.run(_drive_proxy(_native_request(), _native_body()))
+
+    assert response.status_code == 200
+    assert body == raw
+    assert calls["n"] == 2
+    assert len(sent) == 2
+    assert yielded["n"] == 0
+    assert len(started) == 2
+    assert started[1] - started[0] < 0.05
+    records = _evidence_records(queued)
+    assert len(records) == 2
+    _assert_one_logical_call(records, [1, 2])
+    failed = next(
+        record
+        for record in records
+        if record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    )
+    _assert_missing_usage(failed)
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == 2
+    assert _attempts_by_class(report) == {"failed": 1, "retry": 1}
