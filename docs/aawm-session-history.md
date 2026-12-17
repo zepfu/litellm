@@ -861,8 +861,16 @@ display host used by AAWM route logging.
   `tailscale_self`, `tailscale_self_cache`, `reverse_dns`, `magicdns_reverse`,
   `magicdns_local`, `magicdns_local_cache`, `reverse_dns_cache`,
   `magicdns_reverse_cache`, `ip_literal`, `ip_literal_cache`).
+- A private LAN address ending in `.1` is insufficient to identify a Docker
+  bridge gateway. LiteLLM checks the local IPv4 routing table. Other LAN
+  peers use reverse DNS and keep their own IP when no name is available.
+- Alpha sets `AAWM_ROUTE_HOST_LOCAL_SERVICE_VIP` to the shared Tailscale VIP.
+  A request from Thoth to that VIP can use the VIP itself as its source.
+  LiteLLM keeps the source IP and displays the local host name. This setting
+  grants no trust to forwarded headers.
 - For local display sources (loopback, unspecified, link-local, Docker bridge
-  gateway), LiteLLM resolves the host label in this order:
+  gateway or the configured service VIP), LiteLLM resolves the host label in
+  this order:
   1. A sanitized Tailscale self identity snapshot (for example
      `Self.DNSName`, `Self.TailscaleIPs`, and `MagicDNSSuffix` only) from a
      read-only directory mounted at `/host/aawm` in `litellm-dev`, with the
