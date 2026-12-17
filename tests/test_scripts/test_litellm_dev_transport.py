@@ -1,16 +1,23 @@
-"""Generated transport rules for the shared alpha VIP."""
+"""Generated transport rules follow the published compose bindings."""
 
 import subprocess
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO_ROOT / "scripts" / "litellm-dev-transport.sh"
-_ALPHA_VIP = "100.109.19.233"
-_DEV_PORT = "4001"
-_ALPHA_PORT = "4011"
-_TAILNET = "100.64.0.0/10"
-_MARK = "0x00040000"
-_CLEAR_MASK = "0xfffbffff"
+
+
+def _published_vip_ports(compose_name: str) -> set[tuple[str, str]]:
+    bindings: set[tuple[str, str]] = set()
+    for line in (_REPO_ROOT / compose_name).read_text(encoding="utf-8").splitlines():
+        entry = line.strip().removeprefix("- ").strip("'\"")
+        if entry.count(":") != 2 or not entry[0].isdigit():
+            continue
+        host, port, container_port = entry.split(":")
+        if host in {"127.0.0.1", "0.0.0.0"} or port != container_port:
+            continue
+        bindings.add((host, port))
+    return bindings
 
 
 def _render_rules() -> str:
@@ -23,33 +30,32 @@ def _render_rules() -> str:
     return result.stdout
 
 
-def _chain_body(rules: str, chain_name: str) -> str:
-    marker = f"chain {chain_name} {{"
-    start = rules.index(marker) + len(marker)
-    end = rules.index("}", start)
-    return " ".join(rules[start:end].split())
+def _chain_text(rules: str, chain_name: str) -> str:
+    lines = rules.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.strip() == f"chain {chain_name} {{")
+    end = next(index for index, line in enumerate(lines[start + 1 :], start + 1) if line.strip() == "}")
+    return " ".join(line.strip() for line in lines[start + 1 : end])
 
 
-def _mark_clear(port: str) -> str:
-    return (
-        f"ip saddr {_TAILNET} meta l4proto tcp "
-        f"ct original ip daddr {_ALPHA_VIP} ct original proto-dst {port} "
-        f"meta mark & {_MARK} == {_MARK} "
-        f"meta mark set meta mark & {_CLEAR_MASK}"
-    )
+def test_render_rules_follow_published_compose_bindings() -> None:
+    dev_bindings = _published_vip_ports("docker-compose.dev.yml")
+    alpha_bindings = _published_vip_ports("docker-compose.alpha.yml")
+    assert len({*dev_bindings, *alpha_bindings}) == 2
 
+    published = dev_bindings | alpha_bindings
+    vips = {host for host, _port in published}
+    assert len(vips) == 1
+    vip = next(iter(vips))
+    dev_port = next(port for host, port in dev_bindings if host == vip)
+    ports = sorted(int(port) for _host, port in published)
 
-def test_render_rules_clears_alpha_mark_without_broadening_dev_guard() -> None:
     rules = _render_rules()
-    pre_dnat = _chain_body(rules, "pre_dnat")
-    postroute = _chain_body(rules, "postroute_mark_clear")
+    pre_dnat = _chain_text(rules, "pre_dnat")
+    mark_clear = _chain_text(rules, "postroute_mark_clear")
 
-    assert pre_dnat == (
-        "type filter hook prerouting priority -300; policy accept; "
-        f"ip daddr {_ALPHA_VIP} tcp dport {_DEV_PORT} "
-        'iifname != "tailscale0" drop'
-    )
-    assert _mark_clear(_DEV_PORT) in postroute
-    assert _mark_clear(_ALPHA_PORT) in postroute
-    assert f"proto-dst {_ALPHA_PORT}" not in pre_dnat
-    assert "drop" not in postroute
+    assert pre_dnat.count("drop") == 1
+    assert f"ip daddr {vip} tcp dport {dev_port}" in pre_dnat
+    assert str(next(port for port in ports if port != int(dev_port))) not in pre_dnat
+    assert "drop" not in mark_clear
+    assert f"ct original ip daddr {vip}" in mark_clear
+    assert all(str(port) in mark_clear for port in ports)

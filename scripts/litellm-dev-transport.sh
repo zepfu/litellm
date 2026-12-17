@@ -162,9 +162,7 @@ assert_vip_present() {
 }
 
 render_nft_rules() {
-  local file="$1"
-
-  cat >"$file" <<EOF
+  cat <<EOF
 table inet ${NFT_TABLE} {
   chain pre_dnat {
     type filter hook prerouting priority -300; policy accept;
@@ -174,11 +172,8 @@ table inet ${NFT_TABLE} {
   chain postroute_mark_clear {
     type filter hook postrouting priority mangle; policy accept;
     ip saddr ${TAILNET_SOURCE_CIDR} meta l4proto tcp \
-      ct original ip daddr ${SERVICE_IP} ct original proto-dst ${SERVICE_PORT} \
-      meta mark & ${TAILNET_MARK} == ${TAILNET_MARK} \
-      meta mark set meta mark & ${TAILNET_MARK_CLEAR_MASK}
-    ip saddr ${TAILNET_SOURCE_CIDR} meta l4proto tcp \
-      ct original ip daddr ${SERVICE_IP} ct original proto-dst ${ALPHA_SERVICE_PORT} \
+      ct original ip daddr ${SERVICE_IP} \
+      ct original proto-dst { ${SERVICE_PORT}, ${ALPHA_SERVICE_PORT} } \
       meta mark & ${TAILNET_MARK} == ${TAILNET_MARK} \
       meta mark set meta mark & ${TAILNET_MARK_CLEAR_MASK}
   }
@@ -189,7 +184,7 @@ EOF
 apply_nft_rules() {
   local rules_file
   rules_file="$(mktemp)"
-  render_nft_rules "$rules_file"
+  render_nft_rules >"$rules_file"
 
   if ! nft --check -f "$rules_file"; then
     rm -f "$rules_file"
@@ -301,11 +296,7 @@ status_tailscale() {
 }
 
 cmd_render_rules() {
-  local rules_file
-  rules_file="$(mktemp)"
-  render_nft_rules "$rules_file"
-  cat "$rules_file"
-  rm -f "$rules_file"
+  render_nft_rules
 }
 
 cmd_prepare() {
