@@ -113,6 +113,8 @@ _AAWM_ROUTE_HOST_LOCAL_DISCOVERY_MAX_CANDIDATES = 4
 _AAWM_ROUTE_HOST_LOCAL_DISCOVERY_TIMEOUT_SECONDS = 0.2
 _AAWM_ROUTE_HOST_RESOLV_CONF_PATH = "/etc/resolv.conf"
 _AAWM_ROUTE_HOST_FIB_TRIE_PATH = "/proc/net/fib_trie"
+_AAWM_ROUTE_HOST_ROUTE_PATH = "/proc/net/route"
+_aawm_route_host_docker_gateway_cache: Optional[frozenset[str]] = None
 _AAWM_ROUTE_HOST_HOSTNAME_LOOKUP_PATHS = (
     "/etc/hostname",
     "/proc/sys/kernel/hostname",
@@ -129,6 +131,7 @@ _AAWM_ROUTE_HOST_TAILSCALE_SELF_SNAPSHOT_ENV = (
 _AAWM_ROUTE_HOST_TAILSCALE_SELF_CACHE_KEY = (
     "__aawm_tailscale_self_display_host__"
 )
+_AAWM_ROUTE_HOST_LOCAL_SERVICE_VIP_ENV = "AAWM_ROUTE_HOST_LOCAL_SERVICE_VIP"
 
 
 def _aawm_route_host_tailscale_self_snapshot_paths() -> tuple[str, ...]:
@@ -345,6 +348,7 @@ _AAWM_ROUTE_HOST_LOCAL_FALLBACK_SOURCES = {
     "unspecified",
     "link_local",
     "docker_bridge_gateway",
+    "local_service_vip",
 }
 _aawm_route_host_reverse_dns_cache_lock = threading.Lock()
 _aawm_route_host_reverse_dns_cache: dict[str, tuple[str, str, float]] = {}
@@ -529,6 +533,70 @@ def _normalize_aawm_route_client_ip(value: Any) -> Optional[str]:
     return str(parsed)
 
 
+def _proc_net_route_hex_ipv4(value: str) -> Optional[str]:
+    cleaned = value.strip()
+    if len(cleaned) != 8:
+        return None
+    try:
+        raw = bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    return ".".join(str(octet) for octet in raw[::-1])
+
+
+def _is_docker_bridge_dot_one(parsed: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    if parsed.version != 4:
+        return False
+    if str(parsed).rsplit(".", 1)[-1] != "1":
+        return False
+    return any(
+        parsed in network
+        for network in _AAWM_ROUTE_HOST_DOCKER_BRIDGE_NETWORKS
+    )
+
+
+def _configured_local_service_vip() -> Optional[str]:
+    raw_value = _clean_aawm_route_log_field(
+        os.environ.get(_AAWM_ROUTE_HOST_LOCAL_SERVICE_VIP_ENV)
+    )
+    if not raw_value:
+        return None
+    normalized = _normalize_aawm_route_client_ip(raw_value)
+    if not normalized or not _is_tailscale_cgnat_client_ip(normalized):
+        return None
+    return normalized
+
+
+def _docker_bridge_gateway_ips() -> frozenset[str]:
+    global _aawm_route_host_docker_gateway_cache
+    cached = _aawm_route_host_docker_gateway_cache
+    if cached is not None:
+        return cached
+    gateways: set[str] = set()
+    try:
+        with open(
+            _AAWM_ROUTE_HOST_ROUTE_PATH,
+            encoding="utf-8",
+            errors="ignore",
+        ) as handle:
+            next(handle, None)
+            for line in handle:
+                fields = line.split()
+                if len(fields) < 3 or fields[1] != "00000000":
+                    continue
+                gateway = _proc_net_route_hex_ipv4(fields[2])
+                if not gateway:
+                    continue
+                parsed = ipaddress.ip_address(gateway)
+                if _is_docker_bridge_dot_one(parsed):
+                    gateways.add(str(parsed))
+    except OSError:
+        gateways = set()
+    cached = frozenset(gateways)
+    _aawm_route_host_docker_gateway_cache = cached
+    return cached
+
+
 def _is_aawm_route_local_display_ip(client_ip: Optional[str]) -> tuple[bool, str]:
     if not client_ip:
         return False, "unknown"
@@ -544,17 +612,13 @@ def _is_aawm_route_local_display_ip(client_ip: Optional[str]) -> tuple[bool, str
         return True, "unspecified"
     if parsed.is_link_local:
         return True, "link_local"
-    if parsed.version == 4:
-        octets = str(parsed).split(".")
-        if (
-            len(octets) == 4
-            and octets[-1] == "1"
-            and any(
-                parsed in network
-                for network in _AAWM_ROUTE_HOST_DOCKER_BRIDGE_NETWORKS
-            )
-        ):
-            return True, "docker_bridge_gateway"
+    if (
+        _is_docker_bridge_dot_one(parsed)
+        and str(parsed) in _docker_bridge_gateway_ips()
+    ):
+        return True, "docker_bridge_gateway"
+    if str(parsed) == _configured_local_service_vip():
+        return True, "local_service_vip"
     return False, "remote"
 
 

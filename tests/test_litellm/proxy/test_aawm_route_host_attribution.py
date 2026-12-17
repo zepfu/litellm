@@ -111,21 +111,36 @@ def test_resolve_aawm_route_host_attribution_loopback_resolves_local_magicdns(
     assert attribution["host_name_source"] == "magicdns_local"
 
 
+_ALPHA_PROC_NET_ROUTE = """Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth1\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth1\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
+eth2\t000015AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+"""
+
+
+def _route_table(tmp_path, monkeypatch, route_logging):
+    route_table = tmp_path / "route"
+    route_table.write_text(_ALPHA_PROC_NET_ROUTE, encoding="utf-8")
+    monkeypatch.setattr(
+        route_logging,
+        "_aawm_route_host_docker_gateway_cache",
+        None,
+    )
+    monkeypatch.setattr(
+        route_logging,
+        "_AAWM_ROUTE_HOST_ROUTE_PATH",
+        str(route_table),
+    )
+
+
 def test_resolve_aawm_route_host_attribution_docker_gateway_resolves_local_magicdns(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ):
     from litellm.proxy import aawm_route_logging as route_logging
 
     route_logging._aawm_route_host_reverse_dns_cache.clear()
-    request = Mock(spec=Request)
-    request.headers = {}
-    request.client = SimpleNamespace(host="172.19.0.1", port=54321)
-    request.scope = {"client": ("172.19.0.1", 54321)}
-
-    monkeypatch.setattr(
-        "litellm.proxy.auth.ip_address_utils.IPAddressUtils.get_mcp_client_ip",
-        lambda request, general_settings=None: "172.19.0.1",
-    )
+    _route_table(tmp_path, monkeypatch, route_logging)
     monkeypatch.setattr(
         route_logging,
         "_discover_local_tailscale_ipv4_candidates",
@@ -136,14 +151,78 @@ def test_resolve_aawm_route_host_attribution_docker_gateway_resolves_local_magic
         "_resolve_hostname_via_magicdns",
         Mock(return_value="thoth"),
     )
+    monkeypatch.setattr(
+        route_logging.socket,
+        "gethostbyaddr",
+        Mock(side_effect=OSError("reverse dns unavailable")),
+    )
 
     attribution = resolve_aawm_route_host_attribution(
-        request,
+        Mock(spec=Request),
+        client_ip="172.18.0.1",
+        client_ip_source="request_client",
         allow_blocking_lookup=True,
     )
-    assert attribution["client_ip"] == "172.19.0.1"
+    assert attribution["client_ip"] == "172.18.0.1"
     assert attribution["host_name"] == "thoth"
     assert attribution["host_name_source"] == "magicdns_local"
+
+    private_peer = resolve_aawm_route_host_attribution(
+        Mock(spec=Request),
+        client_ip="172.16.99.1",
+        client_ip_source="request_client",
+        allow_blocking_lookup=True,
+    )
+    assert private_peer["client_ip"] == "172.16.99.1"
+    assert private_peer["host_name"] == "172.16.99.1"
+    assert private_peer["host_name_source"] == "ip_literal"
+
+
+def test_configured_local_service_vip_uses_self_snapshot_and_keeps_client_ip(
+    monkeypatch, tmp_path,
+):
+    from litellm.proxy import aawm_route_logging as route_logging
+
+    route_logging._aawm_route_host_reverse_dns_cache.clear()
+    snapshot = tmp_path / "tailscale-self.json"
+    snapshot.write_text(
+        '{"self_dns_name": "thoth.tailf1878c.ts.net", "self_tailscale_ips": ["100.94.92.87"]}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AAWM_ROUTE_HOST_LOCAL_SERVICE_VIP", "100.109.19.233")
+    monkeypatch.setattr(
+        route_logging,
+        "_aawm_route_host_tailscale_self_snapshot_paths",
+        lambda: (str(snapshot),),
+    )
+    reverse_dns = Mock(return_value="litellm-dev")
+    monkeypatch.setattr(route_logging.socket, "gethostbyaddr", reverse_dns)
+
+    attribution = resolve_aawm_route_host_attribution(
+        Mock(spec=Request),
+        client_ip="100.109.19.233",
+        client_ip_source="request_client",
+        allow_blocking_lookup=True,
+    )
+    assert attribution["client_ip"] == "100.109.19.233"
+    assert attribution["host_name"] == "thoth"
+    assert attribution["host_name_source"] == "tailscale_self"
+    reverse_dns.assert_not_called()
+
+    monkeypatch.setattr(
+        route_logging,
+        "_resolve_hostname_via_magicdns",
+        Mock(return_value="desktop-qjhrj1m-wsl"),
+    )
+    peer_attribution = resolve_aawm_route_host_attribution(
+        Mock(spec=Request),
+        client_ip="100.100.7.5",
+        client_ip_source="request_client",
+        allow_blocking_lookup=True,
+    )
+    assert peer_attribution["client_ip"] == "100.100.7.5"
+    assert peer_attribution["host_name"] == "desktop-qjhrj1m-wsl"
+    assert peer_attribution["host_name_source"] == "magicdns_reverse"
 
 
 def test_resolve_aawm_route_host_attribution_trusted_docker_gateway_xff_uses_magicdns_host(
@@ -207,11 +286,12 @@ def test_resolve_aawm_route_host_attribution_untrusted_xff_source_is_ignored(
 
 
 def test_resolve_aawm_route_host_attribution_malformed_trusted_xff_falls_back_to_request_client(
-    monkeypatch,
+    monkeypatch, tmp_path,
 ):
     from litellm.proxy import aawm_route_logging as route_logging
 
     route_logging._aawm_route_host_reverse_dns_cache.clear()
+    _route_table(tmp_path, monkeypatch, route_logging)
     request = Mock(spec=Request)
     request.headers = {"x-forwarded-for": "not-an-ip"}
     request.client = SimpleNamespace(host="172.18.0.1", port=54321)
