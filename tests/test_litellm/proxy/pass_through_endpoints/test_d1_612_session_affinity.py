@@ -247,15 +247,23 @@ async def test_issued_grok_reasoning_proof_is_session_and_ciphertext_scoped() ->
     with _patch_dual(redis):
         assert await sa.record_issued_reasoning_proof(
             session_key="caller-bound-session-key",
+            session_identity="canonical-thread-one",
             encrypted_content="encrypted-issued-token",
             candidate=candidate,
         )
         assert await sa.consume_issued_reasoning_proof(
+            session_key="caller-bound-session-key",
+            session_identity="canonical-thread-two",
+            encrypted_content="encrypted-issued-token",
+        ) is None
+        assert await sa.consume_issued_reasoning_proof(
             session_key="different-session-key",
+            session_identity="canonical-thread-one",
             encrypted_content="encrypted-issued-token",
         ) is None
         producer = await sa.consume_issued_reasoning_proof(
             session_key="caller-bound-session-key",
+            session_identity="canonical-thread-one",
             encrypted_content="encrypted-issued-token",
         )
         assert producer is not None
@@ -265,10 +273,12 @@ async def test_issued_grok_reasoning_proof_is_session_and_ciphertext_scoped() ->
         assert producer["account_hash"] == "account-hash"
         assert await sa.consume_issued_reasoning_proof(
             session_key="caller-bound-session-key",
+            session_identity="canonical-thread-one",
             encrypted_content="encrypted-issued-token",
         ) == producer
         assert await sa.consume_issued_reasoning_proof(
             session_key="caller-bound-session-key",
+            session_identity="canonical-thread-one",
             encrypted_content="unmatched-client-ciphertext",
         ) is None
 
@@ -278,6 +288,7 @@ async def test_issued_reasoning_proof_rejects_non_native_grok_producer() -> None
     with _patch_dual(_FakeRedisCache()):
         assert not await sa.record_issued_reasoning_proof(
             session_key="caller-bound-session-key",
+            session_identity="canonical-thread-one",
             encrypted_content="encrypted-issued-token",
             candidate={"provider": "openai", "model": "gpt-4o", "route_family": "openai_responses"},
         )

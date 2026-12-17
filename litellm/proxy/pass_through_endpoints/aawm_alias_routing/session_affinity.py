@@ -2789,21 +2789,33 @@ _ISSUED_REASONING_PROOF_TTL_SECONDS = 120
 _ISSUED_REASONING_PROOF_PREFIX = "aawm:responses:issued_reasoning:v1:"
 
 
-def _issued_reasoning_cache_key(session_key: str, encrypted_content: str) -> str:
+def _issued_reasoning_cache_key(
+    session_key: str, session_identity: str, encrypted_content: str
+) -> str:
     scope = json.dumps(
-        [session_key, hashlib.sha256(encrypted_content.encode("utf-8")).hexdigest()],
+        [
+            session_key,
+            session_identity,
+            hashlib.sha256(encrypted_content.encode("utf-8")).hexdigest(),
+        ],
         separators=(",", ":"),
     )
     return _ISSUED_REASONING_PROOF_PREFIX + hashlib.sha256(scope.encode()).hexdigest()
 
 
 async def record_issued_reasoning_proof(
-    *, session_key: Any, encrypted_content: str, candidate: Mapping[str, Any]
+    *,
+    session_key: Any,
+    session_identity: Any,
+    encrypted_content: str,
+    candidate: Mapping[str, Any],
 ) -> bool:
     """Record short-lived server evidence for reasoning sent to a client."""
     session = _clean_identity_str(session_key)
+    identity = _clean_identity_str(session_identity)
     if (
         session is None
+        or identity is None
         or not isinstance(encrypted_content, str)
         or not encrypted_content
         or not is_codex_grok_native_responses_candidate(candidate)
@@ -2815,9 +2827,10 @@ async def record_issued_reasoning_proof(
     redis_cache, error = await _get_redis_cache()
     if error is not None or redis_cache is None:
         return False
-    cache_key = _issued_reasoning_cache_key(session, encrypted_content)
+    cache_key = _issued_reasoning_cache_key(session, identity, encrypted_content)
     value = {
         "proof_hash": hashlib.sha256(encrypted_content.encode("utf-8")).hexdigest(),
+        "session_identity": identity,
         "producer": producer,
     }
     try:
@@ -2831,19 +2844,27 @@ async def record_issued_reasoning_proof(
 
 
 async def consume_issued_reasoning_proof(
-    *, session_key: Any, encrypted_content: str
+    *, session_key: Any, session_identity: Any, encrypted_content: str
 ) -> Payload | None:
     """Read the matching server-issued proof for this authenticated session key."""
     session = _clean_identity_str(session_key)
-    if session is None or not isinstance(encrypted_content, str) or not encrypted_content:
+    identity = _clean_identity_str(session_identity)
+    if (
+        session is None
+        or identity is None
+        or not isinstance(encrypted_content, str)
+        or not encrypted_content
+    ):
         return None
     redis_cache, error = await _get_redis_cache()
     if error is not None or redis_cache is None:
         return None
     try:
-        key = _issued_reasoning_cache_key(session, encrypted_content)
+        key = _issued_reasoning_cache_key(session, identity, encrypted_content)
         value = await redis_cache.async_get_cache(key=key)
         if not isinstance(value, Mapping):
+            return None
+        if value.get("session_identity") != identity:
             return None
         expected_hash = hashlib.sha256(encrypted_content.encode("utf-8")).hexdigest()
         if value.get("proof_hash") != expected_hash:

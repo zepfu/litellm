@@ -163,7 +163,11 @@ from .state import (
 
 
 def _make_issued_reasoning_proof_observer(
-    *, session_affinity: Any, session_key: str, candidate: Mapping[str, Any]
+    *,
+    session_affinity: Any,
+    session_key: str,
+    session_identity: str,
+    candidate: Mapping[str, Any],
 ) -> Any:
     candidate_snapshot = dict(candidate)
 
@@ -179,6 +183,7 @@ def _make_issued_reasoning_proof_observer(
         if isinstance(encrypted, str) and encrypted:
             await session_affinity.record_issued_reasoning_proof(
                 session_key=session_key,
+                session_identity=session_identity,
                 encrypted_content=encrypted,
                 candidate=candidate_snapshot,
             )
@@ -5147,12 +5152,14 @@ async def handle_alias_route(  # noqa: PLR0915
                         if (
                             callable(register_body_delivery)
                             and selection.get("session_key")
+                            and selection.get("session_owner_identity")
                             and sa.is_codex_grok_native_responses_candidate(candidate)
                         ):
                             register_body_delivery(
                                 _make_issued_reasoning_proof_observer(
                                     session_affinity=sa,
                                     session_key=selection["session_key"],
+                                    session_identity=selection["session_owner_identity"],
                                     candidate=candidate,
                                 )
                             )
