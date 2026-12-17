@@ -20,6 +20,9 @@ from litellm.proxy._types import (
     TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    place_pc16_reduced_server_context,
+)
 from litellm.proxy.aawm_route_logging import (
     _set_aawm_route_host_attribution_request_state,
     aresolve_aawm_route_host_attribution,
@@ -972,6 +975,8 @@ async def add_litellm_data_to_request(  # noqa: PLR0915
         "body": copy.copy(data),  # use copy instead of deepcopy
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }
+    # History reads this logging object and does not receive the request.
+    place_pc16_reduced_server_context(data["proxy_server_request"], request)
 
     safe_add_api_version_from_query_params(data, request)
     _metadata_variable_name = _get_metadata_variable_name(request)

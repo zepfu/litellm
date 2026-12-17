@@ -425,7 +425,14 @@ def _emit_auto_agent_alias_route_event(
     if not _should_emit_auto_agent_alias_route_event(event, level=level):
         return
     log_payload = {"event": "aawm_alias_route", **event}
-    message = "AAWM_ALIAS_ROUTE: {}".format(json.dumps(log_payload, sort_keys=True, default=str, separators=(",", ":")))
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        without_pc16_process_markers,
+    )
+
+    logged_payload = without_pc16_process_markers(log_payload)
+    message = "AAWM_ALIAS_ROUTE: {}".format(
+        json.dumps(logged_payload, sort_keys=True, default=str, separators=(",", ":"))
+    )
     verbose_aawm_route_logger.info(message)
 
 

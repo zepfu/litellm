@@ -26,6 +26,10 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 
 import litellm
 from litellm._logging import verbose_aawm_route_logger
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    place_pc16_reduced_server_context,
+    stamp_pc16_server_validation_marker,
+)
 from litellm.llms.anthropic.experimental_pass_through.providers.opencode_zen.constants import (
     _OPENCODE_GO_CREDENTIAL_FAMILY,
     _OPENCODE_GO_TARGET_FAMILY,
@@ -2549,6 +2553,22 @@ def install(
     _mod = globals()
     host_globals.setdefault("asyncio", asyncio)
     host_globals.setdefault("_emit_aawm_terminal_error", _emit_aawm_terminal_error)
+    host_globals.setdefault(
+        "stamp_pc16_server_validation_marker",
+        stamp_pc16_server_validation_marker,
+    )
+    host_globals.setdefault(
+        "place_pc16_reduced_server_context",
+        place_pc16_reduced_server_context,
+    )
+    host_globals.setdefault(
+        "stamp_grok_native_pc16_validation",
+        stamp_grok_native_pc16_validation,
+    )
+    host_globals.setdefault(
+        "_cohere_proxy_server_request",
+        _cohere_proxy_server_request,
+    )
     for _name in (
         "_perform_codex_auto_agent_cursor_agent_request",
         "_refine_codex_collaboration_wait_timeout_schema",
@@ -3730,6 +3750,7 @@ async def _perform_codex_auto_agent_alias_candidate_request(  # noqa: PLR0915
             request=request,
             candidate=candidate,
             request_body=candidate_body,
+            user_api_key_dict=user_api_key_dict,
         )
 
     from functools import partial
@@ -8317,10 +8338,11 @@ async def _perform_codex_cohere_chat_completions_adapter_call(
         api_key=api_key,
         api_base=api_base,
         litellm_metadata=litellm_metadata,
-        proxy_server_request={
-            "headers": {},
-            "body": prepared_request_body,
-        },
+        proxy_server_request=_cohere_proxy_server_request(
+            request=request,
+            prepared_request_body=prepared_request_body,
+            litellm_metadata=litellm_metadata,
+        ),
         shared_session=_get_proxy_shared_aiohttp_session(),
     )
     if client_requested_stream:
@@ -8955,6 +8977,7 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
     request: Request,
     candidate: dict[str, Any],
     request_body: dict[str, Any],
+    user_api_key_dict: Any | None = None,
 ) -> Response:
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.encrypted_reasoning_provenance import (
         build_producer_provenance_from_egress_context,
@@ -8995,6 +9018,7 @@ async def _perform_codex_auto_agent_muse_code_responses_request(
             identity_request_body["litellm_metadata"].get("requested_model_alias")
             or canonical_request_body.get("model")
         ),
+        user_api_key_dict=user_api_key_dict,
     )
     response = await _validate_codex_auto_agent_responses_payload(
         response,
@@ -9150,6 +9174,7 @@ async def _perform_codex_auto_agent_grok_native_responses_request(
         GrokNativeVersionPreflightError,
     )
 
+    stamp_grok_native_pc16_validation(request, request_body)
     canonical_request_body = copy.deepcopy(request_body)
     _refine_codex_collaboration_wait_timeout_schema(
         canonical_request_body,
@@ -11422,6 +11447,39 @@ def _prepare_opencode_zen_direct_observability_metadata(
     return updated_body, accepted_trace_user_id
 
 
+def stamp_grok_native_pc16_validation(request: Any, request_body: dict[str, Any]) -> dict[str, Any]:
+    """Stamp the ingress validation marker before Grok rebinds extra headers."""
+
+    metadata = request_body.get("litellm_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        request_body["litellm_metadata"] = metadata
+    stamp_pc16_server_validation_marker(
+        metadata,
+        getattr(request, "headers", None),
+        request=request,
+    )
+    return metadata
+
+
+def _cohere_proxy_server_request(
+    *,
+    request: Any,
+    prepared_request_body: Any,
+    litellm_metadata: Any,
+) -> dict[str, Any]:
+    """Drop ingress headers after validation is recorded for this call."""
+
+    stamp_pc16_server_validation_marker(
+        litellm_metadata,
+        getattr(request, "headers", None),
+        request=request,
+    )
+    proxy_server_request = {"headers": {}, "body": prepared_request_body}
+    place_pc16_reduced_server_context(proxy_server_request, request)
+    return proxy_server_request
+
+
 def _build_opencode_zen_completion_call_kwargs(
     *,
     completion_kwargs: dict[str, Any],
@@ -11432,19 +11490,26 @@ def _build_opencode_zen_completion_call_kwargs(
     use_alias_candidate_probe: bool,
     request_body: dict[str, Any],
 ) -> dict[str, Any]:
+    stamp_pc16_server_validation_marker(
+        litellm_metadata,
+        getattr(request, "headers", None),
+        request=request,
+    )
+    proxy_server_request = {
+        "headers": (
+            dict(request.headers)
+            if use_alias_candidate_probe
+            else _opencode_zen_callback_headers(request)
+        ),
+        "body": request_body,
+    }
+    place_pc16_reduced_server_context(proxy_server_request, request)
     return {
         **completion_kwargs,
         "api_key": api_key,
         "api_base": f"{target_base_url.rstrip('/')}/v1",
         "litellm_metadata": litellm_metadata,
-        "proxy_server_request": {
-            "headers": (
-                dict(request.headers)
-                if use_alias_candidate_probe
-                else _opencode_zen_callback_headers(request)
-            ),
-            "body": request_body,
-        },
+        "proxy_server_request": proxy_server_request,
         "shared_session": _get_proxy_shared_aiohttp_session(),
     }
 
@@ -13292,6 +13357,11 @@ async def _handle_codex_nous_chat_completions_adapter_route(  # noqa: PLR0915
     ):
         canonical_request_body["model"] = qualified_candidate_model
     adapted_request_body = _copy.deepcopy(canonical_request_body)
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        carry_pc16_server_workload,
+    )
+
+    carry_pc16_server_workload(request_body, adapted_request_body)
     adapt_custom_tools = _policy_helper(
         "_adapt_codex_custom_tools_to_functions_from_request_body"
     )

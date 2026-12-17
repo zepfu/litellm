@@ -10101,9 +10101,234 @@ def test_log_failure_event_enqueues_provider_error_without_quota(monkeypatch) ->
 
     enqueue_mock.assert_called_once()
     queued_record = enqueue_mock.call_args.args[0]
-    assert queued_record["_skip_session_history"] is True
+    assert queued_record.get("_skip_session_history") is not True
     assert "rate_limit_observations" not in queued_record
     assert queued_record["provider_error_observations"][0]["error_class"] == "provider_5xx"
+    assert queued_record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    assert queued_record["metadata"]["source_status"] == "failure"
+    token_total = sum(
+        queued_record.get(field) or 0
+        for field in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "reasoning_tokens_reported",
+        )
+    )
+    assert token_total == 0
+    assert queued_record["metadata"]["session_history_usage_record"] is False
+    assert queued_record["metadata"]["d1_140_zero_token_class"] == "failed_observation_no_usage"
+
+
+def test_log_failure_event_keeps_usage_on_a_dispatched_failure(monkeypatch) -> None:
+    logger = AawmAgentIdentity()
+    kwargs = _base_kwargs()
+    kwargs["model"] = "openrouter/meta-llama/llama-3.3-70b-instruct"
+    kwargs["custom_llm_provider"] = "openrouter"
+    kwargs["litellm_call_id"] = "call-provider-error-with-usage"
+    kwargs["litellm_params"]["metadata"]["session_id"] = "session-provider-error-with-usage"
+    enqueue_mock = MagicMock()
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        enqueue_mock,
+    )
+
+    kwargs["response_cost"] = 0.002
+    kwargs["litellm_params"]["metadata"]["response_cost"] = 0.002
+    logger.log_failure_event(
+        kwargs=kwargs,
+        response_obj={
+            "error": {"code": 503, "message": "upstream service unavailable"},
+            "usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26},
+        },
+        start_time="2026-05-14T12:00:00Z",
+        end_time="2026-05-14T12:00:01Z",
+    )
+
+    queued_record = enqueue_mock.call_args.args[0]
+    assert queued_record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    assert queued_record["metadata"]["source_status"] == "failure"
+    assert queued_record["input_tokens"] == 21
+    assert queued_record["output_tokens"] == 5
+    assert queued_record["total_tokens"] == 26
+    assert queued_record["response_cost_usd"] == pytest.approx(0.002)
+    assert queued_record["metadata"].get("d1_140_zero_token_class") is None
+    assert queued_record["metadata"].get("session_history_usage_record") is not False
+
+
+def test_log_failure_event_exact_pre_send_message_with_usage_stays_billed(monkeypatch) -> None:
+    logger = AawmAgentIdentity()
+    kwargs = _base_kwargs()
+    kwargs["model"] = "openrouter/meta-llama/llama-3.3-70b-instruct"
+    kwargs["custom_llm_provider"] = "openrouter"
+    kwargs["litellm_call_id"] = "call-exact-pre-send-with-usage"
+    kwargs["response_cost"] = 0.002
+    kwargs["litellm_params"]["metadata"]["session_id"] = "session-exact-pre-send-with-usage"
+    kwargs["litellm_params"]["metadata"]["response_cost"] = 0.002
+    enqueue_mock = MagicMock()
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        enqueue_mock,
+    )
+
+    logger.log_failure_event(
+        kwargs=kwargs,
+        response_obj={
+            "error": {"code": 503, "message": "pre_send_aborted"},
+            "usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26},
+        },
+        start_time="2026-05-14T12:00:00Z",
+        end_time="2026-05-14T12:00:01Z",
+    )
+
+    queued_record = enqueue_mock.call_args.args[0]
+    assert queued_record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    assert queued_record["input_tokens"] == 21
+    assert queued_record["output_tokens"] == 5
+    assert queued_record["total_tokens"] == 26
+    assert queued_record["response_cost_usd"] == pytest.approx(0.002)
+
+
+@pytest.mark.parametrize(
+    ("exception", "response_obj"),
+    [
+        (
+            {"error": {"code": 503, "message": "pre_send_aborted"}},
+            {"usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26}},
+        ),
+        (
+            {"error": {"message": "pre_send_aborted"}},
+            {"usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26}},
+        ),
+        (
+            RuntimeError("pre_send_aborted"),
+            {
+                "error": {"code": 503, "message": "pre_send_aborted"},
+                "usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26},
+            },
+        ),
+    ],
+)
+def test_log_failure_event_billed_pre_send_on_the_exception_stays_failed(
+    monkeypatch,
+    exception: object,
+    response_obj: dict,
+) -> None:
+    logger = AawmAgentIdentity()
+    kwargs = _base_kwargs()
+    kwargs["model"] = "openrouter/meta-llama/llama-3.3-70b-instruct"
+    kwargs["custom_llm_provider"] = "openrouter"
+    kwargs["litellm_call_id"] = "call-billed-pre-send-exception"
+    kwargs["response_cost"] = 0.002
+    kwargs["exception"] = exception
+    kwargs["litellm_params"]["metadata"]["session_id"] = "session-billed-pre-send-exception"
+    kwargs["litellm_params"]["metadata"]["response_cost"] = 0.002
+    enqueue_mock = MagicMock()
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        enqueue_mock,
+    )
+
+    logger.log_failure_event(
+        kwargs=kwargs,
+        response_obj=response_obj,
+        start_time="2026-05-14T12:00:00Z",
+        end_time="2026-05-14T12:00:01Z",
+    )
+
+    queued_record = enqueue_mock.call_args.args[0]
+    evidence = queued_record["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "failed"
+    assert all(item["terminal_outcome"] == "failed" for item in evidence["attempts"].values())
+    assert queued_record["input_tokens"] == 21
+    assert queued_record["output_tokens"] == 5
+    assert queued_record["total_tokens"] == 26
+    assert queued_record["response_cost_usd"] == pytest.approx(0.002)
+
+
+def test_log_failure_event_pre_send_mention_stays_a_billed_failure(monkeypatch) -> None:
+    logger = AawmAgentIdentity()
+    kwargs = _base_kwargs()
+    kwargs["model"] = "openrouter/meta-llama/llama-3.3-70b-instruct"
+    kwargs["custom_llm_provider"] = "openrouter"
+    kwargs["litellm_call_id"] = "call-pre-send-mention"
+    kwargs["response_cost"] = 0.002
+    kwargs["litellm_params"]["metadata"]["session_id"] = "session-pre-send-mention"
+    kwargs["litellm_params"]["metadata"]["response_cost"] = 0.002
+    mentioned = RuntimeError("provider response mentions pre_send_aborted")
+    mentioned.attempted_provider_call = True  # type: ignore[attr-defined]
+    kwargs["exception"] = mentioned
+    enqueue_mock = MagicMock()
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        enqueue_mock,
+    )
+
+    logger.log_failure_event(
+        kwargs=kwargs,
+        response_obj={
+            "error": {"code": 503, "message": "provider response mentions pre_send_aborted"},
+            "attempted_provider_call": True,
+            "usage": {"prompt_tokens": 21, "completion_tokens": 5, "total_tokens": 26},
+        },
+        start_time="2026-05-14T12:00:00Z",
+        end_time="2026-05-14T12:00:01Z",
+    )
+
+    queued_record = enqueue_mock.call_args.args[0]
+    assert queued_record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    assert queued_record["input_tokens"] == 21
+    assert queued_record["output_tokens"] == 5
+    assert queued_record["total_tokens"] == 26
+    assert queued_record["response_cost_usd"] == pytest.approx(0.002)
+
+
+def test_log_failure_event_pre_send_aborted_is_not_a_billed_send(monkeypatch) -> None:
+    logger = AawmAgentIdentity()
+    kwargs = _base_kwargs()
+    kwargs["model"] = "gpt-4o-mini"
+    kwargs["custom_llm_provider"] = "openai"
+    kwargs["litellm_call_id"] = "call-pre-send-aborted"
+    kwargs["response_cost"] = 3.5
+    kwargs["litellm_params"]["metadata"].update(
+        {
+            "session_id": "session-pre-send-aborted",
+            "dispatch_state": "pre_send_aborted",
+            "usage_input_tokens": 40,
+            "usage_output_tokens": 8,
+            "usage_total_tokens": 48,
+            "response_cost": 3.5,
+        }
+    )
+    kwargs["standard_logging_object"]["response"] = {
+        "usage": {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48}
+    }
+    enqueue_mock = MagicMock()
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        enqueue_mock,
+    )
+
+    logger.log_failure_event(
+        kwargs=kwargs,
+        response_obj={
+            "error": {"message": "pre_send_aborted"},
+            "usage": {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48},
+        },
+        start_time="2026-05-14T12:00:00Z",
+        end_time="2026-05-14T12:00:01Z",
+    )
+
+    queued_record = enqueue_mock.call_args.args[0]
+    assert queued_record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
+    assert queued_record["metadata"]["source_status"] == "failure"
+    assert queued_record["input_tokens"] == 0
+    assert queued_record["output_tokens"] == 0
+    assert queued_record["total_tokens"] == 0
+    assert queued_record.get("response_cost_usd") in (None, 0, 0.0)
+    assert queued_record["metadata"]["session_history_usage_record"] is False
+    assert queued_record["metadata"]["d1_140_zero_token_class"] == "failed_observation_no_usage"
 
 
 def test_log_failure_event_handles_recursive_passthrough_payload(monkeypatch) -> None:

@@ -54,6 +54,7 @@ from litellm.integrations.aawm_session_history.sql import (  # noqa: F401
     _AAWM_TOOL_DEFINITION_SNAPSHOT_METADATA_KEY,
     _SESSION_HISTORY_PREVIOUS_GAP_FIELD,
     _AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL,
+    _AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL,
     CODEX_PROMPT_CACHE_METADATA_KEY,
 )
 from litellm.integrations.aawm_session_history.codex_prompt_cache import (
@@ -71,6 +72,10 @@ from litellm.integrations.aawm_session_history.adapter_prompt_cache_report impor
     ADAPTER_PROMPT_CACHE_PRIOR_KEY,
     attach_adapter_cache_comparison,
     comparison_from_session_rows,
+)
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    attach_pc16_generation_evidence,
+    without_pc16_process_markers,
 )
 
 
@@ -125,6 +130,9 @@ _RECORD_API_NAMES: Tuple[str, ...] = (
     "_session_history_transaction",
     "_record_carries_codex_prompt_cache",
     "_readback_codex_prompt_cache_receipts",
+    "_record_carries_pc16_evidence",
+    "_pc16_retained_evidence_from_rows",
+    "_readback_pc16_retained_evidence",
     "_persist_session_history_record",
     "_persist_session_history_record_with_receipts",
     "_persist_session_history_records",
@@ -1078,6 +1086,132 @@ def _build_session_history_metadata(
 
     return history_metadata
 
+def _muse_token_column(provider: Any, value: int) -> int:
+    """Use the NOT NULL default for a negative Muse counter. It is not a measured zero."""
+
+    if (
+        provider == "muse_code"
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and value < 0
+    ):
+        return 0
+    return value
+
+
+def _muse_billed_tokens(provider: Any, value: int) -> int:
+    """Drop a negative Muse counter from cost. Do not bill it as zero usage."""
+
+    if (
+        provider == "muse_code"
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and value < 0
+    ):
+        return 0
+    return value
+
+
+def _muse_validated_counts(provider: Any, usage: Any) -> Optional[Dict[str, Any]]:
+    """Muse counters before int() coercion. Only a real nonnegative int counts."""
+
+    if provider != "muse_code":
+        return None
+    absent = object()
+
+    def raw(obj: Any, key: str) -> Any:
+        if isinstance(obj, dict):
+            if key not in obj:
+                return absent
+            return obj[key]
+        if obj is None:
+            return absent
+        return getattr(obj, key, absent)
+
+    def first(obj: Any, keys: tuple[str, ...]) -> Any:
+        for key in keys:
+            value = raw(obj, key)
+            if value is absent or value is None or value == "":
+                continue
+            return value
+        return absent
+
+    def column(value: Any) -> tuple[int, bool]:
+        if value is absent:
+            return 0, False
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return 0, True
+        return value, False
+
+    def cache_read() -> Any:
+        top = first(
+            usage,
+            (
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+                "cachedContentTokenCount",
+            ),
+        )
+        if top is not absent:
+            return top
+        for key in (
+            "prompt_tokens_details",
+            "input_tokens_details",
+            "promptTokensDetails",
+            "inputTokensDetails",
+        ):
+            detail = raw(usage, key)
+            if detail is absent or detail is None:
+                continue
+            nested = first(detail, ("cached_tokens", "cachedTokens"))
+            if nested is not absent:
+                return nested
+        return absent
+
+    input_count, input_rejected = column(
+        first(usage, ("prompt_tokens", "input_tokens", "input"))
+    )
+    output_count, output_rejected = column(
+        first(usage, ("completion_tokens", "output_tokens", "candidatesTokenCount"))
+    )
+    cache_count, cache_rejected = column(cache_read())
+    create_count, create_rejected = column(
+        first(
+            usage,
+            (
+                "cache_creation_input_tokens",
+                "cacheWriteInputTokens",
+                "cacheWriteInputTokenCount",
+                "cacheCreationInputTokens",
+            ),
+        )
+    )
+    total_raw = first(usage, ("total_tokens", "totalTokenCount"))
+    if total_raw is absent:
+        total_count = 0
+        if not input_rejected:
+            total_count += input_count
+        if not output_rejected:
+            total_count += output_count
+        total_rejected = False
+    else:
+        total_count, total_rejected = column(total_raw)
+    return {
+        "input": input_count,
+        "output": output_count,
+        "total": total_count,
+        "cache_read": cache_count,
+        "cache_creation": create_count,
+        "rejected": (
+            input_rejected
+            or output_rejected
+            or cache_rejected
+            or create_rejected
+            or total_rejected
+        ),
+    }
+
+
 # --- _build_session_history_record ---
 def _build_session_history_record(  # noqa: PLR0915
     kwargs: Dict[str, Any],
@@ -1417,6 +1551,26 @@ def _build_session_history_record(  # noqa: PLR0915
             if isinstance(tag, str) and tag and tag not in request_tags:
                 request_tags.append(tag)
 
+    muse_counts = _muse_validated_counts(resolved_provider, usage_obj)
+    if muse_counts is not None:
+        prompt_tokens = muse_counts["input"]
+        completion_tokens = muse_counts["output"]
+        total_tokens = muse_counts["total"]
+        cache_read_input_tokens = muse_counts["cache_read"]
+        cache_creation_input_tokens = muse_counts["cache_creation"]
+        muse_usage_rejected = bool(muse_counts["rejected"])
+    else:
+        muse_usage_rejected = False
+    billed_prompt_tokens = _muse_billed_tokens(resolved_provider, prompt_tokens)
+    billed_completion_tokens = _muse_billed_tokens(resolved_provider, completion_tokens)
+    billed_cache_read_tokens = _muse_billed_tokens(
+        resolved_provider,
+        cache_read_input_tokens,
+    )
+    billed_cache_creation_tokens = _muse_billed_tokens(
+        resolved_provider,
+        cache_creation_input_tokens,
+    )
     response_cost_usd = None
     provider_reported_cost = False
     openrouter_known_free = False
@@ -1464,7 +1618,7 @@ def _build_session_history_record(  # noqa: PLR0915
                 or (response_cost_usd == 0 and not provider_reported_cost)
             )
             and not openrouter_known_free
-            and prompt_tokens > 0
+            and billed_prompt_tokens > 0
             and resolved_model != "unknown"
             and not usage_dict.get("token_count_response")
         ):
@@ -1480,17 +1634,21 @@ def _build_session_history_record(  # noqa: PLR0915
                         "input_tokens",
                         "output_tokens",
                     }.issubset(usage_obj.keys())
+                    and billed_prompt_tokens == prompt_tokens
+                    and billed_completion_tokens == completion_tokens
+                    and billed_cache_read_tokens == cache_read_input_tokens
+                    and not muse_usage_rejected
                 ):
                     usage_for_cost = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
                         dict(usage_obj)
                     )
                 prompt_cost, completion_cost = litellm.cost_per_token(
                     model=resolved_model,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
+                    prompt_tokens=billed_prompt_tokens,
+                    completion_tokens=billed_completion_tokens,
                     custom_llm_provider=kwargs.get("custom_llm_provider"),
-                    cache_creation_input_tokens=cache_creation_input_tokens,
-                    cache_read_input_tokens=cache_read_input_tokens,
+                    cache_creation_input_tokens=billed_cache_creation_tokens,
+                    cache_read_input_tokens=billed_cache_read_tokens,
                     usage_object=usage_for_cost,
                     call_type="responses",
                 )
@@ -1499,9 +1657,14 @@ def _build_session_history_record(  # noqa: PLR0915
                 response_cost_usd = _calculate_response_cost_from_bundled_model_cost_map(
                     model=resolved_model,
                     custom_llm_provider=kwargs.get("custom_llm_provider"),
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    usage_obj=usage_obj,
+                    prompt_tokens=billed_prompt_tokens,
+                    completion_tokens=billed_completion_tokens,
+                    usage_obj=(
+                        usage_obj
+                        if billed_cache_read_tokens == cache_read_input_tokens
+                        and not muse_usage_rejected
+                        else None
+                    ),
                 )
                 verbose_logger.debug(
                     "AawmAgentIdentity: failed to backfill response cost for model=%s: %s",
@@ -1513,9 +1676,14 @@ def _build_session_history_record(  # noqa: PLR0915
                 bundled_response_cost = _calculate_response_cost_from_bundled_model_cost_map(
                     model=resolved_model,
                     custom_llm_provider=kwargs.get("custom_llm_provider"),
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    usage_obj=usage_obj,
+                    prompt_tokens=billed_prompt_tokens,
+                    completion_tokens=billed_completion_tokens,
+                    usage_obj=(
+                        usage_obj
+                        if billed_cache_read_tokens == cache_read_input_tokens
+                        and not muse_usage_rejected
+                        else None
+                    ),
                 )
                 if bundled_response_cost is not None:
                     response_cost_usd = bundled_response_cost
@@ -1616,6 +1784,38 @@ def _build_session_history_record(  # noqa: PLR0915
         litellm_call_id=kwargs.get("litellm_call_id"),
         trace_id=trace_id,
     )
+    # The classifier reads this flag. Computing it after evidence attachment
+    # left compaction out of the stored phase.
+    metadata["is_compact_summary"] = compact_summary_state.get("is_compact_summary") is True
+    # Spend-log backfill passes allow_runtime_identity=False. Do not invent
+    # PC16 evidence or replace attempts already stored on that row.
+    if allow_runtime_identity:
+        attach_pc16_generation_evidence(
+            metadata=metadata,
+            kwargs=(
+                kwargs.update(
+                    {
+                        key: value
+                        for key, value in (
+                            ("start_time", start_time),
+                            ("end_time", end_time),
+                        )
+                        if isinstance(kwargs, dict) and key not in kwargs
+                    }
+                )
+                or kwargs
+                if isinstance(kwargs, dict)
+                else kwargs
+            ),
+            usage=usage_obj,
+            resolved_provider=resolved_provider,
+            wire_model=resolved_model,
+            inbound_alias=inbound_model_alias,
+            call_type=call_type,
+            environment=runtime_identity.get("litellm_environment"),
+            deployed_revision=runtime_identity.get("litellm_fork_version")
+            or runtime_identity.get("litellm_version"),
+        )
     tool_definition_snapshot = _tool_definition_snapshot_from_metadata(metadata)
 
     record = {
@@ -1634,11 +1834,17 @@ def _build_session_history_record(  # noqa: PLR0915
         "call_type": kwargs.get("call_type") or standard_logging_object.get("call_type"),
         "start_time": _normalize_datetime(start_time),
         "end_time": _normalize_datetime(end_time),
-        "input_tokens": prompt_tokens,
-        "output_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "cache_read_input_tokens": cache_read_input_tokens,
-        "cache_creation_input_tokens": cache_creation_input_tokens,
+        "input_tokens": _muse_token_column(resolved_provider, prompt_tokens),
+        "output_tokens": _muse_token_column(resolved_provider, completion_tokens),
+        "total_tokens": _muse_token_column(resolved_provider, total_tokens),
+        "cache_read_input_tokens": _muse_token_column(
+            resolved_provider,
+            cache_read_input_tokens,
+        ),
+        "cache_creation_input_tokens": _muse_token_column(
+            resolved_provider,
+            cache_creation_input_tokens,
+        ),
         "reasoning_tokens_reported": reported_reasoning_tokens,
         "reasoning_tokens_estimated": estimated_reasoning_tokens,
         "reasoning_tokens_source": reasoning_tokens_source,
@@ -1838,7 +2044,7 @@ def _build_session_history_db_payload(record: Dict[str, Any]) -> Tuple[Any, ...]
         record.get("token_permission_input", 0),
         record.get("token_permission_output", 0),
         record.get("permission_usd_cost", 0),
-        json.dumps(record.get("metadata", {})),
+        json.dumps(without_pc16_process_markers(record.get("metadata", {}))),
         record.get("repository"),
         record.get("input_system_tokens_estimated", 0),
         record.get("input_tool_advertisement_tokens_estimated", 0),
@@ -2644,6 +2850,52 @@ def _record_carries_codex_prompt_cache(record: Dict[str, Any]) -> bool:
     return isinstance(metadata, dict) and CODEX_PROMPT_CACHE_METADATA_KEY in metadata
 
 
+def _record_carries_pc16_evidence(record: dict[str, Any]) -> bool:
+    metadata = record.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    return isinstance(metadata.get("pc16_cache_evidence_v1"), dict)
+
+
+def _pc16_retained_evidence_from_rows(rows: Any) -> dict[str, Any]:
+    """Map call id to the evidence object the upsert kept.
+
+    Asyncpg returns the jsonb value as text. A test double may return a dict.
+    """
+
+    retained: dict[str, Any] = {}
+    if rows is None:
+        return retained
+    for row in rows:
+        try:
+            call_id = row[0]
+            raw = row[1]
+        except (TypeError, KeyError, IndexError):
+            continue
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if isinstance(raw, (str, bytes, bytearray)):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                continue
+        if isinstance(raw, dict):
+            retained[call_id] = raw
+    return retained
+
+
+async def _readback_pc16_retained_evidence(
+    conn: Any, call_ids: list[Any]
+) -> dict[str, Any]:
+    """Read retained PC16 evidence inside the persist transaction."""
+
+    ids = [call_id for call_id in call_ids if isinstance(call_id, str) and call_id]
+    if not ids:
+        return {}
+    rows = await conn.fetch(_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL, ids)
+    return _pc16_retained_evidence_from_rows(rows)
+
+
 async def _readback_codex_prompt_cache_receipts(
     conn: Any, call_ids: List[Any]
 ) -> List[Dict[str, Any]]:
@@ -2737,6 +2989,7 @@ async def _persist_session_history_record(record: Dict[str, Any]) -> None:
 # --- _persist_session_history_records ---
 async def _persist_session_history_records_with_receipts(
     records: List[Dict[str, Any]],
+    pc16_retained: dict[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
     """Persist a batch and return its postcommit promotion receipts.
 
@@ -2804,6 +3057,15 @@ async def _persist_session_history_records_with_receipts(
                             conn, [payload[0] for payload in payloads]
                         )
                     )
+                if pc16_retained is not None:
+                    pc16_call_ids = [
+                        record.get("litellm_call_id")
+                        for record in history_records
+                        if _record_carries_pc16_evidence(record)
+                    ]
+                    pc16_retained.update(
+                        await _readback_pc16_retained_evidence(conn, pc16_call_ids)
+                    )
         await _persist_tool_definition_snapshots_best_effort(conn, history_records)
         await _persist_rate_limit_observations_best_effort(
             conn,
@@ -2820,13 +3082,23 @@ async def _persist_session_history_records_with_receipts(
     return receipts
 
 
-async def _persist_session_history_records(records: List[Dict[str, Any]]) -> None:
-    receipts = await _persist_session_history_records_with_receipts(records)
+async def _persist_session_history_records(records: List[Dict[str, Any]]) -> dict[str, Any]:
+    """Persist a batch and return the PC16 evidence the upsert kept.
+
+    Receipt dispatch is unchanged. The returned map is the readback of
+    ``metadata.pc16_cache_evidence_v1`` keyed by ``litellm_call_id``. An empty
+    map means this batch retained no PC16 object. Callers must not invent a
+    retained body when that map lacks the call.
+    """
+
+    retained: dict[str, Any] = {}
+    receipts = await _persist_session_history_records_with_receipts(records, retained)
     from litellm.integrations.aawm_session_history.postcommit import (
         _dispatch_session_history_postcommit_receipts,
     )
 
     _dispatch_session_history_postcommit_receipts(receipts)
+    return {"pc16_retained_evidence": retained}
 
 # --- _handle_session_history_success_event ---
 def _handle_session_history_success_event(
@@ -2879,6 +3151,345 @@ def _handle_session_history_success_event(
             exc,
         )
 
+_PC16_EXPLICIT_OUTCOMES = frozenset(
+    {"completed", "failed", "cancelled", "incomplete", "error", "unsent"}
+)
+_PC16_UNSENT_OUTCOMES = frozenset(
+    {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"}
+)
+_PC16_USAGE_METADATA_KEYS = frozenset(
+    {
+        "usage_object",
+        "usage_input_tokens",
+        "usage_output_tokens",
+        "usage_total_tokens",
+        "usage_cache_read_input_tokens",
+        "usage_cache_creation_input_tokens",
+        "usage_reasoning_tokens_reported",
+        "response_cost",
+        "litellm_response_cost",
+        "usage_openrouter_cost",
+    }
+)
+
+
+def _pc16_failure_outcome(kwargs: Any, response_obj: Any) -> str:
+    """Keep a dispatched failure failed, or cancelled when the call was cancelled."""
+    names = []
+    if isinstance(kwargs, dict):
+        names.extend(
+            (
+                kwargs.get("exception"),
+                kwargs.get("original_exception"),
+            )
+        )
+    names.append(response_obj)
+    for item in names:
+        if item is None:
+            continue
+        label = item if isinstance(item, str) else type(item).__name__
+        if "cancel" in str(label).lower():
+            return "cancelled"
+    metadata = {}
+    if isinstance(kwargs, dict):
+        params = kwargs.get("litellm_params")
+        if isinstance(params, dict) and isinstance(params.get("metadata"), dict):
+            metadata = params["metadata"]
+    if metadata.get("cancelled") is True:
+        return "cancelled"
+    return "failed"
+
+
+def _pc16_metadata_from_kwargs(kwargs: Any) -> dict[str, Any]:
+    if not isinstance(kwargs, dict):
+        return {}
+    params = kwargs.get("litellm_params")
+    if isinstance(params, dict) and isinstance(params.get("metadata"), dict):
+        return params["metadata"]
+    return {}
+
+
+def _pc16_status_text(value: Any) -> str:
+    """Exception status only. Generated choice text is not a dispatch state."""
+
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, BaseException):
+        return ""
+    parts = [type(value).__name__]
+    message = getattr(value, "message", None)
+    if isinstance(message, str):
+        parts.append(message)
+    for arg in getattr(value, "args", ()):
+        if isinstance(arg, str):
+            parts.append(arg)
+    return " ".join(parts)
+
+
+def _pc16_structured_error_message(value: Any) -> str:
+    """error.message when error is a dict. Choice text and payload dumps are not status."""
+
+    if isinstance(value, dict):
+        error = value.get("error")
+    else:
+        error = getattr(value, "error", None)
+    if not isinstance(error, dict):
+        return ""
+    message = error.get("message")
+    return message if isinstance(message, str) else ""
+
+
+def _pc16_response_error_code(value: Any) -> Any:
+    """error.code on a response dict. Metadata and exception text are not a code."""
+
+    if not isinstance(value, dict):
+        return None
+    error = value.get("error")
+    if not isinstance(error, dict):
+        return None
+    return error.get("code")
+
+
+def _pc16_response_has_upstream_code(value: Any) -> bool:
+    """True when the response object itself carries an upstream error code.
+
+    Metadata and exception text are not a code. No single HTTP status is special.
+    """
+
+    code = _pc16_response_error_code(value)
+    if isinstance(code, bool) or code is None:
+        return False
+    if isinstance(code, int):
+        return True
+    return isinstance(code, str) and code.strip().isdigit()
+
+
+def _pc16_response_is_provider_503(value: Any) -> bool:
+    """True when this response object is an HTTP 503, not an ingress label."""
+
+    code = _pc16_response_error_code(value)
+    return code == 503 or code == "503"
+
+
+_PC16_EXPLICIT_PRE_SEND_MESSAGES = frozenset({"pre_send_aborted", "pre-send aborted"})
+
+
+def _pc16_attempted_provider_flag(value: Any) -> bool | None:
+    """attempted_provider_call when present. Missing is not an unsent decision."""
+
+    if isinstance(value, dict):
+        flag = value.get("attempted_provider_call")
+    elif value is None or isinstance(value, (str, bytes, bytearray, list, tuple, int, float, bool)):
+        return None
+    else:
+        flag = getattr(value, "attempted_provider_call", None)
+    return flag if isinstance(flag, bool) else None
+
+
+def _pc16_response_was_not_dispatched(value: Any) -> bool:
+    """True when the failure object itself says the provider was not called."""
+
+    return _pc16_attempted_provider_flag(value) is False
+
+
+def _pc16_explicit_pre_send_message(value: Any) -> str:
+    """The whole structured message. A longer sentence is not this signal."""
+
+    structured = _pc16_structured_error_message(value).strip().lower()
+    if structured:
+        return structured
+    if isinstance(value, BaseException):
+        own = getattr(value, "message", None)
+        if isinstance(own, str) and own.strip():
+            return own.strip().lower()
+        args = getattr(value, "args", ())
+        if len(args) == 1 and isinstance(args[0], str):
+            return args[0].strip().lower()
+    if isinstance(value, str):
+        return value.strip().lower()
+    return ""
+
+
+def _pc16_text_marks_unsent(value: Any) -> bool:
+    return _pc16_explicit_pre_send_message(value) in _PC16_EXPLICIT_PRE_SEND_MESSAGES
+
+
+def _pc16_callback_has_native_usage(kwargs: Any, response_obj: Any) -> bool:
+    """Provider usage already visible to the unflagged row and PC16 normalizer."""
+
+    call = kwargs if isinstance(kwargs, dict) else {}
+    usage = _extract_usage_object(call, response_obj)
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        normalize_pc16_native_counts,
+    )
+
+    counts = normalize_pc16_native_counts(usage)
+    for key in ("input", "cached_read", "cache_write"):
+        part = counts.get(key)
+        count = part.get("count") if isinstance(part, dict) else None
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            return True
+    # Output-only usage is still provider usage. A caller unsent label must not drop it.
+    output_tokens = _extract_completion_tokens(usage)
+    return isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens > 0
+
+
+def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
+    """True when the call was not dispatched, so it must not be billed."""
+
+    metadata = _pc16_metadata_from_kwargs(kwargs)
+    namespace = metadata.get("codex_prompt_cache_v1")
+    attempts = namespace.get("attempts") if isinstance(namespace, dict) else None
+    # Rebound onto the identity module, so these helpers are imported here
+    # rather than as free names. Unsigned caller attempts are not an unsent signal.
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        server_sealed_attempts_are_unsent,
+        server_sealed_attempts_have_native_usage,
+    )
+
+    if server_sealed_attempts_are_unsent(attempts):
+        return True
+    # A sealed failed send already has provider usage. Do not unbill it.
+    if server_sealed_attempts_have_native_usage(attempts):
+        return False
+    candidates = [response_obj]
+    if isinstance(kwargs, dict):
+        candidates.append(kwargs.get("exception"))
+        candidates.append(kwargs.get("original_exception"))
+    flags = [_pc16_attempted_provider_flag(item) for item in candidates]
+    # Missing attempted_provider_call is not unsent. Only an explicit False.
+    if any(flag is False for flag in flags):
+        return True
+    # Caller dispatch_state does not unbill a provider payload that has usage.
+    # Any upstream error code on that payload counts. The stale preflight has no code.
+    response_has_usage = _pc16_callback_has_native_usage({}, response_obj)
+    exact_pre_send = any(_pc16_text_marks_unsent(item) for item in candidates)
+    upstream_code = _pc16_response_has_upstream_code(response_obj)
+    if response_has_usage and (any(flag is True for flag in flags) or not exact_pre_send or upstream_code):
+        return False
+    if metadata.get("dispatch_state") in _PC16_UNSENT_OUTCOMES:
+        return True
+    # Usage that exists only on the logging kwargs does not, so a no-usage preflight stays unsent.
+    if response_has_usage:
+        return False
+    # attempted_provider_call=True means the provider was called. A mention of
+    # pre_send_aborted in the error text does not undo that.
+    if any(_pc16_text_marks_unsent(item) for item in candidates) and not any(flag is True for flag in flags):
+        return True
+    # Caller terminal_outcome=unsent must not erase provider usage. A seal or
+    # the callback that already returned tokens stays billed.
+    if _pc16_callback_has_native_usage(kwargs, response_obj):
+        return False
+    for key in (
+        "terminal_outcome",
+        "pc16_terminal_outcome",
+        "dispatch_state",
+        "attempt_state",
+        "state",
+    ):
+        if metadata.get(key) in _PC16_UNSENT_OUTCOMES:
+            return True
+    return False
+
+
+def _pc16_metadata_without_usage(metadata: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in _PC16_USAGE_METADATA_KEYS
+    }
+
+
+def _pc16_kwargs_for_unsent_failure(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Copy the call without provider-usage or cost that a pre-send path invented."""
+
+    copied = dict(kwargs)
+    copied.pop("response_cost", None)
+    standard = kwargs.get("standard_logging_object")
+    if isinstance(standard, dict):
+        standard_copy = dict(standard)
+        standard_copy.pop("response_cost", None)
+        response = standard_copy.get("response")
+        if isinstance(response, dict):
+            standard_copy["response"] = {
+                key: value for key, value in response.items() if key != "usage"
+            }
+        output = standard_copy.get("output")
+        if isinstance(output, dict):
+            standard_copy["output"] = {
+                key: value for key, value in output.items() if key != "usage"
+            }
+        standard_metadata = standard_copy.get("metadata")
+        if isinstance(standard_metadata, dict):
+            standard_copy["metadata"] = _pc16_metadata_without_usage(standard_metadata)
+        copied["standard_logging_object"] = standard_copy
+    params = kwargs.get("litellm_params")
+    if isinstance(params, dict):
+        params_copy = dict(params)
+        metadata = params_copy.get("metadata")
+        if isinstance(metadata, dict):
+            params_copy["metadata"] = _pc16_metadata_without_usage(metadata)
+        copied["litellm_params"] = params_copy
+    return copied
+
+
+def _pc16_failure_generation_record(
+    kwargs: Any,
+    response_obj: Any,
+    start_time: Any,
+    end_time: Any,
+) -> dict[str, Any] | None:
+    """Build the real attempt row for a failure. Never replaces a sealed outcome."""
+    if not isinstance(kwargs, dict):
+        return None
+    metadata = _ensure_mutable_metadata(kwargs)
+    unsent = _pc16_failure_is_unsent(kwargs, response_obj)
+    if isinstance(metadata, dict):
+        # Zero-token classification keys off source_status, not the session id.
+        metadata["source_status"] = "failure"
+        if unsent:
+            # pre_send_aborted is not a PC16 terminal. Keep it unsent so the
+            # row cannot pick up a failed-but-billed outcome.
+            metadata["terminal_outcome"] = "unsent"
+            metadata["pc16_terminal_outcome"] = "unsent"
+        else:
+            explicit = metadata.get("terminal_outcome") or metadata.get("pc16_terminal_outcome")
+            if explicit not in _PC16_EXPLICIT_OUTCOMES:
+                metadata["pc16_terminal_outcome"] = _pc16_failure_outcome(kwargs, response_obj)
+    build_kwargs = kwargs
+    build_result = response_obj if response_obj is not None else kwargs.get("exception")
+    if unsent:
+        build_kwargs = _pc16_kwargs_for_unsent_failure(kwargs)
+        build_result = {}
+        # Outcome reads the server error message, not the stale usage payload.
+        if (
+            build_kwargs.get("exception") is None
+            and build_kwargs.get("original_exception") is None
+        ):
+            # The failure object may be response_obj only. Identity reads kwargs.
+            if _pc16_response_was_not_dispatched(response_obj):
+                build_kwargs["exception"] = response_obj
+            else:
+                message = _pc16_structured_error_message(response_obj)
+                if message and _pc16_text_marks_unsent(message):
+                    build_kwargs["exception"] = {"error": {"message": message}}
+    elif (
+        kwargs.get("exception") is None
+        and kwargs.get("original_exception") is None
+        and response_obj is not None
+    ):
+        kwargs["exception"] = response_obj
+    try:
+        return _build_session_history_record(
+            kwargs=build_kwargs,
+            result=build_result,
+            start_time=start_time,
+            end_time=end_time,
+        )
+    except RecursionError:
+        return None
+
+
 # --- _handle_session_history_failure_event ---
 def _handle_session_history_failure_event(
     kwargs: Any,
@@ -2895,6 +3506,29 @@ def _handle_session_history_failure_event(
             start_time,
             end_time,
         )
+        # An observation-only row skips session_history and would drop the
+        # dispatched attempt. A missing observation drops it outright.
+        # Keep the real attempt, including its failed or cancelled outcome.
+        if record is None or record.get("_skip_session_history") is True:
+            if isinstance(kwargs, dict):
+                failure_metadata = _ensure_mutable_metadata(kwargs)
+                if isinstance(failure_metadata, dict):
+                    failure_metadata["source_status"] = "failure"
+            generation = _pc16_failure_generation_record(
+                kwargs,
+                response_obj,
+                start_time,
+                end_time,
+            )
+            if generation is not None:
+                if isinstance(record, dict):
+                    for key in (
+                        "provider_error_observations",
+                        "rate_limit_observations",
+                    ):
+                        if record.get(key):
+                            generation[key] = record[key]
+                record = generation
         if record is None:
             return
         _enqueue_session_history_record(record)
@@ -2955,6 +3589,7 @@ def _install_record_functions() -> None:
     # Assign, do not setdefault: a process that imported identity before this
     # helper existed must still resolve the sanitizer after rebind.
     host_globals["GROK_PROMPT_CACHE_METADATA_KEY"] = GROK_PROMPT_CACHE_METADATA_KEY
+    host_globals["without_pc16_process_markers"] = without_pc16_process_markers
     host_globals["sanitize_grok_prompt_cache_namespace"] = sanitize_grok_prompt_cache_namespace
     host_globals["sanitized_grok_prompt_cache_metadata"] = sanitized_grok_prompt_cache_metadata
     host_globals["ADAPTER_PROMPT_CACHE_FAMILIES"] = ADAPTER_PROMPT_CACHE_FAMILIES
@@ -2962,6 +3597,13 @@ def _install_record_functions() -> None:
     host_globals["ADAPTER_PROMPT_CACHE_PRIOR_KEY"] = ADAPTER_PROMPT_CACHE_PRIOR_KEY
     host_globals["attach_adapter_cache_comparison"] = attach_adapter_cache_comparison
     host_globals["comparison_from_session_rows"] = comparison_from_session_rows
+    host_globals["attach_pc16_generation_evidence"] = attach_pc16_generation_evidence
+    # Rebound PC16 readback resolves this SQL through the identity host.
+    # Assign, do not setdefault: a process that imported identity before the
+    # constant existed must still see it after rebind.
+    host_globals["_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL"] = (
+        _AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL
+    )
     host_globals.setdefault(
         "_AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY",
         _AAWM_PARSED_CODEX_REVIEW_DECISIONS_KWARGS_KEY,
@@ -3017,8 +3659,36 @@ def _install_record_functions() -> None:
     # verbose_logger is imported on this module; ensure host can see the same
     # object if not already present (tests often patch host.verbose_logger).
     host_globals.setdefault("verbose_logger", verbose_logger)
+    # Assign, do not setdefault: the rebound record builder resolves these
+    # after install, including when identity was imported first.
+    host_globals["_muse_token_column"] = _muse_token_column
+    host_globals["_muse_billed_tokens"] = _muse_billed_tokens
+    host_globals["_muse_validated_counts"] = _muse_validated_counts
+    host_globals["_PC16_EXPLICIT_OUTCOMES"] = _PC16_EXPLICIT_OUTCOMES
+    host_globals["_PC16_UNSENT_OUTCOMES"] = _PC16_UNSENT_OUTCOMES
+    host_globals["_PC16_USAGE_METADATA_KEYS"] = _PC16_USAGE_METADATA_KEYS
+    host_globals["_PC16_EXPLICIT_PRE_SEND_MESSAGES"] = _PC16_EXPLICIT_PRE_SEND_MESSAGES
     mod_globals = sys.modules[__name__].__dict__
-    for name in ("_publish_alias_routing_quota_observations", *_RECORD_API_NAMES):
+    for name in (
+        "_publish_alias_routing_quota_observations",
+        "_pc16_failure_outcome",
+        "_pc16_metadata_from_kwargs",
+        "_pc16_status_text",
+        "_pc16_structured_error_message",
+        "_pc16_response_error_code",
+        "_pc16_response_has_upstream_code",
+        "_pc16_response_is_provider_503",
+        "_pc16_attempted_provider_flag",
+        "_pc16_response_was_not_dispatched",
+        "_pc16_explicit_pre_send_message",
+        "_pc16_text_marks_unsent",
+        "_pc16_callback_has_native_usage",
+        "_pc16_failure_is_unsent",
+        "_pc16_metadata_without_usage",
+        "_pc16_kwargs_for_unsent_failure",
+        "_pc16_failure_generation_record",
+        *_RECORD_API_NAMES,
+    ):
         original = mod_globals.get(name)
         if original is None:
             raise RuntimeError(f"session_history.record missing API definition: {name}")

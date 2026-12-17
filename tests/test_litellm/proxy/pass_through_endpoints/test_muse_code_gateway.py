@@ -2148,7 +2148,7 @@ async def test_codex_muse_alias_lazy_stream_records_usage_and_tool_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("managed_alias", [False, True])
-async def test_codex_muse_stream_without_usage_records_tool_fallback_once(
+async def test_codex_muse_stream_without_usage_records_one_completed_send(
     monkeypatch: pytest.MonkeyPatch,
     managed_alias: bool,
 ) -> None:
@@ -2235,7 +2235,10 @@ async def test_codex_muse_stream_without_usage_records_tool_fallback_once(
 
     assert len(recorded) == 1
     kwargs, result, start_time, end_time = recorded[0]
-    assert not isinstance(result, dict)
+    assert isinstance(result, dict)
+    assert "usage" not in result
+    assert result["id"] == "resp_fallback_pwd"
+    assert kwargs["litellm_call_id"] == "muse_code:response:resp_fallback_pwd"
     record = _build_session_history_record(
         kwargs=kwargs,
         result=result,

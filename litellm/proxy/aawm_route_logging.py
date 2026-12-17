@@ -5288,6 +5288,18 @@ def build_aawm_route_access_log_line(
     return line
 
 
+def _restamp_pc16_route_body(request: Request, provider_bound_body: Optional[dict[str, Any]]) -> None:
+    """The Muse parse is a new dict. Put the server token on the body it uses."""
+
+    if not isinstance(provider_bound_body, dict):
+        return
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        restamp_pc16_server_workload_body,
+    )
+
+    restamp_pc16_server_workload_body(request, provider_bound_body)
+
+
 def emit_aawm_route_access_log(
     *,
     request: Request,
@@ -5301,6 +5313,7 @@ def emit_aawm_route_access_log(
     scope = getattr(request, "scope", None)
     if isinstance(scope, dict):
         if scope.get(_AAWM_ROUTE_ACCESS_LOG_SCOPE_KEY):
+            _restamp_pc16_route_body(request, provider_bound_body)
             _register_aawm_route_access_log_replacement(request)
             return
         scope[_AAWM_ROUTE_ACCESS_LOG_SCOPE_KEY] = True
@@ -5313,6 +5326,7 @@ def emit_aawm_route_access_log(
         provider_bound_body=provider_bound_body,
         route_type=route_type,
     )
+    _restamp_pc16_route_body(request, provider_bound_body)
     rollup_context = attach_aawm_route_rollup_context(
         request=request,
         target=target,

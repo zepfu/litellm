@@ -107,6 +107,7 @@ from litellm.proxy._types import (
     PassThroughGenericEndpoint,
     ProxyException,
     UserAPIKeyAuth,
+    aawm_check_api_key_rewrote_credential,
     hash_token,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -7181,6 +7182,41 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         return user_api_key_dict.api_key
 
     @staticmethod
+    def _prompt_cache_auth_unverified(request: Request) -> bool:
+        state = getattr(request, "state", None)
+        return getattr(state, "aawm_prompt_cache_auth_unverified", False) is True
+
+    @staticmethod
+    def _verified_passthrough_principal(
+        request: Request,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> Optional[dict]:
+        """Hash ``check_api_key`` produced for an ``sk-`` key or a JWT.
+
+        A 64-hex shape is not that provenance. The unverified pass-through
+        flag omits the projection even when the bearer hashes. Callback
+        kwargs keep this projection instead of the auth object.
+        ``_authenticated_principal`` reads ``token`` here and ignores metadata.
+        """
+
+        if HttpPassThroughEndpointHelpers._prompt_cache_auth_unverified(request):
+            return None
+        if not aawm_check_api_key_rewrote_credential(user_api_key_dict):
+            return None
+        token = getattr(user_api_key_dict, "token", None)
+        if not isinstance(token, str) or token == "":
+            return None
+        if token.startswith("sk-") or token.lower().startswith("bearer "):
+            return None
+        if token.startswith("hashed-jwt-"):
+            digest = token[len("hashed-jwt-") :]
+        else:
+            digest = token
+        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return None
+        return {"token": token}
+
+    @staticmethod
     def get_response_headers(
         headers: httpx.Headers,
         litellm_call_id: Optional[str] = None,
@@ -7347,6 +7383,19 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         return response
 
     @staticmethod
+    def _note_pc16_provider_send(logging_obj: Any, prepared_request: Any) -> None:
+        """Stamp bounded send evidence. Never changes the logging envelope."""
+
+        try:
+            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                note_pc16_provider_send,
+            )
+
+            note_pc16_provider_send(logging_obj, prepared_request)
+        except Exception:  # noqa: BLE001 - send evidence must not break the provider call
+            return
+
+    @staticmethod
     async def non_streaming_http_request_handler(  # noqa: PLR0915
         request: Request,
         async_client: httpx.AsyncClient,
@@ -7361,6 +7410,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         send_request_fn: Optional[
             Callable[[httpx.Request, bool], Awaitable[httpx.Response]]
         ] = None,
+        logging_obj: Any = None,
     ) -> httpx.Response:
         """
         Handle non-streaming HTTP requests
@@ -7388,10 +7438,16 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             if validate_request_fn is not None:
                 validate_request_fn(req)
             if send_request_fn is not None:
+                HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                    logging_obj, req
+                )
                 return await send_request_fn(req, send_stream)
             send_kwargs: dict[str, Any] = {"stream": send_stream}
             if follow_redirects is not None:
                 send_kwargs["follow_redirects"] = follow_redirects
+            HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                logging_obj, req
+            )
             return await wait_for(
                 "upstream_response", async_client.send(req, **send_kwargs)
             )
@@ -7620,39 +7676,64 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _metadata.pop("aawm_openai_final_send_binding", None)
         if resolved_end_user_id:
             _metadata["user_api_key_end_user_id"] = resolved_end_user_id
+        # Caller metadata is merged above and must not replace the principal
+        # this process already authenticated. A copied hash is not that token.
+        _metadata["user_api_key_hash"] = safe_user_api_key_hash
+        _metadata["user_api_key"] = safe_user_api_key_hash
+        # Callbacks and durable history receive the hash, not the auth object.
+        # A caller-supplied copy must not put the key, token, or user record back.
+        _metadata.pop("user_api_key_dict", None)
+        _metadata.pop("token", None)
+        _metadata.pop("api_key", None)
+        if not isinstance(_metadata.get("user"), str):
+            _metadata.pop("user", None)
+        litellm_params_in_body.pop("user_api_key_dict", None)
+        principal = HttpPassThroughEndpointHelpers._verified_passthrough_principal(
+            request,
+            user_api_key_dict,
+        )
 
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
             metadata=_metadata,
         )
 
-        kwargs = {
-            "litellm_params": {
-                **litellm_params_in_body,  # type: ignore
-                "metadata": _metadata,
-                "proxy_server_request": {
-                    "url": str(request.url),
-                    "method": request.method,
-                    "body": (
-                        compiled_provider_body
-                        if compiled_provider_body is not None
-                        else (
-                            _shallow_copy_request_dict(working_body)
-                            if has_transport_body
-                            else None
-                        )
-                    ),
-                    "headers": request_headers,
-                },
+        litellm_params = {
+            **litellm_params_in_body,  # type: ignore
+            "metadata": _metadata,
+            "proxy_server_request": {
+                "url": str(request.url),
+                "method": request.method,
+                "body": (
+                    compiled_provider_body
+                    if compiled_provider_body is not None
+                    else (
+                        _shallow_copy_request_dict(working_body)
+                        if has_transport_body
+                        else None
+                    )
+                ),
+                "headers": request_headers,
             },
+        }
+        litellm_params.pop("user_api_key_dict", None)
+        kwargs = {
+            "litellm_params": litellm_params,
             "call_type": "pass_through_endpoint",
             "litellm_call_id": litellm_call_id,
             "passthrough_logging_payload": passthrough_logging_payload,
         }
+        if principal is not None:
+            kwargs["user_api_key_dict"] = principal
 
         logging_obj.model_call_details[
             "passthrough_logging_payload"
         ] = passthrough_logging_payload
+        from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+            place_pc16_reduced_server_context,
+        )
+
+        place_pc16_reduced_server_context(kwargs["litellm_params"], request)
 
         return kwargs
 
@@ -11572,6 +11653,9 @@ async def pass_through_request(  # noqa: PLR0915
                         reservation=reservation,
                         prepared_request=prepared_request,
                     )
+                    HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                        logging_obj, prepared_request
+                    )
                     try:
                         response = await wait_for(
                             "upstream_response",
@@ -11676,6 +11760,9 @@ async def pass_through_request(  # noqa: PLR0915
                     route_family=(
                         expected_target_family or egress_credential_family
                     ),
+                )
+                HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                    logging_obj, prepared_request
                 )
                 response = await wait_for(
                     "upstream_response",
@@ -11881,6 +11968,9 @@ async def pass_through_request(  # noqa: PLR0915
                     if send_request_fn is not None:
                         if validate_prepared_request_fn is not None:
                             validate_prepared_request_fn(req)
+                        HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                            logging_obj, req
+                        )
                         response = await send_request_fn(req, stream)
                     else:
                         if validate_prepared_request_fn is not None:
@@ -11888,6 +11978,9 @@ async def pass_through_request(  # noqa: PLR0915
                         send_kwargs: dict[str, Any] = {"stream": stream}
                         if managed_xai_oauth_egress or openai_bound_egress:
                             send_kwargs["follow_redirects"] = False
+                        HttpPassThroughEndpointHelpers._note_pc16_provider_send(
+                            logging_obj, req
+                        )
                         response = await wait_for(
                             "upstream_response", async_client.send(req, **send_kwargs)
                         )
@@ -12446,6 +12539,7 @@ async def pass_through_request(  # noqa: PLR0915
                         ),
                         validate_request_fn=validate_prepared_request_fn,
                         send_request_fn=send_request_fn,
+                        logging_obj=logging_obj,
                     )
                 )
                 raw_response = response

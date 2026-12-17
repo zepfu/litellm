@@ -198,6 +198,15 @@ async def responses_api(
 
     data = await _read_request_body(request=request)
     data = _drop_codex_unsupported_hosted_tools_if_configured(data)
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        note_pc16_codex_responses_ingress,
+    )
+
+    note_pc16_codex_responses_ingress(
+        data,
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+    )
 
     polling_plan = _maybe_start_responses_polling(
         data=data,

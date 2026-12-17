@@ -38,7 +38,11 @@ async def make_call(
         client = litellm.module_level_aclient
 
     response = await client.post(
-        api_base, headers=headers, data=data, stream=not fake_stream
+        api_base,
+        headers=headers,
+        data=data,
+        stream=not fake_stream,
+        logging_obj=logging_obj,
     )
 
     if streaming_decoder is not None:
@@ -79,7 +83,12 @@ def make_sync_call(
         client = litellm.module_level_client  # Create a new client if none provided
 
     response = client.post(
-        api_base, headers=headers, data=data, stream=not fake_stream, timeout=timeout
+        api_base,
+        headers=headers,
+        data=data,
+        stream=not fake_stream,
+        timeout=timeout,
+        logging_obj=logging_obj,
     )
 
     if response.status_code != 200:
@@ -185,7 +194,11 @@ class OpenAILikeChatHandler(OpenAILikeBase):
 
         try:
             response = await client.post(
-                api_base, headers=headers, data=json.dumps(data), timeout=timeout
+                api_base,
+                headers=headers,
+                data=json.dumps(data),
+                timeout=timeout,
+                logging_obj=logging_obj,
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -370,7 +383,10 @@ class OpenAILikeChatHandler(OpenAILikeBase):
                     client = HTTPHandler(timeout=timeout)  # type: ignore
                 try:
                     response = client.post(
-                        url=api_base, headers=headers, data=json.dumps(data)
+                        url=api_base,
+                        headers=headers,
+                        data=json.dumps(data),
+                        logging_obj=logging_obj,
                     )
                     response.raise_for_status()
 

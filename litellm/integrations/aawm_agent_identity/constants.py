@@ -195,6 +195,7 @@ _AAWM_SESSION_HISTORY_METADATA_KEYS = (
     "nvidia_reasoning_effort",
     "usage_cache_read_input_tokens",
     "usage_cache_creation_input_tokens",
+    "pc16_cache_evidence_v1",
     "usage_provider_cache_attempted",
     "usage_provider_cache_status",
     "usage_provider_cache_miss",

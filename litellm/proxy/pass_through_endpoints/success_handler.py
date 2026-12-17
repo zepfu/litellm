@@ -7,6 +7,9 @@ import httpx
 import litellm
 
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+    _PC16_SEND_TOKEN,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.redact_messages import (
     redact_message_input_output_from_custom_logger,
@@ -699,6 +702,56 @@ class PassThroughEndpointLogging:
             ):
                 current_kwargs["response_cost"] = existing.get("response_cost")
 
+    @staticmethod
+    def _bind_pc16_provider_send_receipt(
+        logging_obj: Any,
+        current_kwargs: dict,
+    ) -> None:
+        """Copy the prepared-send receipt onto the kwargs callbacks persist.
+
+        Non-stream pass-through callbacks do not receive ``model_call_details``.
+        Streaming success callbacks do, and the receipt is already there.
+        Copy only that receipt. Do not copy message bodies or replace
+        ``complete_input_dict``. A bind failure must not disrupt generation.
+        """
+        try:
+            details = getattr(logging_obj, "model_call_details", None)
+            if not isinstance(details, dict):
+                return
+            source = details.get("additional_args")
+            if not isinstance(source, dict):
+                return
+            receipt = source.get("pc16_provider_send")
+            if not isinstance(receipt, dict):
+                return
+            if (
+                receipt.get("_token") is not _PC16_SEND_TOKEN
+                or receipt.get("upstream_sent") is not True
+            ):
+                return
+            target = current_kwargs.get("additional_args")
+            if target is None:
+                target = {}
+                current_kwargs["additional_args"] = target
+            if not isinstance(target, dict):
+                return
+            existing = target.get("pc16_provider_send")
+            if (
+                isinstance(existing, dict)
+                and existing.get("_token") is _PC16_SEND_TOKEN
+            ):
+                return
+            # Shallow copy keeps the server token object. Do not copy
+            # ``complete_input_dict`` or any other additional arg.
+            target["pc16_provider_send"] = {
+                key: value for key, value in receipt.items()
+            }
+        except Exception as exc:
+            verbose_proxy_logger.warning(
+                "Pass-through prepared-send receipt bind failed: %s",
+                type(exc).__name__,
+            )
+
     # Keep the guarded callback dispatch sequence together.
     async def _handle_logging(  # noqa: PLR0915
         self,
@@ -802,6 +855,7 @@ class PassThroughEndpointLogging:
         for callback in sync_callbacks:
             log_success_event = getattr(callback, "log_success_event", None)
             if callable(log_success_event):
+                self._bind_pc16_provider_send_receipt(logging_obj, current_kwargs)
                 thread_pool_executor.submit(
                     log_success_event,
                     current_kwargs,
@@ -850,6 +904,10 @@ class PassThroughEndpointLogging:
                 )
                 if callable(async_log_success_event):
                     try:
+                        self._bind_pc16_provider_send_receipt(
+                            logging_obj,
+                            current_kwargs,
+                        )
                         await async_log_success_event(
                             current_kwargs,
                             current_result,

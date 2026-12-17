@@ -670,6 +670,23 @@ def validate_codex_prompt_cache_v1_for_write(value: Any, *, call_id: str) -> dic
     }
 
 
+def _namespace_without_process_token(namespace: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Drop the in-process seal token. It is not a durable attempt field."""
+
+    attempts = namespace.get("attempts")
+    if not isinstance(attempts, Mapping):
+        return namespace
+    if not any(isinstance(entry, dict) and "_pc16_attempt_token" in entry for entry in attempts.values()):
+        return namespace
+    cleaned: dict[str, Any] = {}
+    for key, entry in attempts.items():
+        if isinstance(entry, dict) and "_pc16_attempt_token" in entry:
+            cleaned[key] = {field: value for field, value in entry.items() if field != "_pc16_attempt_token"}
+        else:
+            cleaned[key] = entry
+    return {**namespace, "attempts": cleaned}
+
+
 def sanitized_codex_prompt_cache_metadata(record: dict[str, Any]) -> Any:
     """Return record metadata with a malformed D1 namespace removed.
 
@@ -678,6 +695,8 @@ def sanitized_codex_prompt_cache_metadata(record: dict[str, Any]) -> Any:
     original mapping, and a malformed one returns a copy that differs only by
     the removed key. The attempt's ``litellm_call_id`` must match the owning
     row's ``litellm_call_id``, which is why the whole record is taken.
+    The process-local seal token is removed before validation so it is not
+    stored and does not reject the namespace.
     """
     metadata = record.get("metadata")
     if not isinstance(metadata, Mapping):
@@ -689,11 +708,16 @@ def sanitized_codex_prompt_cache_metadata(record: dict[str, Any]) -> Any:
     if not isinstance(call_id, str):
         # A row without a string call id cannot own a sealed attempt.
         return {k: v for k, v in metadata.items() if k != CODEX_PROMPT_CACHE_METADATA_KEY}
+    checked: Any = namespace
+    if isinstance(namespace, Mapping):
+        checked = _namespace_without_process_token(namespace)
     try:
-        validate_codex_prompt_cache_v1_for_write(namespace, call_id=call_id)
+        validate_codex_prompt_cache_v1_for_write(checked, call_id=call_id)
     except CodexPromptCacheWriteError:
         return {k: v for k, v in metadata.items() if k != CODEX_PROMPT_CACHE_METADATA_KEY}
-    return metadata
+    if checked is namespace:
+        return metadata
+    return {**metadata, CODEX_PROMPT_CACHE_METADATA_KEY: checked}
 
 
 def extract_codex_prompt_cache_receipts(

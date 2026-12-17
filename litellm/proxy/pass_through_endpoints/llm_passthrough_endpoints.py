@@ -105,6 +105,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 )
 from litellm.proxy.pass_through_endpoints.common_utils import get_litellm_virtual_key
 from litellm.proxy.pass_through_endpoints.muse_code_gateway import (
+    _direct_muse_responses_principal,
     maybe_proxy_muse_code_responses,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -6796,7 +6797,24 @@ async def openai_proxy_route(  # noqa: PLR0915
     if request.method == "POST":
         request_body = await get_request_body(request)
         if _is_openai_responses_endpoint(endpoint):
-            muse_passthrough = await maybe_proxy_muse_code_responses(request)
+            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                note_pc16_codex_responses_ingress,
+            )
+
+            # Establish the workload before Muse returns. The return keeps
+            # this decision; it does not choose a different route.
+            note_pc16_codex_responses_ingress(
+                request_body,
+                request=request,
+                user_api_key_dict=user_api_key_dict,
+            )
+            muse_passthrough = await maybe_proxy_muse_code_responses(
+                request,
+                principal=_direct_muse_responses_principal(
+                    user_api_key_dict,
+                    request,
+                ),
+            )
             if muse_passthrough is not None:
                 return muse_passthrough
         is_oa_xai_request = _is_oa_xai_request_body(request_body)
@@ -6820,6 +6838,17 @@ async def openai_proxy_route(  # noqa: PLR0915
         is_codex_auto_agent_alias_request = (
             resolved_codex_auto_agent_alias is not None
         )
+        if _is_openai_responses_endpoint(endpoint):
+            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                note_pc16_codex_responses_ingress,
+            )
+
+            note_pc16_codex_responses_ingress(
+                request_body,
+                request=request,
+                user_api_key_dict=user_api_key_dict,
+                resolved_alias=resolved_codex_auto_agent_alias,
+            )
 
     base_target_url = _get_openai_passthrough_target_base(
         request=request,
@@ -6866,6 +6895,7 @@ async def openai_proxy_route(  # noqa: PLR0915
     forward_headers = False
     extra_headers: Optional[dict[str, str]] = None
     direct_codex_selection_state: Optional[dict[str, Any]] = None
+    metadata_body: dict[str, Any] = request_body
     if is_oa_xai_request:
         base_target_url = os.getenv("LITELLM_XAI_OAUTH_API_BASE") or XAI_API_BASE
     elif is_grok_native_oauth_request:
@@ -6883,11 +6913,13 @@ async def openai_proxy_route(  # noqa: PLR0915
             (
                 selected_auth,
                 direct_codex_selection_state,
-                _metadata_body,
+                bound_metadata_body,
             ) = await _aawm_codex_oauth.select_and_bind_direct_codex_oauth_inventory(
                 request,
                 request_body=request_body,
             )
+            if isinstance(bound_metadata_body, dict):
+                metadata_body = bound_metadata_body
         except HTTPException as exc:
             terminal_response = _codex_responses_terminal_response(
                 request=request,
@@ -6920,9 +6952,21 @@ async def openai_proxy_route(  # noqa: PLR0915
                     direct_codex_selection_state is not None
                     and direct_codex_selection_state.get("ordinary_quota_applicable") is False
                 ):
+                    # Quota exemption forwards the header. It is not a child label.
                     subagent = request.headers.get("x-openai-subagent")
                     if subagent is not None and extra_headers is not None:
                         extra_headers["x-openai-subagent"] = subagent
+                if direct_codex_selection_state is not None:
+                    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                        note_pc16_codex_responses_ingress,
+                    )
+
+                    note_pc16_codex_responses_ingress(
+                        metadata_body,
+                        request=request,
+                        user_api_key_dict=user_api_key_dict,
+                        server_established=True,
+                    )
                 _aawm_dev_fault_plan.note_direct_openai_managed_attempt(
                     request,
                     request_body,
