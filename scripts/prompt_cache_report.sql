@@ -125,6 +125,10 @@ window_rows AS MATERIALIZED (
       AND sh.start_time <= b.until_ts
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
 ),
+window_span AS MATERIALIZED (
+    SELECT window_rows.session_id, window_rows.start_time
+    FROM window_rows
+),
 null_start_count AS (
     SELECT COUNT(*) AS gap_count
     FROM public.session_history AS sh
@@ -190,9 +194,9 @@ lookbehind_rows AS MATERIALIZED (
       AND sh.start_time <= b.since_ts
       AND (
           sh.session_id IN (
-              SELECT DISTINCT window_rows.session_id
-              FROM window_rows
-              WHERE window_rows.session_id IS NOT NULL
+              SELECT DISTINCT window_span.session_id
+              FROM window_span
+              WHERE window_span.session_id IS NOT NULL
           )
           OR EXISTS (
               SELECT 1
@@ -233,18 +237,32 @@ lookbehind_rows AS MATERIALIZED (
       )
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
 ),
+lookbehind_span AS MATERIALIZED (
+    SELECT lookbehind_rows.session_id, lookbehind_rows.start_time
+    FROM lookbehind_rows
+),
+session_stats AS MATERIALIZED (
+    SELECT
+        spans.session_id,
+        MIN(spans.start_time) AS first_start
+    FROM (
+        SELECT window_span.session_id, window_span.start_time
+        FROM window_span
+        WHERE window_span.session_id IS NOT NULL
+        UNION ALL
+        SELECT lookbehind_span.session_id, lookbehind_span.start_time
+        FROM lookbehind_span
+        WHERE lookbehind_span.session_id IS NOT NULL
+    ) AS spans
+    GROUP BY spans.session_id
+),
 session_floor AS (
     SELECT
         seeds.session_id,
         COALESCE(older.has_older, FALSE) AS has_older
     FROM (
-        SELECT DISTINCT window_rows.session_id
-        FROM window_rows
-        WHERE window_rows.session_id IS NOT NULL
-        UNION
-        SELECT DISTINCT lookbehind_rows.session_id
-        FROM lookbehind_rows
-        WHERE lookbehind_rows.session_id IS NOT NULL
+        SELECT session_stats.session_id
+        FROM session_stats
     ) AS seeds
     CROSS JOIN bounds AS b
     LEFT JOIN LATERAL (
@@ -263,11 +281,9 @@ combined AS NOT MATERIALIZED (
     SELECT * FROM lookbehind_rows
 ),
 scanned_floor AS (
-    SELECT combined.session_id, MIN(combined.start_time) AS first_start
-    FROM combined
-    WHERE combined.session_id IS NOT NULL
-      AND combined.start_time IS NOT NULL
-    GROUP BY combined.session_id
+    SELECT session_stats.session_id, session_stats.first_start
+    FROM session_stats
+    WHERE session_stats.first_start IS NOT NULL
 ),
 evidence_root AS (
     SELECT
@@ -2107,7 +2123,7 @@ SELECT jsonb_build_object(
             )
         ),
         'scanned_in_window',
-            COALESCE((SELECT COUNT(*) FROM window_rows), 0)
+            COALESCE((SELECT COUNT(*) FROM window_span), 0)
             + COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0),
         'counted_sends', COALESCE((SELECT coverage_stats.counted_sends FROM coverage_stats), 0),
         'predecessor_context_rows', COALESCE((
