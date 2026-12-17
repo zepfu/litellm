@@ -587,14 +587,19 @@ longer than 31 days, a lookbehind outside 0 to 31 days, and a blank explicit
 filter such as `session_id`. Those requests match no rows and set
 `coverage.completeness` to `gapped`. Missing required bounds do the same.
 
-The verified Thoth command carries no credentials:
+The verified interactive command carries no credentials. With no
+`--statement-timeout-seconds`, the 1 hour and 24 hour windows stay at 15
+seconds:
 
 ```bash
 ./.venv/bin/python scripts/query_prompt_cache.py --since <UTC> --until <UTC> --environment litellm-alpha --format json --via-docker aawm-dev-postgresql
 ```
 
-Add `--workload ordinary --phase warm --limit 200` for the 1 hour and
-preceding 24 hour Thoth filter. Those windows keep the 15 second default.
+The scheduled Thoth observer does not use that default.
+`prompt_cache_query_window` from THOTH-142 `9bb36bdc` passes
+`--statement-timeout-seconds 45` on both the current 1 hour window and the
+preceding 24 hour window, together with `--workload ordinary --phase warm
+--limit 200` and without `--details`.
 
 `--via-docker` runs that container as the current user and refuses every
 database except `aawm_tristore`. In-cluster hostnames do not resolve on this
