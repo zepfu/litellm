@@ -22,6 +22,7 @@ from litellm.proxy._types import (
 )
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     place_pc16_reduced_server_context,
+    stamp_pc16_server_validation_marker,
 )
 from litellm.proxy.aawm_route_logging import (
     _set_aawm_route_host_attribution_request_state,
@@ -411,6 +412,8 @@ class LiteLLMProxyRequestSetup:
         """
         forwarded_headers = {}
         for header, value in headers.items():
+            if header.lower() == "x-aawm-cache-validation":
+                continue
             if header.lower().startswith("x-") and not header.lower().startswith(
                 "x-stainless"
             ):  # causes openai sdk to fail
@@ -968,6 +971,24 @@ async def add_litellm_data_to_request(  # noqa: PLR0915
     ##########################################################
     # Track arrival time for queue time metric
     arrival_time = time.time()
+    # Stamp before the logging copy so a forged marker is not the trust source.
+    # A responses ingress stamp with no header here stays set.
+    _pc16_request_headers = getattr(request, "headers", None)
+    _pc16_metadata_seen: set[int] = set()
+    for _pc16_metadata in (
+        data.get("metadata") if isinstance(data.get("metadata"), dict) else None,
+        data.get("litellm_metadata")
+        if isinstance(data.get("litellm_metadata"), dict)
+        else None,
+        data,
+    ):
+        if isinstance(_pc16_metadata, dict) and id(_pc16_metadata) not in _pc16_metadata_seen:
+            _pc16_metadata_seen.add(id(_pc16_metadata))
+            stamp_pc16_server_validation_marker(
+                _pc16_metadata,
+                _pc16_request_headers,
+                request=request,
+            )
     data["proxy_server_request"] = {
         "url": str(request.url),
         "method": request.method,

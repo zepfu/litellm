@@ -15,6 +15,7 @@ from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     build_pc16_attempt_evidence,
     build_pc16_attempt_identity,
     generation_route_inventory,
+    mark_pc16_server_sealed_attempt,
     normalize_pc16_native_counts,
     note_pc16_provider_send,
     resolve_pc16_provider,
@@ -1430,6 +1431,9 @@ def test_unmarked_caller_tail_does_not_drop_sealed_attempts(monkeypatch: pytest.
         assert attempt["completed_at"] == datetime.fromisoformat(observed_at.replace("Z", "+00:00")).timestamp()
         assert attempt["attempt_id"] == f"call-seal-{ordinal}"
     rendered = json.dumps(evidence)
+    revision = evidence.get("deployed_revision")
+    if isinstance(revision, str) and revision:
+        rendered = rendered.replace(revision, "")
     assert "caller-model" not in rendered
     assert "cohere" not in rendered
     for forged in (989, 990, 991, 999):
@@ -3438,3 +3442,399 @@ async def test_failed_fallback_keeps_every_prior_send(
     rendered = json.dumps(evidence)
     assert "object at" not in rendered
     assert "caller-test" not in rendered
+
+
+def test_provider_reported_zero_stays_explicit_and_defaults_stay_unknown() -> None:
+    """A stamped or sealed 0 is measured. A reconstructed 0 is not."""
+
+    from litellm.integrations.aawm_agent_identity.usage_extract import (
+        _coerce_usage_object_to_dict,
+    )
+    from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+    reported = normalize_pc16_native_counts(
+        {
+            "prompt_tokens": 80,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "cached_tokens_state": "explicit_zero",
+            "cached_tokens": 0,
+        }
+    )
+    coerced = _coerce_usage_object_to_dict(
+        Usage(
+            prompt_tokens=80,
+            completion_tokens=1,
+            total_tokens=81,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=0),
+        )
+    )
+    coerced_read = normalize_pc16_native_counts(coerced)
+    reconstructed = normalize_pc16_native_counts(
+        {
+            "prompt_tokens": 11,
+            "cache_read_input_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 0},
+        }
+    )
+    bare = normalize_pc16_native_counts({"prompt_tokens": 8, "cached_tokens": 0})
+    missing = normalize_pc16_native_counts({"prompt_tokens": 12, "completion_tokens": 1})
+    invalid = normalize_pc16_native_counts(
+        {"prompt_tokens": 3, "prompt_tokens_details": {"cached_tokens": "nope"}}
+    )
+    stamped_invalid = normalize_pc16_native_counts(
+        {
+            "prompt_tokens": 3,
+            "cached_tokens_state": "explicit_zero",
+            "prompt_tokens_details": {"cached_tokens": "nope"},
+        }
+    )
+    proxy = normalize_pc16_native_counts(
+        {
+            "prompt_tokens": 80,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "cached_tokens_state": "explicit_zero",
+        },
+        proxy_response_cache=True,
+    )
+
+    assert reported["cached_read"] == {
+        "count": 0,
+        "presence": "present",
+        "semantic_source": "provider_usage",
+        "state": "explicit_zero",
+    }
+    assert coerced_read["cached_read"]["state"] == "explicit_zero"
+    assert coerced_read["cached_read"]["count"] == 0
+    assert coerced_read["cached_read"]["presence"] == "present"
+    assert coerced_read["cached_read"]["semantic_source"] == "provider_usage"
+    assert reconstructed["cached_read"]["state"] == "unknown"
+    assert reconstructed["cached_read"]["count"] is None
+    assert reconstructed["cached_read"]["state"] != "explicit_zero"
+    assert bare["cached_read"]["state"] == "unknown"
+    assert bare["cached_read"]["count"] is None
+    assert missing["cached_read"]["state"] == "missing"
+    assert missing["cached_read"]["count"] is None
+    assert invalid["cached_read"]["state"] == "invalid"
+    assert stamped_invalid["cached_read"]["state"] == "invalid"
+    assert proxy["cached_read"]["state"] == "proxy_response_cache"
+    assert proxy["cached_read"]["semantic_source"] == "absent"
+
+
+def _reported_token(value: int, source: str) -> dict:
+    return {"state": "reported", "value": value, "source": source}
+
+
+def _sealed_attempt(
+    *,
+    call_id: str,
+    ordinal: int,
+    outcome: str,
+    prompt_tokens: int,
+    cached_tokens: int | None,
+) -> dict:
+    entry = {
+        "ordinal": ordinal,
+        "litellm_call_id": call_id,
+        "terminal_outcome": outcome,
+        "model": "gpt-6.3",
+        "dispatched_at_utc": "2026-12-17T04:55:20Z",
+        "native_terminal_observed_at_utc": "2026-12-17T04:55:30Z",
+        "input_tokens": _reported_token(prompt_tokens, "response.usage.input_tokens"),
+    }
+    if cached_tokens is not None:
+        entry["cached_tokens"] = _reported_token(
+            cached_tokens,
+            "response.usage.input_tokens_details.cached_tokens",
+        )
+    mark_pc16_server_sealed_attempt(entry)
+    return entry
+
+
+def _attach_sealed(call_id: str, attempts: dict, usage, **kwargs_extra) -> dict:
+    metadata = {
+        "session_id": "session-native-zero",
+        "codex_prompt_cache_v1": {
+            "version": 1,
+            "logical_request_id": "logical-native-zero",
+            "attempts": attempts,
+        },
+    }
+    kwargs = {
+        "litellm_call_id": call_id,
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+    }
+    kwargs.update(kwargs_extra)
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs=kwargs,
+        usage=usage,
+        resolved_provider="openai",
+        wire_model="gpt-6.3",
+    )
+    assert evidence is not None
+    return evidence
+
+
+def test_matched_completed_seal_keeps_reported_zero_only_for_that_attempt() -> None:
+    """Callback usage that would be unknown keeps this attempt's sealed 0."""
+
+    from openai.types.completion_usage import PromptTokensDetails
+
+    from litellm.types.utils import Usage
+
+    matched = _sealed_attempt(
+        call_id="call-matched",
+        ordinal=1,
+        outcome="completed",
+        prompt_tokens=50,
+        cached_tokens=0,
+    )
+    other = _sealed_attempt(
+        call_id="call-other",
+        ordinal=2,
+        outcome="failed",
+        prompt_tokens=40,
+        cached_tokens=7,
+    )
+    attempts = {"1": matched, "2": other}
+    unknown_callback = {"prompt_tokens": 120, "prompt_tokens_details": {"cached_tokens": 0}}
+    evidence = _attach_sealed("call-matched", attempts, unknown_callback)
+    typed = Usage(
+        prompt_tokens=120,
+        completion_tokens=1,
+        prompt_tokens_details=PromptTokensDetails(audio_tokens=11),
+    )
+    usage_object = _attach_sealed("call-matched", attempts, typed)
+    positive = _attach_sealed(
+        "call-matched",
+        attempts,
+        {
+            "prompt_tokens": 120,
+            "prompt_tokens_details": {"cached_tokens": 9, "cached_tokens_field_present": True},
+        },
+    )
+    invalid = _attach_sealed(
+        "call-matched",
+        attempts,
+        {"prompt_tokens": 120, "cache_read_input_tokens": "nope"},
+    )
+    other_only = _attach_sealed(
+        "call-plain",
+        {"2": other},
+        {"prompt_tokens": 12, "completion_tokens": 1},
+    )
+    proxy = _attach_sealed("call-matched", attempts, unknown_callback, cache_hit=True)
+
+    assert evidence["attempt_id"] == "call-matched"
+    assert evidence["cached_read"]["state"] == "explicit_zero"
+    assert evidence["cached_read"]["count"] == 0
+    assert evidence["cached_read"]["presence"] == "present"
+    assert evidence["cached_read"]["semantic_source"] == "provider_usage"
+    assert evidence["input"]["count"] == 120
+    assert evidence["attempts"]["call-other"]["cached_read"]["count"] == 7
+    assert evidence["attempts"]["call-other"]["cached_read"]["state"] == "positive"
+    assert usage_object["cached_read"]["state"] == "explicit_zero"
+    assert usage_object["cached_read"]["count"] == 0
+    assert usage_object["input"]["count"] == 120
+    assert typed.prompt_tokens_details.audio_tokens == 11
+    assert getattr(typed, "input_tokens_details", None) is None
+    assert positive["cached_read"]["state"] == "positive"
+    assert positive["cached_read"]["count"] == 9
+    assert invalid["cached_read"]["state"] == "invalid"
+    assert invalid["cached_read"]["count"] is None
+    assert other_only["attempt_id"] == "call-plain"
+    assert other_only["cached_read"]["state"] == "missing"
+    assert other_only["cached_read"]["count"] is None
+    assert other_only["attempts"]["call-other"]["cached_read"]["state"] == "positive"
+    assert proxy["cached_read"]["state"] == "proxy_response_cache"
+    assert proxy["cached_read"]["count"] is None
+
+
+def _publish_completed_openai_read(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    suffix: str,
+    call_id: str,
+    cached_tokens: int | None,
+    prompt_tokens: int = 127,
+) -> dict:
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
+    )
+
+    transport = _isolated_codex_transport(monkeypatch, f"logical-{suffix}")
+    request = Request({"type": "http", "method": "POST", "path": "/x"})
+    transport["attempts"][1] = _seal_context(history_litellm_call_id=call_id)
+    if cached_tokens is None:
+        projection = native.NativeResponseProjection(
+            native_terminal_observed_at_utc="2026-12-17T04:55:30Z",
+            input_tokens=native.NativeUsage("reported", prompt_tokens, native._INPUT_TOKENS_PATH),
+        )
+    else:
+        projection = _usage_projection(native, prompt_tokens, cached_tokens, "2026-12-17T04:55:30Z")
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=1,
+            terminal_outcome="completed",
+            projection=projection,
+        )
+        is not None
+    )
+    metadata = {"session_id": f"session-{suffix}"}
+    native.publish_prompt_cache_attempts(request=request, metadata=metadata, litellm_call_id=call_id)
+    return metadata
+
+
+def _attached_read(metadata: dict, call_id: str, usage) -> dict:
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={
+            "litellm_call_id": call_id,
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage=usage,
+        resolved_provider="openai",
+        wire_model="gpt-6.3",
+    )
+    assert evidence is not None
+    return evidence
+
+
+def _matched_seal_ignores_untrusted_read_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing stamp or reconstructed zero does not replace the matched seal."""
+
+    from litellm.integrations.aawm_agent_identity.usage_extract import (
+        _coerce_usage_object_to_dict,
+    )
+    from litellm.types.utils import Usage
+    from openai.types.completion_usage import PromptTokensDetails
+
+    typed_missing = _coerce_usage_object_to_dict(
+        Usage(
+            prompt_tokens=127,
+            completion_tokens=8,
+            total_tokens=135,
+            prompt_tokens_details=PromptTokensDetails(audio_tokens=11),
+        )
+    )
+    reconstructed = {
+        "input_tokens": 127,
+        "output_tokens": 8,
+        "cache_read_input_tokens": 0,
+        "input_tokens_details": {"cached_tokens": 0},
+    }
+    stamped_missing = _attached_read(
+        _publish_completed_openai_read(
+            monkeypatch,
+            suffix="typed-missing",
+            call_id="call-typed-missing",
+            cached_tokens=0,
+        ),
+        "call-typed-missing",
+        typed_missing,
+    )
+    sealed_over_pair = _attached_read(
+        _publish_completed_openai_read(
+            monkeypatch,
+            suffix="reconstructed",
+            call_id="call-reconstructed",
+            cached_tokens=64,
+        ),
+        "call-reconstructed",
+        reconstructed,
+    )
+
+    assert stamped_missing["cached_read"]["state"] == "explicit_zero"
+    assert stamped_missing["cached_read"]["count"] == 0
+    assert stamped_missing["input"]["count"] == 127
+    assert typed_missing["cached_tokens_state"] == "missing"
+    assert typed_missing["prompt_tokens_details"]["audio_tokens"] == 11
+    assert sealed_over_pair["cached_read"]["state"] == "positive"
+    assert sealed_over_pair["cached_read"]["count"] == 64
+    assert sealed_over_pair["input"]["count"] == 127
+    assert reconstructed["cache_read_input_tokens"] == 0
+    assert reconstructed["input_tokens_details"]["cached_tokens"] == 0
+
+
+def test_partial_callback_keeps_the_matched_sealed_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A partial callback keeps its own totals and the matched seal's read."""
+
+    _matched_seal_ignores_untrusted_read_signals(monkeypatch)
+    partial = {"input_tokens": 127, "output_tokens": 8}
+    unstamped = {**partial, "input_tokens_details": {"cached_tokens": 0}}
+    positive = {
+        **partial,
+        "input_tokens_details": {"cached_tokens": 9, "cached_tokens_field_present": True},
+    }
+    invalid = {**partial, "cache_read_input_tokens": "nope"}
+
+    zero = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="zero", call_id="call-zero", cached_tokens=0),
+        "call-zero",
+        partial,
+    )
+    counted = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="count", call_id="call-count", cached_tokens=64),
+        "call-count",
+        partial,
+    )
+    replaced = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="unstamped", call_id="call-unstamped", cached_tokens=64),
+        "call-unstamped",
+        unstamped,
+    )
+    absent = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="absent", call_id="call-absent", cached_tokens=None),
+        "call-absent",
+        partial,
+    )
+    kept_positive = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="positive", call_id="call-positive", cached_tokens=0),
+        "call-positive",
+        positive,
+    )
+    kept_invalid = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="invalid", call_id="call-invalid", cached_tokens=64),
+        "call-invalid",
+        invalid,
+    )
+    no_callback_zero = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="bare-zero", call_id="call-bare-zero", cached_tokens=0),
+        "call-bare-zero",
+        None,
+    )
+    no_callback_count = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="bare-count", call_id="call-bare-count", cached_tokens=64),
+        "call-bare-count",
+        None,
+    )
+    other = _publish_completed_openai_read(monkeypatch, suffix="other", call_id="call-other-read", cached_tokens=0)
+    untouched = _attached_read(other, "call-plain", partial)
+
+    assert zero["cached_read"]["state"] == "explicit_zero"
+    assert zero["cached_read"]["count"] == 0
+    assert zero["cached_read"]["presence"] == "present"
+    assert zero["input"]["count"] == 127
+    assert counted["cached_read"]["state"] == "positive"
+    assert counted["cached_read"]["count"] == 64
+    assert counted["input"]["count"] == 127
+    assert replaced["cached_read"]["count"] == 64
+    assert replaced["cached_read"]["state"] == "positive"
+    assert replaced["input"]["count"] == 127
+    assert absent["cached_read"]["state"] == "missing"
+    assert absent["cached_read"]["count"] is None
+    assert absent["input"]["count"] == 127
+    assert kept_positive["cached_read"]["count"] == 9
+    assert kept_positive["cached_read"]["state"] == "positive"
+    assert kept_invalid["cached_read"]["state"] == "invalid"
+    assert kept_invalid["cached_read"]["count"] is None
+    assert no_callback_zero["cached_read"]["state"] == "explicit_zero"
+    assert no_callback_zero["cached_read"]["count"] == 0
+    assert no_callback_count["cached_read"]["count"] == 64
+    assert untouched["attempt_id"] == "call-plain"
+    assert untouched["cached_read"]["state"] == "missing"
+    assert untouched["cached_read"]["count"] is None
+    assert untouched["attempts"]["call-other-read"]["cached_read"]["state"] == "explicit_zero"

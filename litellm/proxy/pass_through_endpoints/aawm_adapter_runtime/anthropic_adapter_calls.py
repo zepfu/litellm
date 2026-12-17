@@ -1606,16 +1606,26 @@ async def _perform_anthropic_completion_adapter_messages_call(  # noqa: PLR0915
     upstream_stream = stream_flag if stream_override is None else bool(stream_override)
     requested_model = prepared_request_body.get("model")
     model_name = model_for_upstream or (requested_model if isinstance(requested_model, str) else adapter_model)
+    raw_litellm_metadata = prepared_request_body.get("litellm_metadata")
+    stamp_litellm_metadata = (
+        raw_litellm_metadata if isinstance(raw_litellm_metadata, dict) else {}
+    )
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_candidate_calls import (
+        _completion_adapter_proxy_server_request,
+    )
+
     handler_extra_kwargs: dict[str, Any] = {
         "custom_llm_provider": custom_llm_provider or config.custom_llm_provider,
         "api_key": api_key,
         "api_base": api_base,
-        "litellm_metadata": prepared_request_body.get("litellm_metadata") or {},
-        "proxy_server_request": {
-            "headers": dict(request.headers),
-            "body": prepared_request_body,
-            "_request": request,
-        },
+        "litellm_metadata": raw_litellm_metadata or {},
+        "proxy_server_request": _completion_adapter_proxy_server_request(
+            request=request,
+            body=prepared_request_body,
+            litellm_metadata=stamp_litellm_metadata,
+            headers=getattr(request, "headers", None),
+            extra={"_request": request},
+        ),
     }
     if timeout is not None:
         handler_extra_kwargs["timeout"] = timeout
@@ -1917,3 +1927,11 @@ def install(host_globals: dict[str, Any]) -> None:
         ("_watermark_endpoint_from_path", _watermark_endpoint_from_path),
     ):
         host_globals.setdefault(_name, _value)
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_candidate_calls import (
+        _completion_adapter_proxy_server_request,
+    )
+
+    host_globals.setdefault(
+        "_completion_adapter_proxy_server_request",
+        _completion_adapter_proxy_server_request,
+    )
