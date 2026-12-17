@@ -588,8 +588,8 @@ filter such as `session_id`. Those requests match no rows and set
 `coverage.completeness` to `gapped`. Missing required bounds do the same.
 
 The verified interactive command carries no credentials. With no
-`--statement-timeout-seconds`, the 1 hour and 24 hour windows stay at 15
-seconds:
+`--statement-timeout-seconds`, the interactive 15-second default applies
+to the 1-hour window and the 24-hour window.
 
 ```bash
 ./.venv/bin/python scripts/query_prompt_cache.py --since <UTC> --until <UTC> --environment litellm-alpha --format json --via-docker aawm-dev-postgresql
@@ -597,8 +597,8 @@ seconds:
 
 The scheduled Thoth observer does not use that default.
 `prompt_cache_query_window` from THOTH-142 `9bb36bdc` passes
-`--statement-timeout-seconds 45` on both the current 1 hour window and the
-preceding 24 hour window, together with `--workload ordinary --phase warm
+`--statement-timeout-seconds 45` on both the current 1-hour window and the
+preceding 24-hour window, together with `--workload ordinary --phase warm
 --limit 200` and without `--details`.
 
 `--via-docker` runs that container as the current user and refuses every
