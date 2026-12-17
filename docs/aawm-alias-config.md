@@ -418,6 +418,11 @@ upstream catalog; its configured presence does not establish availability.
 
 ## Candidate failure fall-through
 
+If a Redis `GET` for the session owner times out, the router repeats that
+read once. It validates the returned owner as usual. If the read still
+fails, the request fails closed. This retry never repeats an ownership
+write or a provider request.
+
 When a Codex cooldown lookup finds no record, the router caches that result
 to avoid repeated reads. Healthy requests for the same candidate may proceed
 concurrently within the configured limits. An expired cooldown, a pending
