@@ -207,6 +207,7 @@ else:
 
 _ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
 _ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
+_ROUTER_FALLBACK_DEPTH_KEY = "_aawm_router_fallback_depth"
 _ROUTER_RETRY_METADATA_SKIP = frozenset(
     {"previous_models", _ROUTER_INVOCATION_RETRIES_KEY}
 )
@@ -224,19 +225,33 @@ def _router_call_metadata(kwargs: dict) -> dict:
     return metadata
 
 
-def _begin_router_invocation_retries(metadata: dict) -> None:
+def _coerce_fallback_depth(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _begin_router_invocation_retries(metadata: dict, *, fallback_depth: int = 0) -> None:
     """Replace a caller retry list and secret with this invocation's own.
 
     The secret is JSON-safe so a callback deepcopy still matches. object() does not.
     Only a secret minted here is accepted as this invocation's retry history.
+    A fallback continuation keeps that minted list. A caller list does not.
     """
 
     from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
         mint_router_invocation_secret,
+        router_invocation_secret_was_minted,
     )
 
+    secret = metadata.get(_ROUTER_INVOCATION_SECRET_KEY)
+    retries = metadata.get(_ROUTER_INVOCATION_RETRIES_KEY)
+    if fallback_depth > 0 and router_invocation_secret_was_minted(secret) and isinstance(retries, list):
+        metadata[_ROUTER_FALLBACK_DEPTH_KEY] = fallback_depth
+        return
     metadata[_ROUTER_INVOCATION_SECRET_KEY] = mint_router_invocation_secret()
     metadata[_ROUTER_INVOCATION_RETRIES_KEY] = []
+    metadata.pop(_ROUTER_FALLBACK_DEPTH_KEY, None)
 
 
 class RoutingArgs(enum.Enum):
@@ -5540,7 +5555,10 @@ class Router:
         )
         ## ADD RETRY TRACKING TO METADATA - used for spend logs retry tracking
         _metadata["attempted_retries"] = 0
-        _begin_router_invocation_retries(_metadata)
+        _begin_router_invocation_retries(
+            _metadata,
+            fallback_depth=_coerce_fallback_depth(kwargs.get("fallback_depth")),
+        )
         _metadata[
             "max_retries"
         ] = num_retries  # Updated after overrides in exception handler
@@ -5615,6 +5633,9 @@ class Router:
             if num_retries > 0:
                 kwargs = self.log_retry(kwargs=kwargs, e=original_exception)
             else:
+                # Fallback runs on this same kwargs dict. Put back what this function popped.
+                kwargs["original_function"] = original_function
+                kwargs["num_retries"] = num_retries
                 raise
 
             verbose_router_logger.debug(

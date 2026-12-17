@@ -794,6 +794,7 @@ def _int_or_none(value: Any) -> int | None:
 # Same strings as litellm.router. Importing the router here would cycle.
 _ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
 _ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
+_ROUTER_FALLBACK_DEPTH_KEY = "_aawm_router_fallback_depth"
 _ROUTER_INVOCATION_MAC_KEY = secrets.token_bytes(32)
 _EXPLICIT_UNSENT_STATES = frozenset(
     {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"}
@@ -875,6 +876,18 @@ def _router_attempted_retries(metadata: Mapping[str, Any], kwargs: Mapping[str, 
     return len(_router_previous_entries(metadata, kwargs))
 
 
+def _router_fallback_depth(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]) -> int:
+    """Depth this router wrote while continuing a minted invocation. A caller value is not one."""
+
+    if _router_invocation_secret(metadata, kwargs) is None:
+        return 0
+    for source in _retry_metadata_sources(metadata, kwargs):
+        depth = source.get(_ROUTER_FALLBACK_DEPTH_KEY)
+        if isinstance(depth, int) and not isinstance(depth, bool) and depth > 0:
+            return depth
+    return 0
+
+
 def _dispatch_and_ordinal(
     metadata: Mapping[str, Any],
     standard: Mapping[str, Any],
@@ -889,7 +902,9 @@ def _dispatch_and_ordinal(
     retries = _router_attempted_retries(metadata, kwargs)
     if retries is None:
         retries = _int_or_none(standard.get("attempted_retries"))
-    fallback = (
+    # fallback_model_group on caller metadata is not a fallback. The router
+    # depth is. standard_logging still carries an explicit fallback fact.
+    fallback = _router_fallback_depth(metadata, kwargs) > 0 or (
         standard.get("is_fallback") is True
         or standard.get("fallback") is True
         or standard.get("failover") is True
@@ -906,7 +921,7 @@ def _dispatch_and_ordinal(
         kind = "retry"
     else:
         kind = "primary"
-    if kind == "retry":
+    if kind == "retry" or (kind == "fallback" and retries):
         return kind, (retries or 1) + 1
     return kind, 1
 
@@ -3094,21 +3109,10 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
             if capped:
                 continue
             ordinal = index
-        nested_meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
-        litellm_nested = item.get("litellm_metadata") if isinstance(item.get("litellm_metadata"), Mapping) else {}
-        # is_fallback on the copied caller metadata is not a router fallback.
-        # fallback_model_group is the value this router writes when it falls back.
-        fallback = bool(
-            item.get("fallback_model_group")
-            or nested_meta.get("fallback_model_group")
-            or litellm_nested.get("fallback_model_group")
-        )
         call_id = _previous_call_id(item)
         native_usage = _provider_shaped_usage(item)
-        kind = "fallback" if fallback else "retry"
-        # The first failed send is the primary even when the provider returned no usage.
-        if not fallback and ordinal == 1:
-            kind = "primary"
+        # Caller is_fallback and fallback_model_group do not reclassify a send.
+        kind = "primary" if ordinal == 1 else "retry"
         outcome = (
             "cancelled"
             if _cancelled_dispatch(item.get("exception_type")) or _cancelled_dispatch(item.get("exception_string"))
@@ -3284,6 +3288,9 @@ def _retarget_same_call_retry(
             return _with_sealed_target(identity, matched, logical)
     prior_failures = _same_call_specs(specs, current_call, frozenset({"failed", "cancelled"}))
     if identity.get("terminal_outcome") == "completed" and prior_failures:
+        # The router already classified this send as the fallback. Do not rename it to a retry.
+        if identity.get("dispatch_kind") == "fallback":
+            return identity
         return _mint_retry_ordinal(identity, specs, logical)
     return identity
 

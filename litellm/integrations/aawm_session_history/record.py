@@ -3073,6 +3073,24 @@ def _pc16_structured_error_message(value: Any) -> str:
     return message if isinstance(message, str) else ""
 
 
+def _pc16_response_error_code(value: Any) -> Any:
+    """error.code on a response dict. Metadata and exception text are not a code."""
+
+    if not isinstance(value, dict):
+        return None
+    error = value.get("error")
+    if not isinstance(error, dict):
+        return None
+    return error.get("code")
+
+
+def _pc16_response_is_provider_503(value: Any) -> bool:
+    """True when this response object is an HTTP 503, not an ingress label."""
+
+    code = _pc16_response_error_code(value)
+    return code == 503 or code == "503"
+
+
 _PC16_EXPLICIT_PRE_SEND_MESSAGES = frozenset({"pre_send_aborted", "pre-send aborted"})
 
 
@@ -3163,10 +3181,11 @@ def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
     if any(flag is False for flag in flags):
         return True
     # Caller dispatch_state does not unbill a provider payload that has usage.
-    # The exact pre_send body is the stale preflight, and that one stays unsent.
+    # A 503 that carries usage is that payload. The stale preflight has no 503.
     response_has_usage = _pc16_callback_has_native_usage({}, response_obj)
     exact_pre_send = any(_pc16_text_marks_unsent(item) for item in candidates)
-    if response_has_usage and (any(flag is True for flag in flags) or not exact_pre_send):
+    provider_503 = _pc16_response_is_provider_503(response_obj)
+    if response_has_usage and (any(flag is True for flag in flags) or not exact_pre_send or provider_503):
         return False
     if metadata.get("dispatch_state") in _PC16_UNSENT_OUTCOMES:
         return True
@@ -3471,6 +3490,8 @@ def _install_record_functions() -> None:
         "_pc16_metadata_from_kwargs",
         "_pc16_status_text",
         "_pc16_structured_error_message",
+        "_pc16_response_error_code",
+        "_pc16_response_is_provider_503",
         "_pc16_attempted_provider_flag",
         "_pc16_response_was_not_dispatched",
         "_pc16_explicit_pre_send_message",
