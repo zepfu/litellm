@@ -364,6 +364,31 @@ def _rebound_passthrough_host(**overrides: Any) -> Iterator[None]:
         sys.setprofile(previous)
 
 
+def _stock_fork_history_report(variant: str) -> dict:
+    """Build one earlier sibling report fixture for the stock-fork cases."""
+    report_kind = "NEW_TASK" if variant == "extra_new_task" else "FINAL_ANSWER"
+    report_task = "/root/other" if variant in {
+        "extra_new_task",
+        "unrelated_report",
+    } else "/root"
+    report_author = (
+        "/root/previous/nested" if variant == "malformed_report" else "/root/previous"
+    )
+    report_text = (
+        f"Message Type: {report_kind}\nTask name: {report_task}\n"
+        f"Sender: {report_author}\nPayload:\nThe first count is 13."
+    )
+    if variant == "unknown_report":
+        report_text = "NOTE from /root/previous: The first count is 13."
+    return {
+        "type": "agent_message",
+        "id": "report_previous",
+        "recipient": report_task,
+        "author": report_author,
+        "content": [{"type": "input_text", "text": report_text}],
+    }
+
+
 @pytest.fixture(autouse=True)
 def _configure_selection():
     """Configure selection runtime with fresh stubs before each test."""
@@ -947,16 +972,25 @@ class TestCodexSelectorFirstChoice:
         assert result["candidate"]["provider"] == "openai"
         assert result["candidate"]["model"] == "gpt-4o"
 
+
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "variant",
         (
             "portable",
+            "plain_final_answer",
+            "normalized_message",
             "opaque_history",
             "mismatched_output",
             "owner_conflict",
             "exec_output_extra_part_key",
             "js_output_extra_part_key",
+            "unknown_report",
+            "extra_new_task",
+            "unrelated_report",
+            "malformed_report",
+            "post_spawn_report",
         ),
     )
     async def test_stock_fork_uses_initial_routing_only_for_portable_history(
@@ -1033,7 +1067,45 @@ class TestCodexSelectorFirstChoice:
                 },
             ],
         }
-        if variant == "opaque_history":
+        if variant == "normalized_message":
+            message_frame = (
+                '{"cfg047":1,"encoding":"text","text":"The first count is 13."}'
+            )
+            body["input"].insert(
+                0,
+                {
+                    "type": "agent_message",
+                    "id": "report_message",
+                    "recipient": "/root",
+                    "author": "/root/previous",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": (
+                                "Message Type: MESSAGE\nTask name: /root\n"
+                                "Sender: /root/previous\nPayload:\n"
+                            ),
+                        },
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": message_frame,
+                        },
+                    ],
+                },
+            )
+            body["input"].insert(1, _stock_fork_history_report("plain_final_answer"))
+        elif variant in {
+            "plain_final_answer",
+            "unknown_report",
+            "extra_new_task",
+            "unrelated_report",
+            "malformed_report",
+            "post_spawn_report",
+        }:
+            report = _stock_fork_history_report(variant)
+            insert_at = -1 if variant == "post_spawn_report" else 0
+            body["input"].insert(insert_at, report)
+        elif variant == "opaque_history":
             body["input"].insert(
                 0, {"type": "item_reference", "id": "rs_opaque"}
             )
@@ -1103,7 +1175,27 @@ class TestCodexSelectorFirstChoice:
             )
         effective_body = normalize_codex_collaboration_dispatch_body(body)
 
-        if variant == "portable":
+        if variant in {"portable", "plain_final_answer", "normalized_message"}:
+            if variant == "plain_final_answer":
+                report = next(
+                    item for item in effective_body["input"]
+                    if item.get("id") == "report_previous"
+                )
+                assert report["content"][0]["text"].endswith("The first count is 13.")
+            elif variant == "normalized_message":
+                message = next(
+                    item for item in effective_body["input"]
+                    if item.get("id") == "report_message"
+                )
+                final_answer = next(
+                    item for item in effective_body["input"]
+                    if item.get("id") == "report_previous"
+                )
+                assert message["content"][0]["text"].endswith("The first count is 13.")
+                assert len(message["content"]) == 1
+                assert final_answer["content"][0]["text"].endswith(
+                    "The first count is 13."
+                )
             result = await selection._select_codex_auto_agent_candidate(
                 request=request, request_body=effective_body
             )

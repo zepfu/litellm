@@ -1390,6 +1390,59 @@ def _is_stock_fork_spawn_output(
     )
 
 
+def _is_stock_fork_history_report(
+    item: Mapping[str, Any],
+    *,
+    recipient: str,
+) -> bool:
+    """Match one earlier sibling report addressed to the terminal sender.
+
+    A plain ``FINAL_ANSWER`` keeps its original text. A normalized
+    ``MESSAGE`` already contains its decoded text, so this does not parse
+    that payload again. The sender must be another child of the recipient.
+    """
+    content = item.get("content")
+    if (
+        item.get("recipient") != recipient
+        or set(item) != {"type", "id", "author", "recipient", "content"}
+        or not isinstance(content, list)
+        or len(content) != 1
+        or not isinstance(content[0], dict)
+        or content[0].get("type") != "input_text"
+        or set(content[0]) != {"type", "text"}
+        or not isinstance(content[0].get("text"), str)
+        or not content[0]["text"]
+    ):
+        return False
+    text = content[0]["text"]
+    if _is_opaque_representation(text):
+        return False
+    envelope = _parse_collaboration_envelope(text)
+    if envelope is None:
+        return False
+    kind, task, sender, offset = envelope
+    payload = text[offset:]
+    if not payload or _is_opaque_representation(payload):
+        return False
+    if not (
+        sender.startswith(f"{recipient}/")
+        and sender != f"{recipient}/"
+        and "/" not in sender[len(recipient) + 1 :]
+    ):
+        return False
+    try:
+        _validate_envelope_identity(item, task_name=task, sender=sender)
+    except CodexCollaborationDispatchError:
+        return False
+    if kind == "FINAL_ANSWER":
+        return not isinstance(item, _NormalizedCodexAgentMessage)
+    return (
+        kind == "MESSAGE"
+        and isinstance(item, _NormalizedCodexAgentMessage)
+        and not _FRAME_PREFIX_PATTERN.match(payload)
+    )
+
+
 def portable_stock_fork_context(
     body: dict[str, Any],
 ) -> PortableStockForkContext | None:
@@ -1412,9 +1465,10 @@ def portable_stock_fork_context(
         return None
     plain_items: list[dict[str, Any]] = []
     control_items: list[dict[str, Any]] = []
-    assignments: list[dict[str, Any]] = []
+    assignments: list[tuple[int, dict[str, Any]]] = []
     opaque_reasoning_indexes: list[int] = []
     goal_output_indexes: list[int] = []
+    last_spawn_index: int | None = None
     for item_index, item in enumerate(items):
         if not isinstance(item, dict):
             return None
@@ -1473,6 +1527,11 @@ def portable_stock_fork_context(
             # Tool exchanges are validated structurally by pairing below and
             # stay out of the classification view, whose state detectors treat
             # any call id as continuation state.
+            if (
+                item.get("type") == "function_call"
+                and item.get("name") == "spawn_agent"
+            ):
+                last_spawn_index = item_index
             control_items.append(item)
         elif item_type == "reasoning" and isinstance(
             item.get("encrypted_content"), str
@@ -1490,7 +1549,7 @@ def portable_stock_fork_context(
                 return None
             opaque_reasoning_indexes.append(item_index)
         elif item_type == "agent_message":
-            assignments.append(item)
+            assignments.append((item_index, item))
         else:
             return None
 
@@ -1498,17 +1557,20 @@ def portable_stock_fork_context(
     if (
         control_pairs is None
         or not control_pairs
-        or len(assignments) != 1
-        or items[-1] is not assignments[0]
+        or not assignments
+        or items[-1] is not assignments[-1][1]
     ):
         return None
     spawn, output = control_pairs[-1]
-    assignment = assignments[0]
+    history_reports = assignments[:-1]
+    assignment = assignments[-1][1]
     if (
         not _is_stock_fork_spawn_call(spawn)
         or not _is_stock_fork_spawn_output(output, spawn)
         or not isinstance(assignment, _NormalizedCodexAgentMessage)
         or set(assignment) != {"type", "id", "author", "recipient", "content"}
+        or last_spawn_index is None
+        or items[last_spawn_index] is not spawn
     ):
         return None
 
@@ -1532,6 +1594,12 @@ def portable_stock_fork_context(
             return None
         kind, task, sender, offset = envelope
         _validate_envelope_identity(assignment, task_name=task, sender=sender)
+        if any(
+            report_index > last_spawn_index
+            or not _is_stock_fork_history_report(report, recipient=sender)
+            for report_index, report in history_reports
+        ):
+            return None
         if (
             kind != "NEW_TASK"
             or "/" in args["task_name"]
