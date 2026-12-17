@@ -1086,6 +1086,32 @@ def _build_session_history_metadata(
 
     return history_metadata
 
+def _muse_token_column(provider: Any, value: int) -> int | None:
+    """A negative Muse counter is not a stored count. Other values stay."""
+
+    if (
+        provider == "muse_code"
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and value < 0
+    ):
+        return None
+    return value
+
+
+def _muse_billed_tokens(provider: Any, value: int) -> int:
+    """Drop a negative Muse counter from cost. Do not bill it as zero usage."""
+
+    if (
+        provider == "muse_code"
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and value < 0
+    ):
+        return 0
+    return value
+
+
 # --- _build_session_history_record ---
 def _build_session_history_record(  # noqa: PLR0915
     kwargs: Dict[str, Any],
@@ -1425,6 +1451,16 @@ def _build_session_history_record(  # noqa: PLR0915
             if isinstance(tag, str) and tag and tag not in request_tags:
                 request_tags.append(tag)
 
+    billed_prompt_tokens = _muse_billed_tokens(resolved_provider, prompt_tokens)
+    billed_completion_tokens = _muse_billed_tokens(resolved_provider, completion_tokens)
+    billed_cache_read_tokens = _muse_billed_tokens(
+        resolved_provider,
+        cache_read_input_tokens,
+    )
+    billed_cache_creation_tokens = _muse_billed_tokens(
+        resolved_provider,
+        cache_creation_input_tokens,
+    )
     response_cost_usd = None
     provider_reported_cost = False
     openrouter_known_free = False
@@ -1472,7 +1508,7 @@ def _build_session_history_record(  # noqa: PLR0915
                 or (response_cost_usd == 0 and not provider_reported_cost)
             )
             and not openrouter_known_free
-            and prompt_tokens > 0
+            and billed_prompt_tokens > 0
             and resolved_model != "unknown"
             and not usage_dict.get("token_count_response")
         ):
@@ -1488,17 +1524,20 @@ def _build_session_history_record(  # noqa: PLR0915
                         "input_tokens",
                         "output_tokens",
                     }.issubset(usage_obj.keys())
+                    and billed_prompt_tokens == prompt_tokens
+                    and billed_completion_tokens == completion_tokens
+                    and billed_cache_read_tokens == cache_read_input_tokens
                 ):
                     usage_for_cost = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
                         dict(usage_obj)
                     )
                 prompt_cost, completion_cost = litellm.cost_per_token(
                     model=resolved_model,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
+                    prompt_tokens=billed_prompt_tokens,
+                    completion_tokens=billed_completion_tokens,
                     custom_llm_provider=kwargs.get("custom_llm_provider"),
-                    cache_creation_input_tokens=cache_creation_input_tokens,
-                    cache_read_input_tokens=cache_read_input_tokens,
+                    cache_creation_input_tokens=billed_cache_creation_tokens,
+                    cache_read_input_tokens=billed_cache_read_tokens,
                     usage_object=usage_for_cost,
                     call_type="responses",
                 )
@@ -1507,9 +1546,13 @@ def _build_session_history_record(  # noqa: PLR0915
                 response_cost_usd = _calculate_response_cost_from_bundled_model_cost_map(
                     model=resolved_model,
                     custom_llm_provider=kwargs.get("custom_llm_provider"),
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    usage_obj=usage_obj,
+                    prompt_tokens=billed_prompt_tokens,
+                    completion_tokens=billed_completion_tokens,
+                    usage_obj=(
+                        usage_obj
+                        if billed_cache_read_tokens == cache_read_input_tokens
+                        else None
+                    ),
                 )
                 verbose_logger.debug(
                     "AawmAgentIdentity: failed to backfill response cost for model=%s: %s",
@@ -1521,9 +1564,13 @@ def _build_session_history_record(  # noqa: PLR0915
                 bundled_response_cost = _calculate_response_cost_from_bundled_model_cost_map(
                     model=resolved_model,
                     custom_llm_provider=kwargs.get("custom_llm_provider"),
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    usage_obj=usage_obj,
+                    prompt_tokens=billed_prompt_tokens,
+                    completion_tokens=billed_completion_tokens,
+                    usage_obj=(
+                        usage_obj
+                        if billed_cache_read_tokens == cache_read_input_tokens
+                        else None
+                    ),
                 )
                 if bundled_response_cost is not None:
                     response_cost_usd = bundled_response_cost
@@ -1674,11 +1721,17 @@ def _build_session_history_record(  # noqa: PLR0915
         "call_type": kwargs.get("call_type") or standard_logging_object.get("call_type"),
         "start_time": _normalize_datetime(start_time),
         "end_time": _normalize_datetime(end_time),
-        "input_tokens": prompt_tokens,
-        "output_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "cache_read_input_tokens": cache_read_input_tokens,
-        "cache_creation_input_tokens": cache_creation_input_tokens,
+        "input_tokens": _muse_token_column(resolved_provider, prompt_tokens),
+        "output_tokens": _muse_token_column(resolved_provider, completion_tokens),
+        "total_tokens": _muse_token_column(resolved_provider, total_tokens),
+        "cache_read_input_tokens": _muse_token_column(
+            resolved_provider,
+            cache_read_input_tokens,
+        ),
+        "cache_creation_input_tokens": _muse_token_column(
+            resolved_provider,
+            cache_creation_input_tokens,
+        ),
         "reasoning_tokens_reported": reported_reasoning_tokens,
         "reasoning_tokens_estimated": estimated_reasoning_tokens,
         "reasoning_tokens_source": reasoning_tokens_source,
@@ -3421,6 +3474,10 @@ def _install_record_functions() -> None:
     # verbose_logger is imported on this module; ensure host can see the same
     # object if not already present (tests often patch host.verbose_logger).
     host_globals.setdefault("verbose_logger", verbose_logger)
+    # Assign, do not setdefault: the rebound record builder resolves these
+    # after install, including when identity was imported first.
+    host_globals["_muse_token_column"] = _muse_token_column
+    host_globals["_muse_billed_tokens"] = _muse_billed_tokens
     host_globals["_PC16_EXPLICIT_OUTCOMES"] = _PC16_EXPLICIT_OUTCOMES
     host_globals["_PC16_UNSENT_OUTCOMES"] = _PC16_UNSENT_OUTCOMES
     host_globals["_PC16_USAGE_METADATA_KEYS"] = _PC16_USAGE_METADATA_KEYS

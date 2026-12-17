@@ -2288,6 +2288,7 @@ def _assert_invalid_input(record: dict[str, Any]) -> None:
     assert part["state"] == "invalid"
     assert part["presence"] == "invalid"
     assert part["count"] is None
+    assert record["input_tokens"] is None
     cached = evidence["cached_read"]
     assert cached["state"] != "explicit_zero"
     assert cached["count"] is None
@@ -2297,11 +2298,52 @@ def _assert_invalid_input(record: dict[str, Any]) -> None:
     assert record["output_tokens"] == 29
 
 
+def _unusable_usage(shape: str) -> dict[str, Any]:
+    if shape == "empty":
+        return {}
+    if shape == "negative_cache":
+        usage = _zero_usage()
+        usage["input_tokens_details"] = {"cached_tokens": -8}
+        return usage
+    if shape == "negative_output":
+        return {**_zero_usage(), "output_tokens": -3}
+    return {**_zero_usage(), "input_tokens": -7}
+
+
+def _assert_unusable_shape(record: dict[str, Any], shape: str) -> None:
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    if shape == "empty":
+        _assert_missing_usage(record)
+        return
+    if shape == "negative_cache":
+        cached = evidence["cached_read"]
+        assert cached["state"] == "invalid"
+        assert cached["presence"] == "invalid"
+        assert cached["count"] is None
+        assert record["cache_read_input_tokens"] is None
+        assert record["input_tokens"] == 21976
+        assert record["output_tokens"] == 29
+        assert evidence["input"]["count"] == 21976
+        assert record["response_cost_usd"] == pytest.approx(21976 * 1e-7 + 29 * 2e-7)
+        assert record["provider_cache_miss"] is False
+        return
+    if shape == "negative_output":
+        assert record["output_tokens"] is None
+        assert record["input_tokens"] == 21976
+        assert evidence["input"]["count"] == 21976
+        assert evidence["cached_read"]["count"] is None
+        assert evidence["cached_read"]["state"] != "explicit_zero"
+        assert record["provider_cache_miss"] is False
+        assert record["response_cost_usd"] == pytest.approx(21976 * 1e-7)
+        return
+    _assert_invalid_input(record)
+
+
 _UNUSABLE_USAGE_CASES = [
     (as_json, prior_failure, shape)
     for as_json in (True, False)
     for prior_failure in (False, True)
-    for shape in ("empty", "negative")
+    for shape in ("empty", "negative", "negative_cache", "negative_output")
 ]
 
 
@@ -2315,7 +2357,7 @@ def test_unusable_usage_keeps_the_adapted_tool_send(
 ) -> None:
     """Unusable counters stay on the completed tool send and out of its ids."""
 
-    usage: dict[str, Any] = {} if shape == "empty" else {**_zero_usage(), "input_tokens": -7}
+    usage = _unusable_usage(shape)
     response_id = "resp_unusable_usage"
     raw = (
         _json_completed(usage, tools=True, response_id=response_id)
@@ -2355,10 +2397,7 @@ def test_unusable_usage_keeps_the_adapted_tool_send(
     assert len(completed["tool_activity"]) == 1
     evidence = completed["metadata"]["pc16_cache_evidence_v1"]
     assert evidence["terminal_outcome"] == "completed"
-    if shape == "empty":
-        _assert_missing_usage(completed)
-    else:
-        _assert_invalid_input(completed)
+    _assert_unusable_shape(completed, shape)
     if prior_failure:
         _assert_one_logical_call(records, [1, 2])
         assert evidence["dispatch_kind"] == "retry"
