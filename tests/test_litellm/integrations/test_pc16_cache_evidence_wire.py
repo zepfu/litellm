@@ -1169,7 +1169,11 @@ async def test_muse_return_keeps_the_established_workload(
     muse_request = _http_request(
         "/openai_passthrough/v1/responses",
         body,
-        {**route["headers"], "authorization": "Bearer inbound"},
+        {
+            **route["headers"],
+            "authorization": "Bearer inbound",
+            "session_id": "pc16-muse-session",
+        },
     )
     await route["routes"].openai_proxy_route(
         "v1/responses",
@@ -1179,28 +1183,153 @@ async def test_muse_return_keeps_the_established_workload(
     )
     provider_body = captured["body"]
     assert isinstance(provider_body, dict)
-    callback_metadata: dict = {}
-    held = attach_pc16_generation_evidence(
-        metadata=callback_metadata,
-        kwargs={
-            "litellm_params": {
-                "metadata": callback_metadata,
-                "proxy_server_request": {"body": provider_body, "headers": {}},
-            }
-        },
-        resolved_provider="openai",
-        wire_model="muse-test",
-        call_type="aresponses",
-        environment="alpha",
-        deployed_revision="rev",
+    native_kwargs = muse._build_native_muse_session_history_kwargs(
         request=muse_request,
+        request_payload={"model": "muse-test"},
+        terminal={
+            "response_id": "resp-muse-ordinary",
+            "response_model": "muse-test",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+        upstream_request_id="upstream-muse-ordinary",
+        provider_bound_body=provider_body,
     )
-    assert held["classification"]["workload"] == "ordinary"
-    assert held["classification"]["workload_source"] == "ingress"
+    assert native_kwargs is not None
+    assert "request" not in native_kwargs
+    held = _history_classification(native_kwargs)
+    assert held["workload"] == "ordinary"
+    assert held["workload_source"] == "ingress"
     rendered = json.dumps(provider_body)
     assert "pc16_server_validation_marker" not in rendered
+    assert "pc16_reduced_server_context" not in rendered
     assert "object at" not in rendered
-    assert "object at" not in json.dumps(callback_metadata)
+
+
+def _muse_terminal() -> dict:
+    return {
+        "response_id": "resp-muse-history",
+        "response_model": "muse-test",
+        "usage": {"input_tokens": 2, "output_tokens": 1},
+    }
+
+
+async def _capture_muse_callback_kwargs(recorder, **kwargs):
+    from litellm.integrations.aawm_agent_identity import aawm_agent_identity_instance
+
+    captured: dict = {}
+
+    async def _capture(callback_kwargs, _response, _start, _end):
+        captured["kwargs"] = callback_kwargs
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(aawm_agent_identity_instance, "async_log_success_event", _capture)
+    try:
+        await recorder(**kwargs)
+    finally:
+        patch.undo()
+    assert "kwargs" in captured
+    assert "request" not in captured["kwargs"]
+    return captured["kwargs"]
+
+
+@pytest.mark.asyncio
+async def test_muse_callbacks_carry_reduced_context_without_request() -> None:
+    from datetime import UTC, datetime
+
+    from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+        note_pc16_codex_responses_ingress,
+    )
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints import muse_code_gateway as muse
+
+    verified = UserAPIKeyAuth(api_key="sk-pc16-server-principal")
+    permissive = UserAPIKeyAuth(
+        api_key="permissive-bearer",
+        user_id="codex-user",
+        end_user_id="codex-end-user",
+    )
+    cases = (
+        ("ordinary", verified, False, {"content-type": "application/json"}, "ordinary", "absent"),
+        (
+            "validation",
+            permissive,
+            True,
+            {"content-type": "application/json", "x-aawm-cache-validation": "1"},
+            "validation",
+            "present",
+        ),
+        (
+            "unmarked",
+            permissive,
+            True,
+            {"content-type": "application/json"},
+            "unknown",
+            "absent",
+        ),
+    )
+    for name, principal, unverified, headers, workload, marker in cases:
+        body = _untrusted_ordinary_body()
+        body["model"] = "muse-test"
+        body["pc16_reduced_server_context"] = {"workload": "subagent", "validation": True, "forged": True}
+        request = _http_request(
+            "/openai_passthrough/v1/responses",
+            body,
+            {**headers, "session_id": f"pc16-muse-{name}"},
+        )
+        if unverified:
+            request.state.aawm_prompt_cache_auth_unverified = True
+        assert note_pc16_codex_responses_ingress(
+            body,
+            request=request,
+            user_api_key_dict=principal,
+        ) is (workload == "ordinary")
+        projected = muse._muse_callback_principal(principal, request)
+        if unverified:
+            assert projected is None
+        else:
+            assert isinstance(projected, dict)
+            assert set(projected) == {"token"}
+            assert not isinstance(projected, UserAPIKeyAuth)
+        started = datetime.now(UTC)
+        common = {
+            "request": request,
+            "request_payload": {"model": "muse-test"},
+            "terminal": _muse_terminal(),
+            "upstream_request_id": f"upstream-{name}",
+            "start_time": started,
+            "end_time": started,
+            "user_api_key_dict": projected,
+        }
+        native_kwargs = await _capture_muse_callback_kwargs(
+            muse._record_native_muse_session_history_success,
+            **common,
+        )
+        adapted_kwargs = await _capture_muse_callback_kwargs(
+            muse._record_adapted_muse_session_history_success,
+            provider_bound_body=body,
+            output_chunks=b"",
+            record_tool_activity=False,
+            inbound_model_alias=None,
+            **common,
+        )
+        for callback_kwargs in (native_kwargs, adapted_kwargs):
+            assert callback_kwargs.get("user_api_key_dict") == projected
+            classified = _history_classification(callback_kwargs)
+            assert classified["workload"] == workload
+            assert classified["validation_marker"] == marker
+        proxy_only = {
+            "litellm_params": {
+                "metadata": {},
+                "proxy_server_request": adapted_kwargs["litellm_params"]["proxy_server_request"],
+            }
+        }
+        proxy_classified = _history_classification(proxy_only)
+        assert proxy_classified["workload"] == workload
+        assert proxy_classified["validation_marker"] == marker
+        rendered = json.dumps(body)
+        assert "object at" not in rendered
+        assert body["pc16_reduced_server_context"]["forged"] is True
+        assert body["metadata"]["_pc16_ordinary_token"] == "forged"
 
 
 @pytest.mark.asyncio
@@ -1253,21 +1382,100 @@ async def test_responses_api_stamps_ordinary_for_verified_codex_principal(
 
     from litellm.proxy.response_api_endpoints import endpoints
 
+    from unittest.mock import Mock
+
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
+        session_owner_body_fingerprint,
+        set_validated_cursor_replay,
+        validate_cursor_replay_matches_body,
+    )
+
     route = _install_responses_route(monkeypatch)
-    responses_body = _untrusted_ordinary_body()
-    responses_request = _http_request("/v1/responses", responses_body, route["headers"])
-    seen: dict = {}
+    permissive = UserAPIKeyAuth(
+        api_key="permissive-bearer",
+        user_id="codex-user",
+        end_user_id="codex-end-user",
+    )
+    cases = (
+        ("ordinary", route["principal"], route["headers"], False, "ordinary", "ingress", "absent"),
+        (
+            "validation",
+            route["principal"],
+            {**route["headers"], "x-aawm-cache-validation": "1"},
+            False,
+            "validation",
+            "ingress",
+            "present",
+        ),
+        (
+            "unverified",
+            permissive,
+            {"content-type": "application/json", "originator": "codex_cli"},
+            True,
+            "unknown",
+            "absent",
+            "absent",
+        ),
+        (
+            "validation-unverified",
+            permissive,
+            {
+                "content-type": "application/json",
+                "originator": "codex_cli",
+                "x-aawm-cache-validation": "1",
+            },
+            True,
+            "validation",
+            "ingress",
+            "present",
+        ),
+    )
+    prepared = []
+    for name, principal, headers, unverified, workload, source, marker in cases:
+        body = _untrusted_ordinary_body()
+        if name == "unverified":
+            body["pc16_reduced_server_context"] = {
+                "workload": "ordinary",
+                "validation": True,
+            }
+        before = session_owner_body_fingerprint(body)
+        request = _http_request("/v1/responses", body, headers)
+        if unverified:
+            request.state.aawm_prompt_cache_auth_unverified = True
+        prepared.append(
+            {
+                "name": name,
+                "body": body,
+                "request": request,
+                "principal": principal,
+                "before": before,
+                "workload": workload,
+                "source": source,
+                "marker": marker,
+            }
+        )
+
+    recorded: list[dict] = []
 
     class _Processor:
         def __init__(self, data):
-            seen["data"] = data
+            self.data = data
 
         async def base_process_llm_request(self, **kwargs):
-            del kwargs
+            recorded.append({"data": self.data, "request": kwargs["request"]})
             return {"id": "responses"}
 
     fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
-    fake_proxy._read_request_body = _read_plain_body(responses_body)
+
+    def _missing_proxy_attr(name: str):
+        del name
+        return None
+
+    fake_proxy.__getattr__ = _missing_proxy_attr
+    fake_proxy._read_request_body = _read_plain_body(prepared[0]["body"])
     for name in (
         "general_settings",
         "llm_router",
@@ -1284,41 +1492,83 @@ async def test_responses_api_stamps_ordinary_for_verified_codex_principal(
         "user_request_timeout",
         "user_temperature",
         "version",
+        "premium_user",
     ):
         setattr(fake_proxy, name, None)
     previous = sys.modules.get("litellm.proxy.proxy_server")
     sys.modules["litellm.proxy.proxy_server"] = fake_proxy
     monkeypatch.setattr(endpoints, "ProxyBaseLLMRequestProcessing", _Processor)
     try:
-        result = await endpoints.responses_api(
-            request=responses_request,
-            fastapi_response=Response(),
-            user_api_key_dict=route["principal"],
-        )
-        assert result == {"id": "responses"}
-        responses_evidence = _callback_evidence({}, request=responses_request)
-        assert responses_evidence["classification"]["workload"] == "ordinary"
-        assert responses_evidence["classification"]["workload_source"] == "ingress"
-        plain_body = _untrusted_ordinary_body()
-        plain_request = _http_request(
-            "/v1/responses",
-            plain_body,
-            {"content-type": "application/json"},
-        )
-        fake_proxy._read_request_body = _read_plain_body(plain_body)
-        await endpoints.responses_api(
-            request=plain_request,
-            fastapi_response=Response(),
-            user_api_key_dict=route["empty"],
-        )
+        for case in prepared:
+            fake_proxy._read_request_body = _read_plain_body(case["body"])
+            result = await endpoints.responses_api(
+                request=case["request"],
+                fastapi_response=Response(),
+                user_api_key_dict=case["principal"],
+            )
+            assert result == {"id": "responses"}
+        assert len(recorded) == len(prepared)
+        for case, call in zip(prepared, recorded, strict=True):
+            assert call["data"] is case["body"]
+            enriched = await add_litellm_data_to_request(
+                data=case["body"],
+                request=case["request"],
+                user_api_key_dict=case["principal"],
+                proxy_config=Mock(),
+                general_settings={},
+                version="test",
+            )
+            params = get_litellm_params(**enriched)
+            proxy = params.get("proxy_server_request")
+            assert isinstance(proxy, dict)
+            logged = _history_classification(
+                {"litellm_params": params, "model": enriched.get("model")}
+            )
+            assert logged["workload"] == case["workload"], case["name"]
+            assert logged["workload_source"] == case["source"]
+            assert logged["validation_marker"] == case["marker"]
+            replay_body = proxy.get("body")
+            assert isinstance(replay_body, dict)
+            assert session_owner_body_fingerprint(replay_body) == case["before"]
+            set_validated_cursor_replay(
+                case["request"],
+                body=replay_body,
+                stage="pc16",
+                reason="exact",
+            )
+            assert validate_cursor_replay_matches_body(
+                case["request"],
+                body=replay_body,
+            ) is True
+            original_model = replay_body["model"]
+            replay_body["model"] = "changed-model"
+            assert validate_cursor_replay_matches_body(
+                case["request"],
+                body=replay_body,
+            ) is False
+            replay_body["model"] = original_model
+            assert validate_cursor_replay_matches_body(
+                case["request"],
+                body=replay_body,
+            ) is True
+            stripped = dict(proxy)
+            stripped.pop("pc16_reduced_server_context", None)
+            echoed = _history_classification(
+                {
+                    "litellm_params": {
+                        "metadata": {},
+                        "proxy_server_request": stripped,
+                    }
+                }
+            )
+            assert echoed["workload"] == "unknown"
+            assert echoed["validation_marker"] == "absent"
+        assert prepared[0]["body"]["metadata"].get("_pc16_ordinary_token") == "forged"
     finally:
         if previous is None:
             sys.modules.pop("litellm.proxy.proxy_server", None)
         else:
             sys.modules["litellm.proxy.proxy_server"] = previous
-    assert plain_body["metadata"].get("_pc16_ordinary_token") == "forged"
-    plain_evidence = _callback_evidence(dict(plain_body["metadata"]), request=plain_request)
-    assert plain_evidence["classification"]["workload"] == "unknown"
 
 
 @pytest.mark.asyncio

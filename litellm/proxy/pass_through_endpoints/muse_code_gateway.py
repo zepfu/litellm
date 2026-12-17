@@ -45,6 +45,7 @@ from fastapi.responses import Response, StreamingResponse
 from litellm._logging import _redact_string, verbose_proxy_logger
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     note_pc16_provider_send,
+    place_pc16_reduced_server_context,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.secret_managers.credential_error_sanitizer import (
@@ -345,7 +346,7 @@ def _build_native_muse_session_history_kwargs(
         ),
         "tags": tags,
     }
-    return {
+    built = {
         "model": model,
         "custom_llm_provider": "muse_code",
         "call_type": "pass_through_endpoint",
@@ -361,6 +362,9 @@ def _build_native_muse_session_history_kwargs(
             "custom_llm_provider": "muse_code",
         },
     }
+    # History reads these kwargs and does not receive the request.
+    place_pc16_reduced_server_context(built["litellm_params"], request)
+    return built
 
 
 def _coerce_sse_bytes(value: Any) -> bytes:
@@ -664,10 +668,13 @@ async def _record_adapted_muse_session_history_success(
                 metadata[key] = value.strip()
     kwargs["standard_logging_object"]["metadata"] = dict(metadata)
     kwargs["standard_logging_object"]["request_tags"] = tags
-    kwargs["litellm_params"]["proxy_server_request"] = {
+    proxy_server_request = {
         "headers": dict(request.headers),
         "body": provider_bound_body or {},
     }
+    # The adapted history carrier is this logging object, not echoed headers.
+    place_pc16_reduced_server_context(proxy_server_request, request)
+    kwargs["litellm_params"]["proxy_server_request"] = proxy_server_request
     response_id = _bounded_native_identity(terminal.get("response_id"))
     response_model = _bounded_native_identity(terminal.get("response_model"))
     result = {
