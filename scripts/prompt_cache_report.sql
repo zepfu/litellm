@@ -499,7 +499,184 @@ scoped AS (
 ),
 deduped AS (
     SELECT DISTINCT ON (scoped.dedup_key)
-        scoped.*
+        scoped.id,
+        scoped.litellm_call_id,
+        scoped.session_id,
+        scoped.provider,
+        scoped.model,
+        scoped.inbound_model_alias,
+        scoped.call_type,
+        scoped.start_time,
+        scoped.end_time,
+        scoped.input_tokens,
+        scoped.cache_read_input_tokens,
+        scoped.provider_cache_status,
+        scoped.provider_cache_miss,
+        scoped.provider_cache_miss_reason,
+        scoped.response_cost_usd,
+        scoped.litellm_fork_version,
+        scoped.client_name,
+        scoped.client_user_agent,
+        CASE
+            WHEN jsonb_typeof(scoped.metadata) = 'object'
+            THEN scoped.metadata - 'pc16_cache_evidence_v1'
+            ELSE scoped.metadata
+        END AS metadata,
+        scoped.llm_upstream_elapsed_ms,
+        scoped.empty_completion_failure,
+        scoped.is_compact_summary,
+        scoped.scan_role,
+        scoped.attempt_map_size,
+        scoped.attempts_with_clock,
+        scoped.attempts_with_clock_key,
+        scoped.attempt_conflict,
+        scoped.mirrored,
+        scoped.attempt_key,
+        scoped.dedup_account,
+        scoped.codex_attempt_ordinal,
+        scoped.dedup_key,
+        (scoped.evidence IS NULL) AS evidence_missing,
+        COALESCE(scoped.evidence ? 'started_at', FALSE) AS started_at_key,
+        scoped.evidence->>'native_state' AS native_state,
+        NULLIF(scoped.evidence->>'resolved_provider', '') AS resolved_provider_text,
+        NULLIF(scoped.evidence->>'wire_model', '') AS wire_model_text,
+        NULLIF(scoped.evidence->>'endpoint', '') AS evidence_endpoint,
+        NULLIF(scoped.evidence->>'alias', '') AS evidence_alias,
+        scoped.evidence->>'attempt_ordinal' AS evidence_ordinal_text,
+        NULLIF(scoped.evidence->>'deployed_revision', '') AS deployed_revision,
+        scoped.evidence->>'route' AS evidence_route,
+        CASE
+            WHEN scoped.evidence IS NULL THEN NULL
+            ELSE COALESCE(
+                CASE
+                    WHEN jsonb_typeof(scoped.evidence->'classification') = 'object'
+                    THEN scoped.evidence->'classification'
+                    ELSE '{}'::jsonb
+                END,
+                '{}'::jsonb
+            ) || COALESCE((
+                SELECT jsonb_object_agg(field.key, field.value)
+                FROM jsonb_each(
+                    jsonb_build_object(
+                        'workload', scoped.evidence->'workload',
+                        'phase', scoped.evidence->'phase',
+                        'first_followup', scoped.evidence->'first_followup',
+                        'workload_source', scoped.evidence->'workload_source',
+                        'workload_reason', scoped.evidence->'workload_reason',
+                        'workload_confidence', scoped.evidence->'workload_confidence',
+                        'session_relation', scoped.evidence->'session_relation'
+                    )
+                ) AS field(key, value)
+                WHERE jsonb_typeof(field.value) IS DISTINCT FROM 'null'
+            ), '{}'::jsonb)
+        END AS classification,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'comparison') = 'object'
+            THEN scoped.evidence->'comparison'
+            ELSE NULL
+        END AS comparison,
+        NULLIF(scoped.evidence->>'attempt_id', '') AS attempt_id,
+        NULLIF(scoped.evidence->>'logical_call_id', '') AS logical_call_id,
+        COALESCE(
+            NULLIF(scoped.evidence->>'dispatch_kind', ''),
+            NULLIF(scoped.metadata->>'dispatch_kind', '')
+        ) AS dispatch_kind,
+        COALESCE(
+            NULLIF(scoped.evidence->>'terminal_outcome', ''),
+            NULLIF(scoped.metadata->>'terminal_outcome', '')
+        ) AS terminal_outcome,
+        scoped.evidence->'cached_read'->>'state' AS cached_state,
+        scoped.evidence->'cached_read'->>'presence' AS cached_presence,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'cached_read'->'count') = 'number'
+            THEN (scoped.evidence->'cached_read'->>'count')::numeric
+            ELSE NULL
+        END AS cached_count,
+        scoped.evidence->'input'->>'presence' AS input_presence,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'input'->'count') = 'number'
+            THEN (scoped.evidence->'input'->>'count')::numeric
+            ELSE NULL
+        END AS input_count_native,
+        scoped.evidence->'cache_write'->>'presence' AS write_presence_native,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'cache_write'->'count') = 'number'
+            THEN (scoped.evidence->'cache_write'->>'count')::numeric
+            ELSE NULL
+        END AS write_count_native,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'started_at') = 'number'
+             AND (scoped.evidence->>'started_at')::numeric >= 0
+            THEN (scoped.evidence->>'started_at')::numeric
+            WHEN jsonb_typeof(scoped.evidence->'started_at') = 'string'
+             AND btrim(scoped.evidence->>'started_at') ~ '^[0-9]+(\.[0-9]+)?$'
+            THEN btrim(scoped.evidence->>'started_at')::numeric
+            ELSE NULL
+        END AS started_epoch,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'completed_at') = 'number'
+             AND (scoped.evidence->>'completed_at')::numeric >= 0
+            THEN (scoped.evidence->>'completed_at')::numeric
+            WHEN jsonb_typeof(scoped.evidence->'completed_at') = 'string'
+             AND btrim(scoped.evidence->>'completed_at') ~ '^[0-9]+(\.[0-9]+)?$'
+            THEN btrim(scoped.evidence->>'completed_at')::numeric
+            ELSE NULL
+        END AS completed_epoch,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'started_at') = 'number'
+              OR (
+                  jsonb_typeof(scoped.evidence->'started_at') = 'string'
+                  AND btrim(scoped.evidence->>'started_at') ~ '^[0-9]+(\.[0-9]+)?$'
+              )
+            THEN to_timestamp(
+                CASE
+                    WHEN jsonb_typeof(scoped.evidence->'started_at') = 'number'
+                    THEN (scoped.evidence->>'started_at')::numeric
+                    ELSE btrim(scoped.evidence->>'started_at')::numeric
+                END
+            )
+            WHEN scoped.evidence IS NULL THEN scoped.start_time
+            WHEN COALESCE(scoped.evidence ? 'started_at', FALSE) THEN NULL
+            WHEN COALESCE(scoped.attempt_map_size, 0) > 1
+             AND (
+                COALESCE(scoped.attempts_with_clock, 0) > 0
+                OR COALESCE(scoped.attempts_with_clock_key, 0) > 0
+             )
+            THEN NULL
+            ELSE scoped.start_time
+        END AS dispatch_ts,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'completed_at') = 'number'
+              OR (
+                  jsonb_typeof(scoped.evidence->'completed_at') = 'string'
+                  AND btrim(scoped.evidence->>'completed_at') ~ '^[0-9]+(\.[0-9]+)?$'
+              )
+            THEN to_timestamp(
+                CASE
+                    WHEN jsonb_typeof(scoped.evidence->'completed_at') = 'number'
+                    THEN (scoped.evidence->>'completed_at')::numeric
+                    ELSE btrim(scoped.evidence->>'completed_at')::numeric
+                END
+            )
+            WHEN scoped.evidence IS NULL THEN scoped.end_time
+            WHEN COALESCE(scoped.evidence ? 'completed_at', FALSE) THEN NULL
+            WHEN COALESCE(scoped.attempt_map_size, 0) > 1
+             AND (
+                COALESCE(scoped.attempts_with_clock, 0) > 0
+                OR COALESCE(scoped.attempts_with_clock_key, 0) > 0
+             )
+            THEN NULL
+            ELSE scoped.end_time
+        END AS complete_ts,
+        CASE
+            WHEN jsonb_typeof(scoped.evidence->'paid') = 'boolean' THEN scoped.evidence->>'paid'
+            WHEN jsonb_typeof(scoped.evidence->'route') = 'object'
+             AND jsonb_typeof(scoped.evidence->'route'->'paid') = 'boolean'
+            THEN scoped.evidence->'route'->>'paid'
+            WHEN scoped.evidence->>'tier' = 'paid' THEN 'true'
+            WHEN scoped.evidence->>'tier' = 'free' THEN 'false'
+            ELSE NULL
+        END AS paid_state
     FROM scoped
     WHERE NOT scoped.mirrored
     ORDER BY
@@ -522,130 +699,7 @@ features AS (
         b.revision_filter,
         b.workload_filter,
         b.phase_filter,
-        b.attempt_filter,
-        CASE
-            WHEN deduped.evidence IS NULL THEN NULL
-            ELSE COALESCE(
-                CASE
-                    WHEN jsonb_typeof(deduped.evidence->'classification') = 'object'
-                    THEN deduped.evidence->'classification'
-                    ELSE '{}'::jsonb
-                END,
-                '{}'::jsonb
-            ) || COALESCE((
-                SELECT jsonb_object_agg(field.key, field.value)
-                FROM jsonb_each(
-                    jsonb_build_object(
-                        'workload', deduped.evidence->'workload',
-                        'phase', deduped.evidence->'phase',
-                        'first_followup', deduped.evidence->'first_followup',
-                        'workload_source', deduped.evidence->'workload_source',
-                        'workload_reason', deduped.evidence->'workload_reason',
-                        'workload_confidence', deduped.evidence->'workload_confidence',
-                        'session_relation', deduped.evidence->'session_relation'
-                    )
-                ) AS field(key, value)
-                WHERE jsonb_typeof(field.value) IS DISTINCT FROM 'null'
-            ), '{}'::jsonb)
-        END AS classification,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'comparison') = 'object'
-            THEN deduped.evidence->'comparison'
-            ELSE NULL
-        END AS comparison,
-        NULLIF(deduped.evidence->>'attempt_id', '') AS attempt_id,
-        NULLIF(deduped.evidence->>'logical_call_id', '') AS logical_call_id,
-        COALESCE(
-            NULLIF(deduped.evidence->>'dispatch_kind', ''),
-            NULLIF(deduped.metadata->>'dispatch_kind', '')
-        ) AS dispatch_kind,
-        COALESCE(
-            NULLIF(deduped.evidence->>'terminal_outcome', ''),
-            NULLIF(deduped.metadata->>'terminal_outcome', '')
-        ) AS terminal_outcome,
-        deduped.evidence->'cached_read'->>'state' AS cached_state,
-        deduped.evidence->'cached_read'->>'presence' AS cached_presence,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'cached_read'->'count') = 'number'
-            THEN (deduped.evidence->'cached_read'->>'count')::numeric
-            ELSE NULL
-        END AS cached_count,
-        deduped.evidence->'input'->>'presence' AS input_presence,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'input'->'count') = 'number'
-            THEN (deduped.evidence->'input'->>'count')::numeric
-            ELSE NULL
-        END AS input_count_native,
-        deduped.evidence->'cache_write'->>'presence' AS write_presence_native,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'cache_write'->'count') = 'number'
-            THEN (deduped.evidence->'cache_write'->>'count')::numeric
-            ELSE NULL
-        END AS write_count_native,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'started_at') = 'number'
-             AND (deduped.evidence->>'started_at')::numeric >= 0
-            THEN (deduped.evidence->>'started_at')::numeric
-            WHEN jsonb_typeof(deduped.evidence->'started_at') = 'string'
-             AND btrim(deduped.evidence->>'started_at') ~ '^[0-9]+(\.[0-9]+)?$'
-            THEN btrim(deduped.evidence->>'started_at')::numeric
-            ELSE NULL
-        END AS started_epoch,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'number'
-             AND (deduped.evidence->>'completed_at')::numeric >= 0
-            THEN (deduped.evidence->>'completed_at')::numeric
-            WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'string'
-             AND btrim(deduped.evidence->>'completed_at') ~ '^[0-9]+(\.[0-9]+)?$'
-            THEN btrim(deduped.evidence->>'completed_at')::numeric
-            ELSE NULL
-        END AS completed_epoch,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'started_at') = 'number'
-              OR (
-                  jsonb_typeof(deduped.evidence->'started_at') = 'string'
-                  AND btrim(deduped.evidence->>'started_at') ~ '^[0-9]+(\.[0-9]+)?$'
-              )
-            THEN to_timestamp(
-                CASE
-                    WHEN jsonb_typeof(deduped.evidence->'started_at') = 'number'
-                    THEN (deduped.evidence->>'started_at')::numeric
-                    ELSE btrim(deduped.evidence->>'started_at')::numeric
-                END
-            )
-            WHEN deduped.evidence IS NULL THEN deduped.start_time
-            WHEN COALESCE(deduped.evidence ? 'started_at', FALSE) THEN NULL
-            WHEN COALESCE(deduped.attempt_map_size, 0) > 1
-             AND (
-                COALESCE(deduped.attempts_with_clock, 0) > 0
-                OR COALESCE(deduped.attempts_with_clock_key, 0) > 0
-             )
-            THEN NULL
-            ELSE deduped.start_time
-        END AS dispatch_ts,
-        CASE
-            WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'number'
-              OR (
-                  jsonb_typeof(deduped.evidence->'completed_at') = 'string'
-                  AND btrim(deduped.evidence->>'completed_at') ~ '^[0-9]+(\.[0-9]+)?$'
-              )
-            THEN to_timestamp(
-                CASE
-                    WHEN jsonb_typeof(deduped.evidence->'completed_at') = 'number'
-                    THEN (deduped.evidence->>'completed_at')::numeric
-                    ELSE btrim(deduped.evidence->>'completed_at')::numeric
-                END
-            )
-            WHEN deduped.evidence IS NULL THEN deduped.end_time
-            WHEN COALESCE(deduped.evidence ? 'completed_at', FALSE) THEN NULL
-            WHEN COALESCE(deduped.attempt_map_size, 0) > 1
-             AND (
-                COALESCE(deduped.attempts_with_clock, 0) > 0
-                OR COALESCE(deduped.attempts_with_clock_key, 0) > 0
-             )
-            THEN NULL
-            ELSE deduped.end_time
-        END AS complete_ts
+        b.attempt_filter
     FROM deduped
     CROSS JOIN bounds AS b
 ),
@@ -653,20 +707,20 @@ classed AS (
     SELECT
         features.*,
         COALESCE(
-            NULLIF(features.evidence->>'resolved_provider', ''),
+            features.resolved_provider_text,
             NULLIF(features.provider, '')
         ) AS provider_name,
         COALESCE(
-            NULLIF(features.evidence->>'wire_model', ''),
+            features.wire_model_text,
             NULLIF(features.model, '')
         ) AS model_name,
         COALESCE(
-            NULLIF(features.evidence->>'endpoint', ''),
+            features.evidence_endpoint,
             NULLIF(features.metadata->>'user_api_key_request_route', ''),
             NULLIF(features.call_type, '')
         ) AS endpoint_name,
         CASE
-            WHEN features.evidence IS NOT NULL THEN NULLIF(features.evidence->>'alias', '')
+            WHEN NOT features.evidence_missing THEN features.evidence_alias
             ELSE NULLIF(features.inbound_model_alias, '')
         END AS alias_name,
         features.dedup_account AS account_scope,
@@ -678,8 +732,8 @@ classed AS (
         END AS codex_pred_ordinal,
         COALESCE(
             CASE
-                WHEN COALESCE(features.evidence->>'attempt_ordinal', '') ~ '^[0-9]+$'
-                THEN (features.evidence->>'attempt_ordinal')::integer
+                WHEN COALESCE(features.evidence_ordinal_text, '') ~ '^[0-9]+$'
+                THEN (features.evidence_ordinal_text)::integer
                 ELSE NULL
             END,
             features.codex_attempt_ordinal
@@ -696,23 +750,17 @@ classed AS (
                 AND features.start_time > features.since_ts
                 AND features.start_time <= features.until_ts
                 AND (
-                    COALESCE(
-                        NULLIF(features.evidence->>'dispatch_kind', ''),
-                        NULLIF(features.metadata->>'dispatch_kind', '')
-                    ) = 'reservation'
-                    OR COALESCE(
-                        NULLIF(features.evidence->>'terminal_outcome', ''),
-                        NULLIF(features.metadata->>'terminal_outcome', '')
-                    ) = 'unsent'
+                    features.dispatch_kind = 'reservation'
+                    OR features.terminal_outcome = 'unsent'
                 )
             )
         ) AS in_window,
         COALESCE(
-            NULLIF(features.evidence->>'deployed_revision', ''),
+            features.deployed_revision,
             NULLIF(features.litellm_fork_version, '')
         ) AS revision_name,
         CASE
-            WHEN features.evidence IS NULL THEN 'unknown'
+            WHEN features.evidence_missing THEN 'unknown'
             WHEN features.classification->>'workload_source' = 'inferred'
              AND (
                 NULLIF(features.classification->>'workload_reason', '') IS NULL
@@ -724,7 +772,7 @@ classed AS (
             ELSE 'unknown'
         END AS workload_name,
         CASE
-            WHEN features.evidence IS NULL THEN NULL
+            WHEN features.evidence_missing THEN NULL
             WHEN features.classification->>'workload_source' = 'inferred'
              AND NULLIF(features.classification->>'workload_reason', '') IS NOT NULL
              AND features.classification->>'workload_confidence' IN ('high', 'low')
@@ -747,7 +795,7 @@ classed AS (
         NULLIF(features.comparison->>'reason', '') AS comp_reason,
         NULLIF(features.comparison->>'predecessor_attempt_id', '') AS wanted_pred,
         CASE
-            WHEN features.evidence IS NULL THEN 'historical'
+            WHEN features.evidence_missing THEN 'historical'
             WHEN features.comparison->>'availability' = 'available'
              AND COALESCE(features.comparison->>'reason', '') NOT IN (
                 'scope_mismatch', 'identity_unavailable', 'retry', 'fallback', 'parallel_branch'
@@ -757,59 +805,44 @@ classed AS (
             ELSE 'none'
         END AS link_mode,
         CASE
-            WHEN features.evidence IS NULL THEN 'low'
+            WHEN features.evidence_missing THEN 'low'
             ELSE 'high'
         END AS history_confidence,
         CASE
-            WHEN features.evidence IS NULL THEN 'missing_producer_evidence'
+            WHEN features.evidence_missing THEN 'missing_producer_evidence'
             ELSE NULLIF(BTRIM(features.classification->>'workload_reason'), '')
         END AS history_reason,
         CASE
-            WHEN features.evidence IS NULL THEN 'historical'
+            WHEN features.evidence_missing THEN 'historical'
             ELSE 'producer'
         END AS row_estimate_quality,
-        CASE
-            WHEN jsonb_typeof(features.evidence->'paid') = 'boolean' THEN features.evidence->>'paid'
-            WHEN jsonb_typeof(features.evidence->'route') = 'object'
-             AND jsonb_typeof(features.evidence->'route'->'paid') = 'boolean'
-            THEN features.evidence->'route'->>'paid'
-            WHEN features.evidence->>'tier' = 'paid' THEN 'true'
-            WHEN features.evidence->>'tier' = 'free' THEN 'false'
-            ELSE NULL
-        END AS paid_state,
         (
             POSITION(':free' IN COALESCE(
-                NULLIF(features.evidence->>'wire_model', ''),
+                features.wire_model_text,
                 NULLIF(features.model, ''),
                 ''
             )) > 0
         ) AS free_route,
         (
             lower(COALESCE(
-                NULLIF(features.evidence->>'resolved_provider', ''),
+                features.resolved_provider_text,
                 NULLIF(features.provider, ''),
                 ''
             )) IN ('xai', 'grok')
             AND (
                 lower(COALESCE(features.client_name, '')) LIKE '%codex%'
                 OR lower(COALESCE(features.client_user_agent, '')) LIKE '%codex%'
-                OR lower(COALESCE(features.evidence->>'route', '')) LIKE '%codex%'
+                OR lower(COALESCE(features.evidence_route, '')) LIKE '%codex%'
                 OR lower(COALESCE(features.metadata->>'user_api_key_request_route', '')) LIKE '%codex%'
                 OR lower(COALESCE(features.call_type, '')) LIKE '%codex%'
             )
         ) AS codex_via_grok,
         CASE
-            WHEN COALESCE(
-                NULLIF(features.evidence->>'dispatch_kind', ''),
-                NULLIF(features.metadata->>'dispatch_kind', '')
-            ) = 'reservation'
-              OR COALESCE(
-                NULLIF(features.evidence->>'terminal_outcome', ''),
-                NULLIF(features.metadata->>'terminal_outcome', '')
-            ) = 'unsent'
+            WHEN features.dispatch_kind = 'reservation'
+              OR features.terminal_outcome = 'unsent'
             THEN 'unsent'
             WHEN features.cached_state = 'proxy_response_cache'
-              OR features.evidence->>'native_state' = 'proxy_response_cache'
+              OR features.native_state = 'proxy_response_cache'
             THEN 'proxy'
             WHEN COALESCE(features.metadata->'grok_side_channel', 'false'::jsonb) = 'true'::jsonb
               OR lower(COALESCE(features.metadata->>'grok_side_channel', '')) IN ('true', 't', '1')
@@ -819,42 +852,28 @@ classed AS (
             THEN 'timing_only'
             WHEN lower(COALESCE(features.call_type, '')) ~ '^(a|async_)?(embedding|image|rerank|moderation|transcription|speech|ocr|search|wait_accounting)($|_)'
             THEN 'non_generation'
-            WHEN COALESCE(
-                NULLIF(features.evidence->>'terminal_outcome', ''),
-                NULLIF(features.metadata->>'terminal_outcome', '')
-            ) = 'incomplete'
+            WHEN features.terminal_outcome = 'incomplete'
             THEN 'incomplete'
-            WHEN COALESCE(
-                NULLIF(features.evidence->>'dispatch_kind', ''),
-                NULLIF(features.metadata->>'dispatch_kind', '')
-            ) = 'retry' THEN 'retry'
-            WHEN COALESCE(
-                NULLIF(features.evidence->>'dispatch_kind', ''),
-                NULLIF(features.metadata->>'dispatch_kind', '')
-            ) = 'fallback' THEN 'fallback'
-            WHEN COALESCE(
-                NULLIF(features.evidence->>'terminal_outcome', ''),
-                NULLIF(features.metadata->>'terminal_outcome', '')
-            ) IN ('failed', 'cancelled', 'error')
+            WHEN features.dispatch_kind = 'retry' THEN 'retry'
+            WHEN features.dispatch_kind = 'fallback' THEN 'fallback'
+            WHEN features.terminal_outcome IN ('failed', 'cancelled', 'error')
               OR features.empty_completion_failure IS TRUE
             THEN 'failed'
             WHEN features.complete_ts IS NULL
              AND (
                 NULLIF(features.call_type, '') IS NOT NULL
-                OR NULLIF(features.evidence->>'attempt_id', '') IS NOT NULL
-                OR NULLIF(features.evidence->>'dispatch_kind', '') IS NOT NULL
-                OR NULLIF(features.metadata->>'dispatch_kind', '') IS NOT NULL
-                OR NULLIF(features.evidence->>'terminal_outcome', '') IS NOT NULL
-                OR NULLIF(features.metadata->>'terminal_outcome', '') IS NOT NULL
+                OR features.attempt_id IS NOT NULL
+                OR features.dispatch_kind IS NOT NULL
+                OR features.terminal_outcome IS NOT NULL
                 OR NULLIF(features.provider_cache_status, '') IS NOT NULL
-                OR features.evidence IS NOT NULL
+                OR NOT features.evidence_missing
              )
             THEN 'incomplete'
             WHEN features.complete_ts IS NULL THEN 'unconfirmed'
             ELSE 'sent'
         END AS attempt_class,
         CASE
-            WHEN features.evidence IS NULL THEN 'column'
+            WHEN features.evidence_missing THEN 'column'
             WHEN features.cached_state IN ('unsupported', 'ineligible')
               OR features.cached_presence IN ('unsupported', 'ineligible')
             THEN NULL
@@ -866,7 +885,7 @@ classed AS (
             WHEN COALESCE(features.attempt_map_size, 0) <= 1
              AND COALESCE(features.cache_read_input_tokens, 0) > 0
              AND lower(COALESCE(
-                NULLIF(features.evidence->>'resolved_provider', ''),
+                features.resolved_provider_text,
                 NULLIF(features.provider, ''),
                 ''
              )) IN ('xai', 'grok')
@@ -897,7 +916,7 @@ measured AS MATERIALIZED (
         classed.llm_upstream_elapsed_ms,
         classed.is_compact_summary,
         classed.attempt_map_size,
-        (classed.evidence IS NULL) AS evidence_missing,
+        classed.evidence_missing,
         classed.attempt_conflict,
         classed.comparison_gap_seconds,
         classed.provider_filter,
@@ -997,12 +1016,12 @@ measured AS MATERIALIZED (
             ELSE NULL
         END AS read_count,
         CASE
-            WHEN classed.evidence IS NOT NULL
+            WHEN NOT classed.evidence_missing
             THEN classed.write_presence_native = 'present' AND classed.write_count_native IS NOT NULL
             ELSE FALSE
         END AS write_present,
         CASE
-            WHEN classed.evidence IS NOT NULL THEN classed.write_count_native
+            WHEN NOT classed.evidence_missing THEN classed.write_count_native
             ELSE NULL
         END AS write_count,
         COALESCE(
@@ -1012,11 +1031,11 @@ measured AS MATERIALIZED (
             classed.id::text
         ) AS call_id,
         (
-            classed.evidence IS NOT NULL
+            NOT classed.evidence_missing
             AND classed.comparison->>'availability' = 'available'
         ) AS prefix_known,
         (
-            classed.evidence IS NOT NULL
+            NOT classed.evidence_missing
             AND classed.comparison->>'availability' = 'available'
             AND (
                 classed.comparison->'append_only' = 'false'::jsonb
@@ -1652,17 +1671,11 @@ clock_gaps AS (
     SELECT COUNT(*) AS gap_count
     FROM features
     WHERE features.scan_role = 'window'
-      AND features.evidence IS NOT NULL
-      AND COALESCE(features.evidence ? 'started_at', FALSE)
+      AND NOT features.evidence_missing
+      AND features.started_at_key
       AND features.started_epoch IS NULL
-      AND COALESCE(
-            NULLIF(features.evidence->>'dispatch_kind', ''),
-            NULLIF(features.metadata->>'dispatch_kind', '')
-          ) IS DISTINCT FROM 'reservation'
-      AND COALESCE(
-            NULLIF(features.evidence->>'terminal_outcome', ''),
-            NULLIF(features.metadata->>'terminal_outcome', '')
-          ) IS DISTINCT FROM 'unsent'
+      AND features.dispatch_kind IS DISTINCT FROM 'reservation'
+      AND features.terminal_outcome IS DISTINCT FROM 'unsent'
 ),
 summary_stats AS (
     SELECT
