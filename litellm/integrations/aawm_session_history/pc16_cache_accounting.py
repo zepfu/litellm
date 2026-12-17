@@ -440,11 +440,13 @@ def _nested_cached_token_value(details: Any) -> Any:
 
 
 def _unstamped_nested_cache_dict(usage: Any) -> bool:
-    """True when a nested key is not a real positive count.
+    """True when a nested counter cannot be a measured zero.
 
-    A positive integer is measured, including one wrapped in a cached_tokens
-    dict. Zero without a presence flag is a stored default, not an explicit
-    provider zero. An absent field is not this case.
+    ``_cached_token_presence`` already returns explicit_zero when the provider
+    set the field or ``cached_tokens_state`` is explicit_zero. An integer 0 in
+    that case is the report. A non-integer or negative nested value is not.
+    An absent field is not this case. A reconstructed default of 0, with no
+    provider field, stays unknown through ``_litellm_default_cache_zero``.
     """
 
     details = _detail_mapping(usage)
@@ -457,7 +459,7 @@ def _unstamped_nested_cache_dict(usage: Any) -> bool:
     if "cached_tokens" not in details and "cachedTokens" not in details:
         return False
     parsed = _exact_int(_nested_cached_token_value(details))
-    return parsed is None or parsed <= 0
+    return parsed is None or parsed < 0
 
 
 def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -496,7 +498,7 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
 
     presence = _presence(usage)
     state = presence.get("cached_tokens_state")
-    # An unstamped nested zero is stored history, not an explicit miss.
+    # A reported 0 stays explicit_zero. Only a non-integer nested value does not.
     if state == "explicit_zero" and _unstamped_nested_cache_dict(usage):
         state = "unknown"
     if state in {"positive", "explicit_zero"}:
@@ -3281,6 +3283,92 @@ def _retarget_same_call_retry(
     return identity
 
 
+def _cache_read_state(usage: Any) -> str | None:
+    if usage is None:
+        return None
+    state = _cached_read(usage, None).get("state")
+    return state if isinstance(state, str) else None
+
+
+def _sealed_native_reports_zero(native_usage: Any) -> bool:
+    """True only for this seal's reported cached-token zero."""
+
+    if not isinstance(native_usage, Mapping):
+        return False
+    read = _cached_read(native_usage, None)
+    return read.get("state") == "explicit_zero" and read.get("count") == 0
+
+
+def _copy_callback_usage(usage: Any) -> dict[str, Any]:
+    """Dict view of callback usage. The callback object itself is not mutated."""
+
+    if isinstance(usage, Mapping):
+        return dict(usage)
+    copied: dict[str, Any] = {}
+    for key in (
+        "prompt_tokens",
+        "input_tokens",
+        "completion_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        *_OPENAI_DETAIL_KEYS,
+    ):
+        if not _field_is_set(usage, key):
+            continue
+        value = _maybe(usage, key)
+        if value is None:
+            continue
+        if isinstance(value, Mapping):
+            copied[key] = dict(value)
+            continue
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump()
+            except TypeError:
+                dumped = None
+            if isinstance(dumped, dict):
+                copied[key] = dumped
+                continue
+        copied[key] = value
+    return copied
+
+
+def _with_reported_cache_zero(usage: Any) -> dict[str, Any]:
+    """Keep callback totals and mark the matched seal's reported 0 as present."""
+
+    merged = _copy_callback_usage(usage)
+    merged["cached_tokens_state"] = "explicit_zero"
+    merged["cached_tokens"] = 0
+    for key in _OPENAI_DETAIL_KEYS:
+        details = merged.get(key)
+        if not isinstance(details, Mapping):
+            continue
+        if _exact_int(details.get("cached_tokens", details.get("cachedTokens"))) != 0:
+            continue
+        updated = dict(details)
+        updated["cached_tokens_field_present"] = True
+        merged[key] = updated
+    return merged
+
+
+def _completed_usage_with_sealed_zero(usage: Any, native_usage: Any) -> Any:
+    """A matched completed seal's reported 0 wins only over an unknown read.
+
+    A positive or explicit provider count stays. An invalid counter stays
+    invalid. Missing details stay missing. Another attempt's seal is not
+    visible here.
+    """
+
+    if usage is None or not _sealed_native_reports_zero(native_usage):
+        return usage
+    if _cache_read_state(usage) != "unknown":
+        return usage
+    return _with_reported_cache_zero(usage)
+
+
 def _usage_for_matched_seal(
     identity: dict[str, Any],
     matched_spec: Mapping[str, Any] | None,
@@ -3299,6 +3387,8 @@ def _usage_for_matched_seal(
         kind = matched_spec.get("dispatch_kind")
         if kind in _DISPATCH_KINDS:
             identity["dispatch_kind"] = kind
+    elif outcome == "completed":
+        return _completed_usage_with_sealed_zero(usage, matched_spec.get("native_usage"))
     else:
         return usage
     sealed_usage = matched_spec.get("native_usage")
