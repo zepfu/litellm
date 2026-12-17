@@ -1086,8 +1086,8 @@ def _build_session_history_metadata(
 
     return history_metadata
 
-def _muse_token_column(provider: Any, value: int) -> int | None:
-    """A negative Muse counter is not a stored count. Other values stay."""
+def _muse_token_column(provider: Any, value: int) -> int:
+    """Use the NOT NULL default for a negative Muse counter. It is not a measured zero."""
 
     if (
         provider == "muse_code"
@@ -1095,7 +1095,7 @@ def _muse_token_column(provider: Any, value: int) -> int | None:
         and not isinstance(value, bool)
         and value < 0
     ):
-        return None
+        return 0
     return value
 
 

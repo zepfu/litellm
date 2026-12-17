@@ -2288,7 +2288,7 @@ def _assert_invalid_input(record: dict[str, Any]) -> None:
     assert part["state"] == "invalid"
     assert part["presence"] == "invalid"
     assert part["count"] is None
-    assert record["input_tokens"] is None
+    assert record["input_tokens"] == 0
     cached = evidence["cached_read"]
     assert cached["state"] != "explicit_zero"
     assert cached["count"] is None
@@ -2320,7 +2320,7 @@ def _assert_unusable_shape(record: dict[str, Any], shape: str) -> None:
         assert cached["state"] == "invalid"
         assert cached["presence"] == "invalid"
         assert cached["count"] is None
-        assert record["cache_read_input_tokens"] is None
+        assert record["cache_read_input_tokens"] == 0
         assert record["input_tokens"] == 21976
         assert record["output_tokens"] == 29
         assert evidence["input"]["count"] == 21976
@@ -2328,7 +2328,7 @@ def _assert_unusable_shape(record: dict[str, Any], shape: str) -> None:
         assert record["provider_cache_miss"] is False
         return
     if shape == "negative_output":
-        assert record["output_tokens"] is None
+        assert record["output_tokens"] == 0
         assert record["input_tokens"] == 21976
         assert evidence["input"]["count"] == 21976
         assert evidence["cached_read"]["count"] is None
