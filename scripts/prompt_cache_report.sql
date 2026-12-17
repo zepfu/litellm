@@ -124,7 +124,7 @@ window_rows AS MATERIALIZED (
         OFFSET 0
     ) AS opened
     WHERE b.ok
-      AND sh.litellm_environment = b.environment
+      AND sh.litellm_environment IS NOT DISTINCT FROM b.environment
       AND sh.start_time > b.since_ts
       AND sh.start_time <= b.until_ts
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
@@ -197,7 +197,7 @@ lookbehind_rows AS MATERIALIZED (
         OFFSET 0
     ) AS opened
     WHERE b.ok
-      AND sh.litellm_environment = b.environment
+      AND sh.litellm_environment IS NOT DISTINCT FROM b.environment
       AND sh.start_time > b.since_ts - make_interval(secs => b.lookbehind_seconds::double precision)
       AND sh.start_time <= b.since_ts
       AND (
