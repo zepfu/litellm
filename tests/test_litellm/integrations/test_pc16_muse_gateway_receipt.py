@@ -798,3 +798,206 @@ def test_unset_usage_default_zero_stays_unknown(
     assert cached["count"] is None
     assert cached["state"] != "explicit_zero"
     assert records[0]["input_tokens"] == 11
+
+
+def _qualified_records(queued: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        record
+        for record in _evidence_records(queued)
+        if "bounded_attempt" in record["metadata"]["pc16_cache_evidence_v1"]
+    ]
+
+
+def _retry_then_success_handler(calls: dict[str, int]) -> Any:
+    failed_usage = {
+        "input_tokens": 17,
+        "input_tokens_details": {"cached_tokens": 4},
+        "output_tokens": 2,
+        "total_tokens": 19,
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "Service temporarily unavailable. Please retry."
+                    },
+                    "usage": failed_usage,
+                },
+                headers={"retry-after": "0", "content-type": "application/json"},
+                request=request,
+            )
+        return _sse_upstream(_completed_sse(_zero_usage()))(request)
+
+    return _handler
+
+
+def _assert_retry_dispatch_pair(
+    qualified: list[dict[str, Any]],
+    sent: list[httpx.Request],
+    hashed: str,
+) -> None:
+    by_outcome = {
+        record["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"]: record
+        for record in qualified
+    }
+    assert set(by_outcome) == {"failed", "completed"}
+    failed = by_outcome["failed"]
+    completed = by_outcome["completed"]
+    assert failed["litellm_call_id"] != completed["litellm_call_id"]
+    failed_evidence = failed["metadata"]["pc16_cache_evidence_v1"]
+    completed_evidence = completed["metadata"]["pc16_cache_evidence_v1"]
+    assert failed_evidence["attempt_id"] != completed_evidence["attempt_id"]
+    assert failed_evidence["alias"] == "sota-meta"
+    assert completed_evidence["alias"] == "sota-meta"
+    assert failed["inbound_model_alias"] == "sota-meta"
+    assert completed["inbound_model_alias"] == "sota-meta"
+    assert failed_evidence["input"]["count"] == 17
+    assert failed["input_tokens"] == 17
+    assert failed["output_tokens"] == 2
+    assert failed_evidence["cached_read"]["count"] == 4
+    assert completed_evidence["input"]["count"] == 21976
+    assert completed["input_tokens"] == 21976
+    assert completed["output_tokens"] == 29
+    assert completed_evidence["cached_read"]["state"] == "explicit_zero"
+    assert completed_evidence["cached_read"]["count"] == 0
+    secrets = (_SECRET, _HOST_BEARER, _RAW_KEY, hashed, _USER_ID, _EMAIL, _TEAM)
+    _assert_evidence_digests_sent(failed_evidence, sent[0], *secrets)
+    _assert_evidence_digests_sent(completed_evidence, sent[1], *secrets)
+    assert "pc16_provider_send" not in failed["metadata"]
+    assert "pc16_provider_send" not in completed["metadata"]
+
+
+def test_transient_retry_records_two_dispatches_without_reusing_the_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient failure and the following success are two sends, not one."""
+
+    _enable(monkeypatch)
+    monkeypatch.setenv("AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS", "12")
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: _HOST_BEARER,
+    )
+    auth = _verified_auth()
+    hashed = auth.token
+    assert isinstance(hashed, str)
+    calls = {"n": 0}
+    sent = _install_transport(monkeypatch, _retry_then_success_handler(calls))
+    queued = _capture_records(monkeypatch)
+    stamped: list[Any] = []
+    original = muse_code_gateway.note_pc16_provider_send
+
+    def _spy(logging_obj: Any, prepared: Any) -> None:
+        stamped.append(logging_obj)
+        original(logging_obj, prepared)
+
+    monkeypatch.setattr(muse_code_gateway, "note_pc16_provider_send", _spy)
+
+    async def _run() -> Any:
+        response = await muse_code_gateway.proxy_muse_code_responses_candidate(
+            _starlette_request(),
+            _alias_body(stream=True),
+            user_api_key_dict=auth,
+            inbound_model_alias="sota-meta",
+        )
+        iterator = getattr(response, "body_iterator", None)
+        if iterator is not None:
+            async for _chunk in iterator:
+                pass
+        return response
+
+    response = asyncio.run(_run())
+
+    assert getattr(response, "status_code", None) == 200
+    assert calls["n"] == 2
+    assert len(sent) == 2
+    assert len(stamped) == 2
+    assert stamped[0] is not stamped[1]
+    qualified = _qualified_records(queued)
+    assert len(qualified) == 2
+    _assert_retry_dispatch_pair(qualified, sent, hashed)
+
+
+def test_direct_adapted_sse_tool_row_is_not_a_second_provider_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The function-call telemetry row stays, and it does not count as another send."""
+
+    _enable(monkeypatch)
+    monkeypatch.setattr(
+        muse_code_gateway,
+        "load_muse_code_server_bearer",
+        lambda: _HOST_BEARER,
+    )
+    auth = _verified_auth()
+    function_call = {
+        "type": "function_call",
+        "id": "fc_pwd",
+        "call_id": "call_pwd",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"pwd\"}",
+        "status": "completed",
+    }
+    sse = (
+        b"event: response.output_item.done\n"
+        + b"data: "
+        + json.dumps(
+            {"type": "response.output_item.done", "item": function_call},
+            separators=(",", ":"),
+        ).encode()
+        + b"\n\n"
+        + _completed_sse(_zero_usage()).replace(
+            b'"id":"resp_muse_gateway_receipt"',
+            b'"id":"resp_direct_tool"',
+        )
+    )
+    sent = _install_transport(monkeypatch, _sse_upstream(sse))
+    queued = _capture_records(monkeypatch)
+    body = _alias_body(stream=True)
+
+    async def _run() -> Any:
+        response = await muse_code_gateway._proxy_muse_code_request(
+            _starlette_request(),
+            upstream_url=muse_code_gateway.MUSE_CODE_RESPONSES_UPSTREAM_URL,
+            catalog=False,
+            request_body=json.dumps(body).encode("utf-8"),
+            user_api_key_dict=auth,
+        )
+        iterator = getattr(response, "body_iterator", None)
+        assert iterator is not None
+        async for _chunk in iterator:
+            pass
+        return response
+
+    response = asyncio.run(_run())
+
+    assert getattr(response, "status_code", None) == 200
+    assert len(sent) == 1
+    qualified = _qualified_records(queued)
+    assert len(qualified) == 1
+    assert str(qualified[0]["litellm_call_id"]).startswith("muse_code:response:")
+    assert qualified[0]["input_tokens"] == 21976
+    assert qualified[0]["tool_names"] == ["exec_command"]
+    tool_rows = [
+        record
+        for record in queued
+        if str(record.get("litellm_call_id", "")).startswith("muse_code:tool:")
+    ]
+    assert len(tool_rows) == 1
+    tool_evidence = tool_rows[0]["metadata"]["pc16_cache_evidence_v1"]
+    assert "bounded_attempt" not in tool_evidence
+    assert tool_rows[0]["tool_names"] == ["exec_command"]
+    assert tool_rows[0]["tool_call_count"] == 1
+    _assert_evidence_digests_sent(
+        qualified[0]["metadata"]["pc16_cache_evidence_v1"],
+        sent[0],
+        _SECRET,
+        _HOST_BEARER,
+        _RAW_KEY,
+        str(auth.token),
+    )

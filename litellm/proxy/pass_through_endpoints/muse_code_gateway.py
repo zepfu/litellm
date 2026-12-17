@@ -704,6 +704,8 @@ async def _record_adapted_muse_session_history_success(
         )
     if not record_tool_activity:
         return
+    # This success row already holds the provider send. The tool row is
+    # telemetry for the same send, not a second dispatch.
     await _record_adapted_muse_tool_activity(
         request_payload=request_payload,
         session_id=_muse_code_session_id(
@@ -714,7 +716,7 @@ async def _record_adapted_muse_session_history_success(
         start_time=start_time,
         end_time=end_time,
         provider_bound_body=provider_bound_body,
-        logging_obj=logging_obj,
+        logging_obj=None,
         user_api_key_dict=user_api_key_dict,
     )
 
@@ -1926,6 +1928,195 @@ async def _send_upstream(
         raise
 
 
+def _provider_send_logging_for_attempt(shared: Any | None) -> Any | None:
+    """One receipt slot per send. A later attempt must not overwrite an earlier one."""
+
+    if shared is None:
+        return None
+    return _MuseProviderSendLogging()
+
+
+def _keep_final_provider_send(shared: Any | None, attempt_logging: Any | None) -> None:
+    """Point the caller's logging object at the attempt that is returned."""
+
+    if shared is None or attempt_logging is None:
+        return
+    details = getattr(attempt_logging, "model_call_details", None)
+    if isinstance(details, dict):
+        shared.model_call_details = details
+
+
+def _nonnegative_usage_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _usage_from_abandoned_muse_body(raw: bytes) -> dict[str, Any] | None:
+    """Provider usage on a discarded transient body. Missing usage stays missing."""
+
+    if not raw or len(raw) > _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    usage = parsed.get("usage")
+    if not isinstance(usage, dict):
+        response = parsed.get("response")
+        usage = response.get("usage") if isinstance(response, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    prompt = _nonnegative_usage_int(usage.get("input_tokens"))
+    if prompt is None:
+        prompt = _nonnegative_usage_int(usage.get("prompt_tokens"))
+    completion = _nonnegative_usage_int(usage.get("output_tokens"))
+    if completion is None:
+        completion = _nonnegative_usage_int(usage.get("completion_tokens"))
+    if prompt is None or completion is None:
+        return None
+    return usage
+
+
+def _retried_muse_dispatch_kwargs(
+    *,
+    request: Request,
+    request_payload: _GatewayRequestPayload,
+    session_id: str,
+    provider_bound_body: dict[str, Any] | None,
+    inbound_model_alias: str | None,
+    attempt: int,
+    start_time: datetime,
+) -> dict[str, Any] | None:
+    resolved_session = session_id or _codex_body_session_id(provider_bound_body)
+    resolved_session = _bounded_native_identity(resolved_session) or ""
+    model = _bounded_native_identity(request_payload.get("model"))
+    if not resolved_session or not model or model == "muse_code/unknown":
+        return None
+    adapted = not _is_muse_client_identity(request)
+    tags = (
+        ["route:muse_code", "muse-code", "codex-cli"]
+        if adapted
+        else ["route:muse_code", "muse-code", "muse-native-cli"]
+    )
+    metadata: dict[str, Any] = {
+        "custom_llm_provider": "muse_code",
+        "route_family": MUSE_CODE_ROUTE_FAMILY,
+        "passthrough_route_family": MUSE_CODE_ROUTE_FAMILY,
+        "aawm_passthrough_endpoint_type": MUSE_CODE_ROUTE_FAMILY,
+        "session_id": resolved_session,
+        "tags": tags,
+        "source_status": "failure",
+    }
+    if adapted and inbound_model_alias:
+        metadata["requested_model_alias"] = inbound_model_alias
+        metadata["model_alias_label"] = inbound_model_alias
+    if adapted:
+        attribution = muse_code_adapted_client_attribution(request)
+        metadata["muse_code_inbound_client"] = attribution
+        if attribution.get("user_agent"):
+            metadata["client_user_agent"] = attribution["user_agent"]
+    call_id = (
+        f"muse_code:failed-send:{attempt + 1}:{resolved_session}:"
+        f"{start_time.timestamp():.6f}"
+    )
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "custom_llm_provider": "muse_code",
+        "call_type": "pass_through_endpoint",
+        "litellm_call_id": call_id,
+        "exception": RuntimeError("muse code upstream transient failure"),
+        "litellm_params": {
+            "custom_llm_provider": "muse_code",
+            "metadata": metadata,
+        },
+        "standard_logging_object": {
+            "metadata": dict(metadata),
+            "request_tags": tags,
+            "session_id": resolved_session,
+            "custom_llm_provider": "muse_code",
+            "status": "failed",
+        },
+    }
+    if adapted:
+        proxy_server_request = {
+            "headers": dict(request.headers),
+            "body": provider_bound_body or {},
+        }
+        place_pc16_reduced_server_context(proxy_server_request, request)
+        kwargs["litellm_params"]["proxy_server_request"] = proxy_server_request
+    else:
+        place_pc16_reduced_server_context(kwargs["litellm_params"], request)
+    return kwargs
+
+
+async def _record_retried_muse_provider_dispatch(
+    *,
+    request: Request,
+    request_payload: _GatewayRequestPayload,
+    session_id: str,
+    provider_bound_body: dict[str, Any] | None,
+    inbound_model_alias: str | None,
+    logging_obj: Any | None,
+    user_api_key_dict: Any | None,
+    upstream_response: httpx.Response | None,
+    attempt: int,
+    started_at: datetime,
+) -> None:
+    """Record one abandoned provider send before the next attempt replaces it."""
+
+    if logging_obj is None:
+        return
+    try:
+        raw = b""
+        if upstream_response is not None:
+            try:
+                raw = await upstream_response.aread()
+            except Exception:  # noqa: BLE001 - usage is optional; the retry still proceeds
+                raw = b""
+        usage = _usage_from_abandoned_muse_body(raw)
+        kwargs = _retried_muse_dispatch_kwargs(
+            request=request,
+            request_payload=request_payload,
+            session_id=session_id,
+            provider_bound_body=provider_bound_body,
+            inbound_model_alias=inbound_model_alias,
+            attempt=attempt,
+            start_time=started_at,
+        )
+        if kwargs is None:
+            return
+        _attach_muse_callback_context(
+            kwargs,
+            logging_obj=logging_obj,
+            user_api_key_dict=user_api_key_dict,
+        )
+        result: dict[str, Any] = {
+            "object": "response",
+            "status": "failed",
+            "model": kwargs["model"],
+        }
+        if usage is not None:
+            result["usage"] = usage
+        from litellm.integrations.aawm_agent_identity import (
+            aawm_agent_identity_instance,
+        )
+
+        await aawm_agent_identity_instance.async_log_failure_event(
+            kwargs,
+            result,
+            started_at,
+            datetime.now(UTC),
+        )
+    except Exception as exc:  # noqa: BLE001 - retry accounting must not change the retry
+        verbose_proxy_logger.warning(
+            "Muse Code retried provider-send dispatch was not recorded (%s)",
+            type(exc).__name__,
+        )
+
+
 async def _send_upstream_with_transient_retry(
     *,
     request: Request,
@@ -1935,6 +2126,8 @@ async def _send_upstream_with_transient_retry(
     session_id: str,
     provider_bound_body: dict[str, Any] | None = None,
     logging_obj: Any | None = None,
+    inbound_model_alias: str | None = None,
+    user_api_key_dict: Any | None = None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
     retry_budget_seconds = _hidden_retry_budget_seconds()
     loop = asyncio.get_running_loop()
@@ -1945,17 +2138,31 @@ async def _send_upstream_with_transient_retry(
         if client is not None:
             await client.aclose()
             client = None
+        attempt_logging = _provider_send_logging_for_attempt(logging_obj)
+        started_at = datetime.now(UTC)
         try:
             client, upstream_response = await _send_upstream(
                 request=request,
                 upstream_url=upstream_url,
                 request_body=request_body,
                 provider_bound_body=provider_bound_body,
-                logging_obj=logging_obj,
+                logging_obj=attempt_logging,
             )
         except httpx.HTTPError:
             remaining = deadline - loop.time()
             if remaining > 0:
+                await _record_retried_muse_provider_dispatch(
+                    request=request,
+                    request_payload=request_payload,
+                    session_id=session_id,
+                    provider_bound_body=provider_bound_body,
+                    inbound_model_alias=inbound_model_alias,
+                    logging_obj=attempt_logging,
+                    user_api_key_dict=user_api_key_dict,
+                    upstream_response=None,
+                    attempt=attempt,
+                    started_at=started_at,
+                )
                 wait_seconds = min(
                     _retry_after_seconds(httpx.Headers(), attempt=attempt),
                     remaining,
@@ -1978,6 +2185,18 @@ async def _send_upstream_with_transient_retry(
             _is_transient_upstream_status(upstream_response.status_code)
             and (deadline - loop.time()) > 0
         ):
+            await _record_retried_muse_provider_dispatch(
+                request=request,
+                request_payload=request_payload,
+                session_id=session_id,
+                provider_bound_body=provider_bound_body,
+                inbound_model_alias=inbound_model_alias,
+                logging_obj=attempt_logging,
+                user_api_key_dict=user_api_key_dict,
+                upstream_response=upstream_response,
+                attempt=attempt,
+                started_at=started_at,
+            )
             wait_seconds = min(
                 _retry_after_seconds(upstream_response.headers, attempt=attempt),
                 deadline - loop.time(),
@@ -1995,6 +2214,7 @@ async def _send_upstream_with_transient_retry(
             await asyncio.sleep(wait_seconds)
             attempt += 1
             continue
+        _keep_final_provider_send(logging_obj, attempt_logging)
         return client, upstream_response
 
 
@@ -2119,6 +2339,8 @@ async def _proxy_muse_code_request(
             session_id=session_id,
             provider_bound_body=provider_bound_body,
             logging_obj=provider_send_logging,
+            inbound_model_alias=inbound_model_alias,
+            user_api_key_dict=callback_principal,
         )
     except httpx.HTTPError as copilot_exc:
         detail = "Muse Code gateway upstream request failed."
