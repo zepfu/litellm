@@ -304,6 +304,12 @@ output. A completed `mcp__cua_repl.js` call is also portable when its matching
 output contains only text parts. The child sees the result without running
 the call again.
 
+The parent may already have received a child's plain `FINAL_ANSWER` or
+validated `MESSAGE` before spawning another child. These reports remain
+readable history when their sender and recipient match the envelope and
+the recipient is the spawning parent. Only the final `NEW_TASK` can assign
+the new child, and it must match the terminal spawn call.
+
 When every inherited item is portable and the child's session has no
 owner or affinity, the alias router uses ordinary initial owner acquisition.
 The visible input remains model context. The parent's opaque `reasoning`
