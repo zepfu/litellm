@@ -497,7 +497,7 @@ scoped AS (
         ) AS dedup_key
     FROM keyed
 ),
-deduped AS (
+deduped AS MATERIALIZED (
     SELECT DISTINCT ON (scoped.dedup_key)
         scoped.id,
         scoped.litellm_call_id,
@@ -685,7 +685,7 @@ deduped AS (
         scoped.start_time ASC NULLS LAST,
         scoped.id ASC
 ),
-features AS (
+features AS NOT MATERIALIZED (
     SELECT
         deduped.*,
         b.since_ts,
