@@ -109,6 +109,19 @@ seconds for active connections and 60 seconds for lifespan shutdown, plus two
 seconds for process teardown. Watchfiles then retains its one-second SIGKILL
 timeout. Both the Compose command and image default use this deadline.
 
+## Langfuse delivery
+
+Alpha sets `LANGFUSE_THREADS=2` and `LANGFUSE_TIMEOUT=45` in
+`litellm-alpha-config.yaml`. A second SDK consumer can upload another batch
+while the first waits for a response. The timeout is in seconds. The SDK
+still batches up to 15 events and uses its existing retry policy.
+
+An upload timeout can delay a trace after the model has answered. Compare
+the request's `trace_id` in `aawm_tristore.public.session_history` with
+the Langfuse trace and generation. The SDK queues pending uploads in memory.
+The session-history spool stores request records separately and cannot
+replay a Langfuse batch.
+
 ## Caller addresses on the shared VIP
 
 Alpha and dev share the Tailscale VIP `100.109.19.233`. At boot,
