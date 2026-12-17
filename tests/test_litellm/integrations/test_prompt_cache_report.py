@@ -2724,3 +2724,37 @@ def test_measured_miss_details_keep_final_wire_unavailable(database: str) -> Non
         "diagnostic_failure": "diagnostic_failure",
         "not-a-closed-reason": "unknown",
     }
+
+
+def test_unused_prompt_body_stays_out_of_the_report(database: str) -> None:
+    sentinel = "unused-prompt-body-sentinel-pc16-r46"
+    evidence = _evidence(
+        attempt_id="projected-body",
+        cached_read=_count("positive", 40),
+        input_count=_count("positive", 100),
+    )
+    _insert(
+        database,
+        [
+            _row(
+                "projected-body",
+                "projected-body",
+                "2026-12-15T09:30:00Z",
+                metadata={
+                    "pc16_cache_evidence_v1": evidence,
+                    "unused_prompt_body": sentinel,
+                },
+            )
+        ],
+    )
+    report = _report(database)
+    _assert_contract(report)
+    assert sentinel not in json.dumps(report)
+    assert report["summary"]["measured"] == 1
+    assert report["summary"]["hits"] == 1
+    assert report["summary"]["misses"] == 0
+    group = _group(report, estimate_quality="producer")
+    assert group["hits"] == 1
+    assert group["misses"] == 0
+    assert group["input_tokens"] == 100
+    assert group["cached_tokens"] == 40

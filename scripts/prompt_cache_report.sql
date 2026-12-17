@@ -91,7 +91,27 @@ window_rows AS MATERIALIZED (
         sh.litellm_fork_version,
         sh.client_name,
         sh.client_user_agent,
-        sh.metadata,
+        -- the scan keeps only metadata keys this statement reads.
+        CASE
+            WHEN sh.metadata IS NULL THEN NULL
+            ELSE COALESCE((
+                SELECT jsonb_object_agg(closed_key, sh.metadata -> closed_key)
+                FROM unnest(ARRAY[
+                    'mirrored_observation',
+                    'attempt_id',
+                    'logical_call_id',
+                    'attempt_ordinal',
+                    'dispatch_kind',
+                    'terminal_outcome',
+                    'user_api_key_request_route',
+                    'grok_side_channel',
+                    'pc16_cache_evidence_v1',
+                    'codex_prompt_cache_v1',
+                    'grok_prompt_cache_v1'
+                ]::text[]) AS closed_key
+                WHERE sh.metadata ? closed_key
+            ), '{}'::jsonb)
+        END AS metadata,
         sh.llm_upstream_elapsed_ms,
         sh.empty_completion_failure,
         sh.is_compact_summary,
@@ -135,7 +155,27 @@ lookbehind_rows AS (
         sh.litellm_fork_version,
         sh.client_name,
         sh.client_user_agent,
-        sh.metadata,
+        -- the scan keeps only metadata keys this statement reads.
+        CASE
+            WHEN sh.metadata IS NULL THEN NULL
+            ELSE COALESCE((
+                SELECT jsonb_object_agg(closed_key, sh.metadata -> closed_key)
+                FROM unnest(ARRAY[
+                    'mirrored_observation',
+                    'attempt_id',
+                    'logical_call_id',
+                    'attempt_ordinal',
+                    'dispatch_kind',
+                    'terminal_outcome',
+                    'user_api_key_request_route',
+                    'grok_side_channel',
+                    'pc16_cache_evidence_v1',
+                    'codex_prompt_cache_v1',
+                    'grok_prompt_cache_v1'
+                ]::text[]) AS closed_key
+                WHERE sh.metadata ? closed_key
+            ), '{}'::jsonb)
+        END AS metadata,
         sh.llm_upstream_elapsed_ms,
         sh.empty_completion_failure,
         sh.is_compact_summary,
