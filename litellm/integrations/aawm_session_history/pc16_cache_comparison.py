@@ -1028,6 +1028,18 @@ def _evidence_mapping(record: dict) -> dict | None:
     return None
 
 
+def _bounded_dispatch_clock(candidate: dict, field: str, record_clock: Any) -> float | None:
+    """Keep a bounded dispatch clock, including an explicit null.
+
+    A session-history row clock fills that field only when the key is absent.
+    A present null is not absence. This does not invent epoch 0.
+    """
+
+    if field in candidate:
+        return _epoch_from_record(candidate.get(field))
+    return _epoch_from_record(record_clock)
+
+
 def _acceptance_candidate(record: dict) -> dict | None:
     evidence = _evidence_mapping(record)
     if evidence is None:
@@ -1074,14 +1086,8 @@ def _acceptance_candidate(record: dict) -> dict | None:
         for key in _FINGERPRINT_LIST_KEYS:
             if _fingerprint_over_bound(candidate.get(key)):
                 candidate[key] = None
-    started_at = _epoch_from_record(record.get("start_time"))
-    if started_at is None:
-        started_at = _epoch_from_record(candidate.get("started_at"))
-    completed_at = _epoch_from_record(record.get("end_time"))
-    if completed_at is None:
-        completed_at = _epoch_from_record(candidate.get("completed_at"))
-    candidate["started_at"] = started_at
-    candidate["completed_at"] = completed_at
+    candidate["started_at"] = _bounded_dispatch_clock(candidate, "started_at", record.get("start_time"))
+    candidate["completed_at"] = _bounded_dispatch_clock(candidate, "completed_at", record.get("end_time"))
     return candidate
 
 
@@ -1183,8 +1189,11 @@ def record_pc16_durable_acceptance(records: list) -> None:
     stays in the chain so the next request cannot match across it. An
     unstamped compaction is placed at the newest finite stamp already
     accepted, not after later stamped sends. With no accepted stamp it stays
-    unorderable and is not placed at epoch 0. A later real compaction stamp
-    replaces that unorderable boundary. Sends proved after the stamp resume,
+    unorderable and is not placed at epoch 0. Bounded started_at and
+    completed_at are kept, including explicit nulls. A row start_time or
+    end_time fills a clock only when that bounded field is absent. A later
+    real compaction stamp replaces that unorderable boundary. Sends proved
+    after the stamp resume,
     and a delayed send with no demonstrated order across the unstamped
     compaction stays on the far side. The chain keeps the newest eligible
     attempts and that compaction boundary. The registry keeps a

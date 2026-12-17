@@ -553,6 +553,102 @@ def test_missing_completion_is_not_a_warm_content_predecessor():
         clear_pc16_predecessor_registry()
 
 
+def _session_chain():
+    return pc16_cache_comparison._PREDECESSOR_REGISTRY[("principal-a", "alpha", "session-a")]
+
+
+def test_callback_end_does_not_replace_a_bounded_completion():
+    clear_pc16_predecessor_registry()
+    try:
+        late_end = _acceptance_record("bounded", start=10, end=20, messages=["m0"])
+        late_end["end_time"] = 40
+        record_pc16_durable_acceptance([late_end])
+        stored = next(item for item in _session_chain() if item.get("attempt_id") == "bounded")
+        assert stored["started_at"] == 10.0
+        assert stored["completed_at"] == 20.0
+        at_30 = _attempt("lookup-30", messages=["m0", "now"], started_at=30.0, completed_at=31.0)
+        chosen, reason = lookup_pc16_registered_predecessor(at_30)
+        assert reason is None
+        assert chosen is not None and chosen["attempt_id"] == "bounded"
+        assert chosen["completed_at"] == 20.0
+        compared = build_pc16_comparison(current=at_30, predecessor=chosen, nearer_rejected_reason=reason)
+        assert compared["availability"] == "available"
+        assert compared["predecessor_attempt_id"] == "bounded"
+        assert compared["gap_seconds"] == 10.0
+    finally:
+        clear_pc16_predecessor_registry()
+
+
+def test_explicit_null_completion_is_not_filled_from_the_callback_end():
+    clear_pc16_predecessor_registry()
+    try:
+        explicit_null = _acceptance_record("open", start=10, end=None, messages=["m0"])
+        explicit_null["end_time"] = 15
+        bounded = explicit_null["metadata"]["pc16_cache_evidence_v1"]["bounded_attempt"]
+        assert bounded["completed_at"] is None
+        record_pc16_durable_acceptance([explicit_null])
+        assert ("principal-a", "alpha", "session-a") not in pc16_cache_comparison._PREDECESSOR_REGISTRY
+        after_open = _attempt("after-open", messages=["m0", "now"], started_at=20.0, completed_at=21.0)
+        chosen, reason = lookup_pc16_registered_predecessor(after_open)
+        assert chosen is None
+        assert reason is None
+    finally:
+        clear_pc16_predecessor_registry()
+
+
+def test_matching_bounded_and_record_clocks_select_that_predecessor():
+    clear_pc16_predecessor_registry()
+    try:
+        matched = _acceptance_record("matched", start=10, end=20, messages=["m0"])
+        record_pc16_durable_acceptance([matched])
+        current = _attempt("lookup-matched", messages=["m0", "now"], started_at=30.0, completed_at=31.0)
+        chosen, reason = lookup_pc16_registered_predecessor(current)
+        assert reason is None
+        assert chosen is not None and chosen["attempt_id"] == "matched"
+        assert chosen["started_at"] == 10.0
+        assert chosen["completed_at"] == 20.0
+    finally:
+        clear_pc16_predecessor_registry()
+
+
+def test_absent_bounded_clocks_use_the_record_times():
+    clear_pc16_predecessor_registry()
+    try:
+        absent = _acceptance_record("filled", start=10, end=20, messages=["m0"])
+        absent_bounded = absent["metadata"]["pc16_cache_evidence_v1"]["bounded_attempt"]
+        absent_bounded.pop("started_at")
+        absent_bounded.pop("completed_at")
+        record_pc16_durable_acceptance([absent])
+        stored = next(item for item in _session_chain() if item.get("attempt_id") == "filled")
+        assert stored["started_at"] == 10.0
+        assert stored["completed_at"] == 20.0
+        filled_lookup = _attempt("lookup-filled", messages=["m0", "now"], started_at=30.0, completed_at=31.0)
+        chosen, reason = lookup_pc16_registered_predecessor(filled_lookup)
+        assert reason is None
+        assert chosen is not None and chosen["attempt_id"] == "filled"
+    finally:
+        clear_pc16_predecessor_registry()
+
+
+def test_explicit_null_start_is_not_filled_from_the_record_start():
+    clear_pc16_predecessor_registry()
+    try:
+        null_start = _acceptance_record("null-start", start=None, end=20, messages=["m0"])
+        null_start["start_time"] = 50
+        null_start["end_time"] = 40
+        record_pc16_durable_acceptance([null_start])
+        stored = next(item for item in _session_chain() if item.get("attempt_id") == "null-start")
+        assert stored["started_at"] is None
+        assert stored["completed_at"] == 20.0
+        at_30 = _attempt("lookup-null-start", messages=["m0", "now"], started_at=30.0, completed_at=31.0)
+        chosen, reason = lookup_pc16_registered_predecessor(at_30)
+        assert reason is None
+        assert chosen is not None and chosen["attempt_id"] == "null-start"
+        assert chosen["completed_at"] == 20.0
+    finally:
+        clear_pc16_predecessor_registry()
+
+
 def test_retention_expired_registry_predecessor_stops_before_an_older_attempt():
     clear_pc16_predecessor_registry()
     try:
