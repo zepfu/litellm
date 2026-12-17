@@ -720,35 +720,33 @@ def _flush_initialized_langfuse_clients() -> None:
     sync and async lists. The legacy global logger is still reached through
     the string guard.
     """
+    from contextlib import suppress
+
     from litellm.integrations.langfuse.langfuse import LangFuseLogger
 
-    seen_client_ids: set[int] = set()
-
-    def _flush_callback(callback: LangFuseLogger) -> None:
-        langfuse_client = callback.Langfuse
-        client_id = id(langfuse_client)
-        if client_id in seen_client_ids:
-            return
-        seen_client_ids.add(client_id)
-        langfuse_client.flush()
-
-    try:
+    callbacks: list[LangFuseLogger] = []
+    with suppress(Exception):
         if "langfuse" in litellm.success_callback:
             from litellm.litellm_core_utils.litellm_logging import langFuseLogger
-
             if langFuseLogger is not None:
-                _flush_callback(langFuseLogger)
-    except Exception:
-        # [DO NOT BLOCK shutdown events for this]
-        pass
+                callbacks.append(langFuseLogger)
 
-    for callback in (*litellm.success_callback, *litellm._async_success_callback):
-        try:
-            if isinstance(callback, LangFuseLogger):
-                _flush_callback(callback)
-        except Exception:
+    callbacks.extend(
+        callback
+        for callback in (*litellm.success_callback, *litellm._async_success_callback)
+        if isinstance(callback, LangFuseLogger)
+    )
+
+    seen_client_ids: set[int] = set()
+    for callback in callbacks:
+        with suppress(Exception):
             # [DO NOT BLOCK shutdown events for this]
-            pass
+            langfuse_client = callback.Langfuse
+            client_id = id(langfuse_client)
+            if client_id in seen_client_ids:
+                continue
+            seen_client_ids.add(client_id)
+            langfuse_client.flush()
 
 
 def cleanup_router_config_variables():
@@ -835,11 +833,7 @@ async def proxy_shutdown_event():
         await db_writer_client.close()  # type: ignore[reportGeneralTypeIssues]
 
     # flush remaining langfuse logs
-    try:
-        _flush_initialized_langfuse_clients()
-    except Exception:
-        # [DO NOT BLOCK shutdown events for this]
-        pass
+    _flush_initialized_langfuse_clients()
 
     ## RESET CUSTOM VARIABLES ##
     cleanup_router_config_variables()
