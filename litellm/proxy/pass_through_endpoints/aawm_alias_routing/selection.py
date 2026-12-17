@@ -3679,6 +3679,17 @@ def _find_codex_auto_agent_affinity_candidate(
         same_host.append(copied)
         if _route_families_compatible_for_affinity(candidate, affinity):
             same_host_compatible_route.append(copied)
+    if affinity.get("affinity_state_source") == "issued_reasoning_proof":
+        return next(
+            (
+                candidate
+                for candidate in same_host
+                if _aawm_selection._candidate_matches_issued_reasoning_producer(
+                    candidate, affinity
+                )
+            ),
+            None,
+        )
     pool = same_host_compatible_route or same_host
     if not pool:
         return None
@@ -3880,6 +3891,13 @@ def _candidate_matches_affinity(
     candidate: dict[str, Any],
     affinity: dict[str, Any],
 ) -> bool:
+    if (
+        affinity.get("affinity_state_source") == "issued_reasoning_proof"
+        and not _aawm_selection._candidate_matches_issued_reasoning_producer(
+            candidate, affinity
+        )
+    ):
+        return False
     candidate_host = _hosted_provider_from_candidate_or_affinity(candidate)
     affinity_host = _hosted_provider_from_candidate_or_affinity(affinity)
     if not candidate_host or candidate_host != affinity_host:
@@ -3912,6 +3930,15 @@ def _candidate_matches_affinity(
     # OPENAI-020: model and OpenAI account are mutable on the same hosted
     # provider. Do not require candidate.model or account_label/hash/lane.
     return True
+
+
+def _candidate_matches_issued_reasoning_producer(
+    candidate: Mapping[str, Any], affinity: Mapping[str, Any]
+) -> bool:
+    return all(
+        candidate.get(field) == affinity.get(field)
+        for field in ("provider", "model", "route_family")
+    )
 
 
 def _codex_oauth_affinity_is_authenticated_token(
@@ -7301,6 +7328,7 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
         if encrypted_reasoning is not None:
             producer = await sa.consume_issued_reasoning_proof(
                 session_key=session_key,
+                session_identity=session_owner_identity,
                 encrypted_content=encrypted_reasoning,
             )
             if producer is not None:

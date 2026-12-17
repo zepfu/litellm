@@ -161,7 +161,9 @@ async def test_issued_reasoning_proof_selects_matching_native_grok_candidate(
     assert result["selection_reason"] == "session_affinity"
     proof_lookup = sa.consume_issued_reasoning_proof
     proof_lookup.assert_awaited_once_with(
-        session_key="session-key", encrypted_content="cipher"
+        session_key="session-key",
+        session_identity="grok-thread",
+        encrypted_content="cipher",
     )
 
     proof_lookup.reset_mock(return_value=True)
@@ -172,7 +174,9 @@ async def test_issued_reasoning_proof_selects_matching_native_grok_candidate(
         )
     assert unmatched.value.detail["failure_phase"] == "session_owner_continuation_no_owner_affinity"
     proof_lookup.assert_awaited_once_with(
-        session_key="session-key", encrypted_content="cipher"
+        session_key="session-key",
+        session_identity="grok-thread",
+        encrypted_content="cipher",
     )
 
     proof_lookup.reset_mock(return_value=True)
@@ -183,6 +187,42 @@ async def test_issued_reasoning_proof_selects_matching_native_grok_candidate(
         )
     assert mixed_state.value.detail["failure_phase"] == "session_owner_continuation_no_owner_affinity"
     proof_lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("model", "xai/grok-4.8"),
+        ("route_family", "codex_xai_oauth_responses_adapter"),
+    ],
+)
+def test_issued_reasoning_affinity_never_substitutes_removed_producer(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    replacement: str,
+) -> None:
+    producer = {
+        "provider": "xai",
+        "model": "xai/grok-4.7",
+        "route_family": "codex_grok_native_responses_adapter",
+        "affinity_state_source": "issued_reasoning_proof",
+    }
+    candidates = [{key: value for key, value in producer.items() if key != "affinity_state_source"}]
+    monkeypatch.setitem(
+        selection._find_codex_auto_agent_affinity_candidate.__globals__,
+        "_select_snapshot_candidates",
+        lambda *_args, **_kwargs: candidates,
+    )
+    find_candidate = selection._find_codex_auto_agent_affinity_candidate
+    kwargs = {
+        "alias_model": "basic",
+        "client_product_label": None,
+        "request": _make_request(),
+    }
+
+    assert find_candidate(producer, **kwargs) == candidates[0]
+    candidates[0][field] = replacement
+    assert find_candidate(producer, **kwargs) is None
 
 
 def _nvidia_candidate(model: str) -> dict[str, Any]:
