@@ -3073,22 +3073,47 @@ def _pc16_structured_error_message(value: Any) -> str:
     return message if isinstance(message, str) else ""
 
 
+_PC16_EXPLICIT_PRE_SEND_MESSAGES = frozenset({"pre_send_aborted", "pre-send aborted"})
+
+
+def _pc16_attempted_provider_flag(value: Any) -> bool | None:
+    """attempted_provider_call when present. Missing is not an unsent decision."""
+
+    if isinstance(value, dict):
+        flag = value.get("attempted_provider_call")
+    elif value is None or isinstance(value, (str, bytes, bytearray, list, tuple, int, float, bool)):
+        return None
+    else:
+        flag = getattr(value, "attempted_provider_call", None)
+    return flag if isinstance(flag, bool) else None
+
+
 def _pc16_response_was_not_dispatched(value: Any) -> bool:
     """True when the failure object itself says the provider was not called."""
 
-    if value is None or isinstance(value, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
-        return False
-    return getattr(value, "attempted_provider_call", None) is False
+    return _pc16_attempted_provider_flag(value) is False
+
+
+def _pc16_explicit_pre_send_message(value: Any) -> str:
+    """The whole structured message. A longer sentence is not this signal."""
+
+    structured = _pc16_structured_error_message(value).strip().lower()
+    if structured:
+        return structured
+    if isinstance(value, BaseException):
+        own = getattr(value, "message", None)
+        if isinstance(own, str) and own.strip():
+            return own.strip().lower()
+        args = getattr(value, "args", ())
+        if len(args) == 1 and isinstance(args[0], str):
+            return args[0].strip().lower()
+    if isinstance(value, str):
+        return value.strip().lower()
+    return ""
 
 
 def _pc16_text_marks_unsent(value: Any) -> bool:
-    lowered = " ".join(
-        (
-            _pc16_status_text(value),
-            _pc16_structured_error_message(value),
-        )
-    ).lower()
-    return "pre_send_aborted" in lowered or "pre-send aborted" in lowered
+    return _pc16_explicit_pre_send_message(value) in _PC16_EXPLICIT_PRE_SEND_MESSAGES
 
 
 def _pc16_callback_has_native_usage(kwargs: Any, response_obj: Any) -> bool:
@@ -3126,21 +3151,24 @@ def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
 
     if server_sealed_attempts_are_unsent(attempts):
         return True
+    # A sealed failed send already has provider usage. Do not unbill it.
+    if server_sealed_attempts_have_native_usage(attempts):
+        return False
     candidates = [response_obj]
     if isinstance(kwargs, dict):
         candidates.append(kwargs.get("exception"))
         candidates.append(kwargs.get("original_exception"))
-    for item in candidates:
-        if item is None or isinstance(item, (str, bytes, bytearray, dict, list, tuple, int, float, bool)):
-            continue
-        # Missing attempted_provider_call is not unsent. Only an explicit False.
-        if getattr(item, "attempted_provider_call", None) is False:
-            return True
-    if any(_pc16_text_marks_unsent(item) for item in candidates):
+    flags = [_pc16_attempted_provider_flag(item) for item in candidates]
+    # Missing attempted_provider_call is not unsent. Only an explicit False.
+    if any(flag is False for flag in flags):
+        return True
+    # attempted_provider_call=True means the provider was called. A mention of
+    # pre_send_aborted in the error text does not undo that.
+    if any(_pc16_text_marks_unsent(item) for item in candidates) and not any(flag is True for flag in flags):
         return True
     # Caller terminal_outcome=unsent must not erase provider usage. A seal or
     # the callback that already returned tokens stays billed.
-    if server_sealed_attempts_have_native_usage(attempts) or _pc16_callback_has_native_usage(kwargs, response_obj):
+    if _pc16_callback_has_native_usage(kwargs, response_obj):
         return False
     for key in (
         "terminal_outcome",
@@ -3424,6 +3452,7 @@ def _install_record_functions() -> None:
     host_globals["_PC16_EXPLICIT_OUTCOMES"] = _PC16_EXPLICIT_OUTCOMES
     host_globals["_PC16_UNSENT_OUTCOMES"] = _PC16_UNSENT_OUTCOMES
     host_globals["_PC16_USAGE_METADATA_KEYS"] = _PC16_USAGE_METADATA_KEYS
+    host_globals["_PC16_EXPLICIT_PRE_SEND_MESSAGES"] = _PC16_EXPLICIT_PRE_SEND_MESSAGES
     mod_globals = sys.modules[__name__].__dict__
     for name in (
         "_publish_alias_routing_quota_observations",
@@ -3431,7 +3460,9 @@ def _install_record_functions() -> None:
         "_pc16_metadata_from_kwargs",
         "_pc16_status_text",
         "_pc16_structured_error_message",
+        "_pc16_attempted_provider_flag",
         "_pc16_response_was_not_dispatched",
+        "_pc16_explicit_pre_send_message",
         "_pc16_text_marks_unsent",
         "_pc16_callback_has_native_usage",
         "_pc16_failure_is_unsent",

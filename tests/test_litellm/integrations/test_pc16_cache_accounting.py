@@ -609,6 +609,13 @@ def test_generation_route_inventory_includes_local_and_direct_openrouter() -> No
         assert any(model_name in note for note in notes)
 
 
+def _mark_router_retry(entry: dict) -> dict:
+    from litellm.router import mark_router_owned_retry
+
+    mark_router_owned_retry(entry)
+    return entry
+
+
 def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None:
     from litellm.integrations.aawm_agent_identity import _build_session_history_record
     from litellm.integrations.aawm_session_history.sql import (
@@ -626,17 +633,21 @@ def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None
                 "session_id": "pc16-multi-attempt",
                 "logical_call_id": "logical-multi",
                 "previous_models": [
-                    {
-                        "model": "gpt-6-luna",
-                        "custom_llm_provider": "openai",
-                        "exception_type": "InternalServerError",
-                    },
-                    {
-                        "model": "gpt-6-luna-fallback",
-                        "custom_llm_provider": "cohere",
-                        "is_fallback": True,
-                        "exception_string": "CancelledError",
-                    },
+                    _mark_router_retry(
+                        {
+                            "model": "gpt-6-luna",
+                            "custom_llm_provider": "openai",
+                            "exception_type": "InternalServerError",
+                        }
+                    ),
+                    _mark_router_retry(
+                        {
+                            "model": "gpt-6-luna-fallback",
+                            "custom_llm_provider": "cohere",
+                            "is_fallback": True,
+                            "exception_string": "CancelledError",
+                        }
+                    ),
                 ],
             }
         },
@@ -1306,21 +1317,23 @@ def test_same_call_retry_keeps_failed_primary_usage_and_ignores_caller_attempts(
             }
         },
         "previous_models": [
-            {
-                "model": "gpt-6-luna",
-                "custom_llm_provider": "openai",
-                "exception_type": "InternalServerError",
-                "litellm_call_id": "call-same",
-                "metadata": {"attempted_retries": 0},
-                "usage": {
-                    "prompt_tokens": 12,
-                    "completion_tokens": 0,
-                    "prompt_tokens_details": {
-                        "cached_tokens": 4,
-                        "cached_tokens_field_present": True,
+            _mark_router_retry(
+                {
+                    "model": "gpt-6-luna",
+                    "custom_llm_provider": "openai",
+                    "exception_type": "InternalServerError",
+                    "litellm_call_id": "call-same",
+                    "metadata": {"attempted_retries": 0},
+                    "usage": {
+                        "prompt_tokens": 12,
+                        "completion_tokens": 0,
+                        "prompt_tokens_details": {
+                            "cached_tokens": 4,
+                            "cached_tokens_field_present": True,
+                        },
                     },
-                },
-            }
+                }
+            )
         ],
     }
     kwargs = {
@@ -1398,14 +1411,16 @@ def test_capped_previous_models_keep_sealed_attempt_ids(monkeypatch: pytest.Monk
             is not None
         )
         previous_models.append(
-            {
-                "model": "gpt-6-luna",
-                "custom_llm_provider": "openai",
-                "exception_type": "InternalServerError",
-                "litellm_call_id": f"call-cap-{ordinal}",
-                "metadata": {"attempted_retries": retries},
-                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 1},
-            }
+            _mark_router_retry(
+                {
+                    "model": "gpt-6-luna",
+                    "custom_llm_provider": "openai",
+                    "exception_type": "InternalServerError",
+                    "litellm_call_id": f"call-cap-{ordinal}",
+                    "metadata": {"attempted_retries": retries},
+                    "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 1},
+                }
+            )
         )
     transport["attempts"][2] = _seal_context(
         history_litellm_call_id="call-cap-2",
@@ -1449,6 +1464,102 @@ def test_capped_previous_models_keep_sealed_attempt_ids(monkeypatch: pytest.Monk
     assert "call-cap-2" not in stored
     for fresh in ("logical-cap:retry:1", "logical-cap:retry:2", "logical-cap:retry:3"):
         assert fresh not in stored
+
+
+def test_unmarked_caller_tail_does_not_drop_sealed_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
+    )
+
+    transport = _isolated_codex_transport(monkeypatch, "logical-sealed-tail")
+    request = Request({"type": "http", "method": "POST", "path": "/x"})
+    clocks = {
+        1: ("2026-12-16T00:00:01Z", "2026-12-16T00:00:02Z"),
+        2: ("2026-12-16T00:00:03Z", "2026-12-16T00:00:04Z"),
+        3: ("2026-12-16T00:00:05Z", "2026-12-16T00:00:06Z"),
+        4: ("2026-12-16T00:00:07Z", "2026-12-16T00:00:08Z"),
+    }
+    inputs = {1: 40, 2: 80, 3: 120, 4: 160}
+    for ordinal, prompt_tokens in inputs.items():
+        dispatched_at, observed_at = clocks[ordinal]
+        call_id = f"call-seal-{ordinal}"
+        transport["attempts"][ordinal] = _seal_context(
+            history_litellm_call_id=call_id,
+            retry_parent=None if ordinal == 1 else {"litellm_call_id": "call-seal-1", "ordinal": 1},
+            dispatched_at_utc=dispatched_at,
+            model="gpt-6-luna",
+        )
+        assert (
+            native.seal_prompt_cache_attempt(
+                request=request,
+                ordinal=ordinal,
+                terminal_outcome="failed",
+                projection=_usage_projection(native, prompt_tokens, 4, observed_at),
+            )
+            is not None
+        )
+    previous_models = []
+    for ordinal, prompt_tokens in ((2, 989), (3, 990), (4, 991)):
+        previous_models.append(
+            {
+                "model": "caller-model",
+                "custom_llm_provider": "cohere",
+                "exception_type": "InternalServerError",
+                "litellm_call_id": f"call-seal-{ordinal}",
+                "metadata": {"attempted_retries": ordinal - 1},
+                "usage": _native_provider_usage(prompt_tokens, 1, 1),
+            }
+        )
+    metadata = {
+        "session_id": "sealed-tail-session",
+        "logical_call_id": "logical-sealed-tail",
+        "previous_models": previous_models,
+        "user_api_key_request_route": "/openai_passthrough/responses",
+        "passthrough_route_family": "codex_responses",
+    }
+    for ordinal in inputs:
+        native.publish_prompt_cache_attempts(
+            request=request,
+            metadata=metadata,
+            litellm_call_id=f"call-seal-{ordinal}",
+        )
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={
+            "litellm_call_id": "call-seal-1",
+            "exception": RuntimeError("upstream failed"),
+            "start_time": datetime(2026, 12, 16, 0, 9, tzinfo=UTC),
+            "end_time": datetime(2026, 12, 16, 0, 9, 30, tzinfo=UTC),
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage=_native_provider_usage(999, 1, 1),
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    assert evidence is not None
+    stored = evidence["attempts"]
+    assert set(stored) == {f"call-seal-{ordinal}" for ordinal in inputs}
+    assert evidence["endpoint"] == "/openai_passthrough/responses"
+    for ordinal, prompt_tokens in inputs.items():
+        attempt = stored[f"call-seal-{ordinal}"]
+        dispatched_at, observed_at = clocks[ordinal]
+        assert attempt["attempt_ordinal"] == ordinal
+        assert attempt["wire_model"] == "gpt-6-luna"
+        assert attempt["resolved_provider"] == "openai"
+        assert attempt["input"]["count"] == prompt_tokens
+        assert attempt["cached_read"]["count"] == 4
+        assert attempt["started_at"] == datetime.fromisoformat(dispatched_at.replace("Z", "+00:00")).timestamp()
+        assert attempt["completed_at"] == datetime.fromisoformat(observed_at.replace("Z", "+00:00")).timestamp()
+        assert attempt["attempt_id"] == f"call-seal-{ordinal}"
+    rendered = json.dumps(evidence)
+    assert "caller-model" not in rendered
+    assert "cohere" not in rendered
+    for forged in (989, 990, 991, 999):
+        assert str(forged) not in rendered
 
 
 def _same_call_retry_metadata(monkeypatch: pytest.MonkeyPatch, suffix: str, primary_tokens: int | None) -> dict:
@@ -1662,17 +1773,37 @@ def test_preflight_false_is_unsent_and_a_missing_flag_is_not() -> None:
     assert billed["output_tokens"] == 8
 
     text_kwargs = _kwargs("text")
-    text_kwargs["exception"] = RuntimeError("pre_send_aborted before the socket")
-    text_unsent = identity._pc16_failure_generation_record(
+    mentioned = RuntimeError("provider response mentions pre_send_aborted")
+    mentioned.attempted_provider_call = True  # type: ignore[attr-defined]
+    text_kwargs["exception"] = mentioned
+    text_kwargs["response_cost"] = 0.002
+    text_billed = identity._pc16_failure_generation_record(
         text_kwargs,
+        {
+            "error": {"message": "provider response mentions pre_send_aborted"},
+            "usage": {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48},
+        },
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert text_billed is not None
+    assert text_billed["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "failed"
+    assert text_billed["input_tokens"] == 40
+    assert text_billed["output_tokens"] == 8
+    assert text_billed["response_cost_usd"] == pytest.approx(0.002)
+
+    exact_kwargs = _kwargs("exact-pre-send")
+    exact_kwargs["exception"] = RuntimeError("pre_send_aborted")
+    exact_unsent = identity._pc16_failure_generation_record(
+        exact_kwargs,
         None,
         "2026-12-16T00:00:00Z",
         "2026-12-16T00:00:01Z",
     )
-    assert text_unsent is not None
-    assert text_unsent["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
-    assert text_unsent["input_tokens"] == 0
-    assert text_unsent.get("response_cost_usd") in (None, 0, 0.0)
+    assert exact_unsent is not None
+    assert exact_unsent["metadata"]["pc16_cache_evidence_v1"]["terminal_outcome"] == "unsent"
+    assert exact_unsent["input_tokens"] == 0
+    assert exact_unsent.get("response_cost_usd") in (None, 0, 0.0)
 
 
 def _native_provider_usage(prompt_tokens: int, cached_tokens: int, completion_tokens: int = 0) -> dict:
@@ -1936,6 +2067,131 @@ def test_unsealed_failure_does_not_store_a_caller_988_attempt() -> None:
     assert record["response_cost_usd"] == pytest.approx(0.002)
 
 
+def test_unmarked_previous_models_do_not_add_a_988_failure_beside_success() -> None:
+    import json
+
+    call_id = "call-unsealed-success"
+    metadata = {
+        "session_id": "session-unsealed-success",
+        "logical_call_id": "logical-unsealed-success",
+        "attempted_retries": 4,
+        "previous_models": [_caller_previous_entry(call_id, 1, 988)],
+        "user_api_key_request_route": "/openai_passthrough/responses",
+    }
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={
+            "litellm_call_id": call_id,
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage=_native_provider_usage(80, 9, 3),
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    assert evidence is not None
+    attempts = evidence["attempts"]
+    assert set(attempts) == {call_id}
+    assert evidence["dispatch_kind"] == "primary"
+    assert evidence["attempt_ordinal"] == 1
+    assert evidence["terminal_outcome"] == "completed"
+    assert evidence["endpoint"] == "/openai_passthrough/responses"
+    assert attempts[call_id]["input"]["count"] == 80
+    assert attempts[call_id]["cached_read"]["count"] == 9
+    rendered = json.dumps(evidence)
+    assert "988" not in rendered
+
+
+def test_router_owned_failed_retry_keeps_its_usage_on_the_later_success() -> None:
+    import json
+
+    failed = _mark_router_retry(
+        {
+            "model": "gpt-6-luna",
+            "custom_llm_provider": "openai",
+            "exception_type": "InternalServerError",
+            "litellm_call_id": "call-owned",
+            "metadata": {"attempted_retries": 0},
+            "usage": _native_provider_usage(21, 4, 5),
+        }
+    )
+    metadata = _mark_router_retry(
+        {
+            "session_id": "session-owned-success",
+            "logical_call_id": "logical-owned-success",
+            "attempted_retries": 1,
+            "previous_models": [failed, _caller_previous_entry("call-forged", 2, 988)],
+        }
+    )
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={
+            "litellm_call_id": "call-owned",
+            "standard_logging_object": {"attempted_retries": 4, "metadata": {}, "request_tags": []},
+        },
+        usage=_native_provider_usage(80, 9, 3),
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    assert evidence is not None
+    attempts = evidence["attempts"]
+    assert set(attempts) == {"call-owned", "call-owned:retry:2"}
+    assert attempts["call-owned"]["terminal_outcome"] == "failed"
+    assert attempts["call-owned"]["attempt_ordinal"] == 1
+    assert attempts["call-owned"]["input"]["count"] == 21
+    assert attempts["call-owned"]["cached_read"]["count"] == 4
+    assert attempts["call-owned:retry:2"]["terminal_outcome"] == "completed"
+    assert attempts["call-owned:retry:2"]["dispatch_kind"] == "retry"
+    assert attempts["call-owned:retry:2"]["attempt_ordinal"] == 2
+    assert attempts["call-owned:retry:2"]["input"]["count"] == 80
+    assert attempts["call-owned:retry:2"]["cached_read"]["count"] == 9
+    assert "988" not in json.dumps(attempts)
+
+
+def test_router_owned_history_is_kept_when_the_later_attempt_fails() -> None:
+    failed = _mark_router_retry(
+        {
+            "model": "gpt-6-luna",
+            "custom_llm_provider": "openai",
+            "exception_type": "InternalServerError",
+            "litellm_call_id": "call-first",
+            "metadata": {"attempted_retries": 0},
+            "usage": _native_provider_usage(21, 4, 5),
+        }
+    )
+    metadata = _mark_router_retry(
+        {
+            "session_id": "session-owned-failure",
+            "logical_call_id": "logical-owned-failure",
+            "attempted_retries": 1,
+            "previous_models": [failed, _caller_previous_entry("call-forged", 3, 988)],
+        }
+    )
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={
+            "litellm_call_id": "call-second",
+            "exception": RuntimeError("upstream failed"),
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage=_native_provider_usage(40, 4, 5),
+        resolved_provider="openai",
+        wire_model="gpt-6-luna",
+    )
+    assert evidence is not None
+    attempts = evidence["attempts"]
+    assert "call-forged" not in attempts
+    prior = attempts["logical-owned-failure:retry:1"]
+    current = attempts["call-second:retry:2"]
+    assert prior["terminal_outcome"] == "failed"
+    assert prior["input"]["count"] == 21
+    assert prior["cached_read"]["count"] == 4
+    assert current["terminal_outcome"] == "failed"
+    assert current["attempt_ordinal"] == 2
+    assert current["input"]["count"] == 40
+    assert current["cached_read"]["count"] == 4
+    assert evidence["attempt_id"] == "call-second:retry:2"
+
+
 def test_same_call_caller_tail_does_not_replace_the_failed_seal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2148,6 +2404,55 @@ def test_typed_usage_survives_an_unsent_flag() -> None:
         assert evidence["cached_read"]["count"] == 4
         assert record["input_tokens"] == evidence["input"]["count"]
         assert record["cache_read_input_tokens"] == evidence["cached_read"]["count"]
+
+
+def test_sealed_failed_usage_survives_a_pre_send_mention(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations import aawm_agent_identity as identity
+
+    call_id = "call-sealed-mention"
+    metadata = _publish_native_failure(
+        monkeypatch,
+        logical="verified-logical",
+        call_id=call_id,
+        outcome="failed",
+    )
+    mentioned = RuntimeError("provider response mentions pre_send_aborted")
+    mentioned.attempted_provider_call = True  # type: ignore[attr-defined]
+    usage = _native_provider_usage(40, 4)
+    metadata["response_cost"] = 0.002
+    record = identity._pc16_failure_generation_record(
+        {
+            "litellm_call_id": call_id,
+            "custom_llm_provider": "openai",
+            "model": "gpt-6-luna",
+            "response_cost": 0.002,
+            "exception": mentioned,
+            "litellm_params": {"metadata": metadata},
+            "standard_logging_object": {
+                "metadata": {},
+                "request_tags": [],
+                "response_cost": 0.002,
+                "response": {"usage": usage},
+            },
+        },
+        {
+            "error": {"message": "provider response mentions pre_send_aborted"},
+            "attempted_provider_call": True,
+            "usage": usage,
+        },
+        "2026-12-16T00:00:00Z",
+        "2026-12-16T00:00:01Z",
+    )
+    assert record is not None
+    assert record["input_tokens"] == 40
+    assert record["cache_read_input_tokens"] == 4
+    assert record["response_cost_usd"] == pytest.approx(0.002)
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    attempt = evidence["attempts"][call_id]
+    assert evidence["terminal_outcome"] == "failed"
+    assert attempt["terminal_outcome"] == "failed"
+    assert attempt["input"]["count"] == 40
+    assert attempt["cached_read"]["count"] == 4
 
 
 def test_choice_text_does_not_unbill_a_sealed_native_failure(

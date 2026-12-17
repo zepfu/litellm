@@ -205,6 +205,24 @@ else:
     PreRoutingHookResponse = Any
 
 
+# Process token for retry fields this router wrote. A caller JSON value is not it.
+_ROUTER_OWNED_RETRY_KEY = "_aawm_router_owned_retry"
+_ROUTER_OWNED_RETRY_TOKEN = object()
+
+
+def router_owned_retry_marker() -> tuple[str, object]:
+    """Key and token that mark a retry dict written by this process."""
+
+    return _ROUTER_OWNED_RETRY_KEY, _ROUTER_OWNED_RETRY_TOKEN
+
+
+def mark_router_owned_retry(entry: dict) -> None:
+    """Mark one router retry write. Callers cannot copy the token."""
+
+    key, token = router_owned_retry_marker()
+    entry[key] = token
+
+
 class RoutingArgs(enum.Enum):
     ttl = 60  # 1min (RPM/TPM expire key)
 
@@ -5506,6 +5524,7 @@ class Router:
         )
         ## ADD RETRY TRACKING TO METADATA - used for spend logs retry tracking
         _metadata["attempted_retries"] = 0
+        mark_router_owned_retry(_metadata)
         _metadata[
             "max_retries"
         ] = num_retries  # Updated after overrides in exception handler
@@ -5600,6 +5619,7 @@ class Router:
                 try:
                     # Update retry tracking metadata before each retry attempt
                     _metadata["attempted_retries"] = current_attempt + 1
+                    mark_router_owned_retry(_metadata)
                     _metadata["max_retries"] = num_retries
                     # if the function call is successful, no exception will be raised and we'll break out of the loop
                     response = await self.make_call(original_function, *args, **kwargs)
@@ -6217,6 +6237,11 @@ class Router:
                     for metadata_k, metadata_v in kwargs[_metadata_var].items():
                         if metadata_k != "previous_models":
                             previous_model[k][metadata_k] = metadata_v  # type: ignore
+
+            # The entry token is not a routing input. It only identifies this write.
+            mark_router_owned_retry(previous_model)
+            if isinstance(kwargs.get(_metadata_var), dict):
+                mark_router_owned_retry(kwargs[_metadata_var])
 
             # check current size of self.previous_models, if it's larger than 3, remove the first element
             if len(self.previous_models) > 3:
