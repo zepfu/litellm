@@ -94,6 +94,7 @@ window_rows AS MATERIALIZED (
         -- the scan keeps only metadata keys this statement reads.
         CASE
             WHEN sh.metadata IS NULL THEN NULL
+            WHEN jsonb_typeof(sh.metadata) IS DISTINCT FROM 'object' THEN sh.metadata
             ELSE COALESCE((
                 SELECT jsonb_object_agg(closed_key, sh.metadata -> closed_key)
                 FROM unnest(ARRAY[
@@ -158,6 +159,7 @@ lookbehind_rows AS (
         -- the scan keeps only metadata keys this statement reads.
         CASE
             WHEN sh.metadata IS NULL THEN NULL
+            WHEN jsonb_typeof(sh.metadata) IS DISTINCT FROM 'object' THEN sh.metadata
             ELSE COALESCE((
                 SELECT jsonb_object_agg(closed_key, sh.metadata -> closed_key)
                 FROM unnest(ARRAY[
