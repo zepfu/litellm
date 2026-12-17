@@ -69,6 +69,11 @@ _STOCK_FORK_PORTABLE_COLLABORATION_CALLS = frozenset(
         "shutdown_agent",
     }
 )
+# A stock client exposes its hosted JavaScript REPL as the ``js`` function
+# tool in the ``mcp__cua_repl`` namespace. A closed exchange is plain
+# readable text history in the same way a completed ``exec`` exchange is.
+_STOCK_FORK_PORTABLE_JS_NAMESPACE = "mcp__cua_repl"
+_STOCK_FORK_PORTABLE_JS_TOOL_NAME = "js"
 _V1_NAMESPACES = frozenset(
     {
         "multi_agent_v1",
@@ -1217,7 +1222,21 @@ def _is_stock_fork_exec_exchange(
         and isinstance(call.get("input"), str)
         and isinstance(call.get("id"), str)
         and set(call) - {"type", "id", "call_id", "name", "input", "status"} == set()
-        and output.get("type") == "custom_tool_call_output"
+        and _is_stock_fork_completed_text_output(
+            output, call_id=call_id, output_type="custom_tool_call_output"
+        )
+    )
+
+
+def _is_stock_fork_completed_text_output(
+    output: Mapping[str, Any],
+    *,
+    call_id: str,
+    output_type: str,
+) -> bool:
+    """Match a closed output whose result is a list of plain text parts."""
+    return (
+        output.get("type") == output_type
         and output.get("call_id") == call_id
         and isinstance(output.get("id"), str)
         and isinstance(output.get("output"), list)
@@ -1232,17 +1251,42 @@ def _is_stock_fork_exec_exchange(
     )
 
 
+def _is_stock_fork_js_exchange(
+    call: Mapping[str, Any],
+    output: Mapping[str, Any],
+) -> bool:
+    """Match one completed stock ``mcp__cua_repl.js`` exchange by call id."""
+    call_id = call.get("call_id")
+    return (
+        call.get("type") == "function_call"
+        and call.get("namespace") == _STOCK_FORK_PORTABLE_JS_NAMESPACE
+        and call.get("name") == _STOCK_FORK_PORTABLE_JS_TOOL_NAME
+        and call.get("status") == "completed"
+        and isinstance(call_id, str)
+        and bool(call_id)
+        and isinstance(call.get("arguments"), str)
+        and isinstance(call.get("id"), str)
+        and set(call)
+        - {"type", "id", "call_id", "name", "namespace", "arguments", "status"}
+        == set()
+        and _is_stock_fork_completed_text_output(
+            output, call_id=call_id, output_type="function_call_output"
+        )
+    )
+
+
 def _pair_stock_fork_control_items(
     control_items: list[dict[str, Any]],
 ) -> list[tuple[dict[str, Any], dict[str, Any]]] | None:
     """Pair every inherited tool call with its immediately following output.
 
-    Each completed pair is portable history: the parent's ``exec`` exchanges
-    and its earlier collaboration calls (spawns, waits, messages) all closed
-    before this fork was created. Only the final pair may be the child's own
-    ``spawn_agent`` call, whose output is the stock ``aborted`` placeholder;
-    it is validated against the terminal assignment by the caller. Any
-    unmatched call, unmatched output, or non-adjacent pair is rejected.
+    Each completed pair is portable history: the parent's ``exec`` and
+    ``mcp__cua_repl.js`` exchanges and its earlier collaboration calls
+    (spawns, waits, messages) all closed before this fork was created. Only
+    the final pair may be the child's own ``spawn_agent`` call, whose output
+    is the stock ``aborted`` placeholder; it is validated against the
+    terminal assignment by the caller. Any unmatched call, unmatched output,
+    or non-adjacent pair is rejected.
     """
     pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     index = 0
@@ -1251,6 +1295,16 @@ def _pair_stock_fork_control_items(
         output = control_items[index + 1]
         if call.get("type") == "custom_tool_call":
             if not _is_stock_fork_exec_exchange(call, output):
+                return None
+            pairs.append((call, output))
+            index += 2
+            continue
+        if call.get("type") == "function_call" and (
+            call.get("namespace") == _STOCK_FORK_PORTABLE_JS_NAMESPACE
+        ):
+            # A ``js`` call is never the terminal spawn pair, so it must
+            # already have closed with plain text parts.
+            if not _is_stock_fork_js_exchange(call, output):
                 return None
             pairs.append((call, output))
             index += 2

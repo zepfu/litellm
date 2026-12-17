@@ -804,6 +804,7 @@ class TestCodexSelectorFirstChoice:
             "mismatched_output",
             "owner_conflict",
             "exec_output_extra_part_key",
+            "js_output_extra_part_key",
         ),
     )
     async def test_stock_fork_uses_initial_routing_only_for_portable_history(
@@ -915,6 +916,39 @@ class TestCodexSelectorFirstChoice:
                     ],
                 },
             )
+        elif variant == "js_output_extra_part_key":
+            # A stock ``mcp__cua_repl.js`` output part carries only ``type``
+            # and ``text``. An extra key is not portable history and must
+            # fail closed, exactly like an ``exec`` output part.
+            body["input"].insert(
+                0,
+                {
+                    "type": "function_call",
+                    "id": "fc_js",
+                    "call_id": "call_js",
+                    "namespace": "mcp__cua_repl",
+                    "name": "js",
+                    "status": "completed",
+                    "arguments": json.dumps(
+                        {"code": "await cua.getState()", "title": "Check state"}
+                    ),
+                },
+            )
+            body["input"].insert(
+                1,
+                {
+                    "type": "function_call_output",
+                    "id": "fco_js",
+                    "call_id": "call_js",
+                    "output": [
+                        {
+                            "type": "input_text",
+                            "text": "ready",
+                            "encrypted_content": "aawm_erp:v1:opaque",
+                        }
+                    ],
+                },
+            )
         effective_body = normalize_codex_collaboration_dispatch_body(body)
 
         if variant == "portable":
@@ -938,7 +972,8 @@ class TestCodexSelectorFirstChoice:
         self, monkeypatch
     ):
         """Observed 0.172.0 child shape: omitted fork_turns, inherited exec and
-        collaboration history, and a parent-only encrypted reasoning item.
+        collaboration history, a parent-only encrypted reasoning item, and
+        the 0.178.0 ``mcp__cua_repl.js`` inherited exchange.
 
         The fork must classify fresh, and the provider body must drop exactly
         the inherited reasoning item while preserving every visible item.
@@ -1032,6 +1067,27 @@ class TestCodexSelectorFirstChoice:
                 "output": json.dumps({"message": "Wait completed.", "timed_out": False}),
             },
         )
+        js_pair = (
+            {
+                "type": "function_call",
+                "id": "fc_js",
+                "call_id": "call_js",
+                "namespace": "mcp__cua_repl",
+                "name": "js",
+                "status": "completed",
+                # Literal 0.178.0 wire arguments.
+                "arguments": (
+                    '{"code":"await cua.getState()",'
+                    '"title":"Checking browser availability"}'
+                ),
+            },
+            {
+                "type": "function_call_output",
+                "id": "fco_js",
+                "call_id": "call_js",
+                "output": [{"type": "input_text", "text": "State: ready"}],
+            },
+        )
         opaque_reasoning = {
             "type": "reasoning",
             "id": "rs_parent",
@@ -1055,6 +1111,7 @@ class TestCodexSelectorFirstChoice:
                 },
                 {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": []},
                 *exec_pair,
+                *js_pair,
                 {
                     "type": "function_call_output",
                     "id": "fco_goal",
