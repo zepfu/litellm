@@ -3314,3 +3314,127 @@ async def test_router_fallback_keeps_the_failed_send_and_the_alt_success(
     assert "object at" not in rendered
     assert "caller-test" not in rendered
     assert "second-model" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("num_retries", "fallback_models", "max_fallbacks", "fail_budget", "seen", "rows", "spend_rows"),
+    [
+        (
+            0,
+            ["alt1", "alt2"],
+            3,
+            {"first-model": 9, "alt1": 9},
+            [("first-model", 0), ("alt1", 1), ("alt2", 2)],
+            [
+                ("first-model", "openai", "primary", "failed", 1, None),
+                ("alt1", "openai", "fallback", "failed", 2, None),
+                ("alt2", "openai", "fallback", "completed", 3, 80),
+            ],
+            2,
+        ),
+        (
+            1,
+            ["alt"],
+            1,
+            {"first-model": 9, "alt": 1},
+            [("first-model", 0), ("first-model", 0), ("alt", 1), ("alt", 1)],
+            [
+                ("first-model", "openai", "primary", "failed", 1, None),
+                ("first-model", "openai", "retry", "failed", 2, None),
+                ("alt", "openai", "fallback", "failed", 3, None),
+                ("alt", "openai", "fallback", "completed", 4, 80),
+            ],
+            4,
+        ),
+    ],
+)
+async def test_failed_fallback_keeps_every_prior_send(
+    monkeypatch: pytest.MonkeyPatch,
+    num_retries: int,
+    fallback_models: list[str],
+    max_fallbacks: int,
+    fail_budget: dict[str, int],
+    seen: list[tuple],
+    rows: list[tuple],
+    spend_rows: int,
+) -> None:
+    """A later model's restarted counter does not replace the first send."""
+
+    import litellm
+    from litellm import Router
+    from litellm.integrations.aawm_agent_identity import AawmAgentIdentity
+
+    async def _healthy_deployments(self, *args, **kwargs):
+        del self, args, kwargs
+        deployment = {
+            "model_info": {"id": "healthy-1"},
+            "litellm_params": {"model": "openai/demo"},
+        }
+        return [deployment], [deployment]
+
+    def _no_retry_wait(self, *args, **kwargs):
+        del self, args, kwargs
+        return 0
+
+    monkeypatch.setattr(Router, "_async_get_healthy_deployments", _healthy_deployments)
+    monkeypatch.setattr(Router, "_time_to_sleep_before_retry", _no_retry_wait)
+    monkeypatch.setattr("litellm.router.asyncio.sleep", _zero_router_sleep)
+    queued: list = []
+    monkeypatch.setattr(
+        "litellm.integrations.aawm_agent_identity._enqueue_session_history_record",
+        queued.append,
+    )
+    router = Router(
+        model_list=[],
+        num_retries=num_retries,
+        fallbacks=[{"first-model": list(fallback_models)}],
+        retry_after=0,
+    )
+    logger = AawmAgentIdentity()
+    calls: list[tuple] = []
+    remaining = dict(fail_budget)
+
+    async def original_function(**kwargs):
+        model = kwargs.get("model")
+        calls.append((model, kwargs.get("fallback_depth", 0)))
+        if remaining.get(model, 0) > 0:
+            remaining[model] -= 1
+            raise litellm.InternalServerError(
+                message="upstream failed",
+                llm_provider="openai",
+                model=model,
+            )
+        response = {
+            "id": f"resp-{model}",
+            "usage": {"prompt_tokens": 80, "completion_tokens": 1, "total_tokens": 81},
+        }
+        logger.log_success_event(
+            kwargs=_callback_copy(kwargs),
+            response_obj=response,
+            start_time="2026-12-16T00:00:00Z",
+            end_time="2026-12-16T00:00:02Z",
+        )
+        return response
+
+    await router.async_function_with_fallbacks(
+        max_fallbacks=max_fallbacks,
+        num_retries=num_retries,
+        model="first-model",
+        custom_llm_provider="openai",
+        litellm_call_id="first",
+        litellm_metadata={"session_id": "session-first"},
+        original_function=original_function,
+    )
+    assert calls == seen
+    evidence = _evidence_for(queued, "first", "completed")
+    assert _attempt_rows(evidence) == rows
+    assert evidence["logical_call_id"] == "first"
+    assert {item["logical_call_id"] for item in evidence["attempts"].values()} == {"first"}
+    assert len(evidence["attempts"]) == len(rows)
+    assert len({item["attempt_id"] for item in evidence["attempts"].values()}) == len(rows)
+    assert [row[4] for row in _attempt_rows(evidence)] == list(range(1, len(rows) + 1))
+    assert len(router.previous_models) == spend_rows
+    rendered = json.dumps(evidence)
+    assert "object at" not in rendered
+    assert "caller-test" not in rendered

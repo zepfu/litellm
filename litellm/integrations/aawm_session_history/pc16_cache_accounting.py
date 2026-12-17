@@ -1459,10 +1459,6 @@ _PC16_AUTO_REVIEW_ALIASES = frozenset(
     {"codex-auto-review", "auto-review", "chatgpt/codex-auto-review"}
 )
 _PC16_PROVIDER_SEND = "pc16_provider_send"
-# Router.log_retry pops only when the list is already longer than 3, then
-# appends, so the instance list holds four entries. Three distinct sealed
-# survivors are still the capped tail. Length alone is not that tail.
-_ROUTER_PREVIOUS_MODEL_CAP = 3
 _PC16_SESSION_RELATIONS = frozenset({"new_session", "idle_gap", "scope_change", "same_session", "unknown"})
 _CALLER_VALIDATION_KEYS = (
     "validation_marker",
@@ -3026,16 +3022,14 @@ def _nested_attempt_mappings(item: Mapping[str, Any]) -> list[Mapping[str, Any]]
     return found
 
 
-def _previous_attempt_ordinal(item: Mapping[str, Any]) -> int | None:
-    """Ordinal from the router's attempted_retries. A caller attempt_ordinal is not one."""
+def _invocation_history_kind(item: Mapping[str, Any], ordinal: int, original_model: Any) -> str:
+    """Kind from ordered history. A later model is a fallback, not a restarted primary."""
 
-    for source in _nested_attempt_mappings(item):
-        if "attempted_retries" not in source:
-            continue
-        retries = _int_or_none(source.get("attempted_retries"))
-        if retries is not None and retries >= 0:
-            return retries + 1
-    return None
+    if item.get("model") != original_model:
+        return "fallback"
+    if ordinal == 1:
+        return "primary"
+    return "retry"
 
 
 def _provider_shaped_usage(item: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -3086,7 +3080,6 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
     previous = _router_previous_entries(metadata, kwargs)
     if not previous:
         return []
-    capped = len(previous) >= _ROUTER_PREVIOUS_MODEL_CAP
     current_call = _clean_text(kwargs.get("litellm_call_id"))
     logical = (
         _clean_text(metadata.get("logical_call_id"))
@@ -3094,22 +3087,16 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
         or current_call
         or "attempt"
     )
+    # attempted_retries restarts on the next model. Position in this list does not.
+    original_model = previous[0].get("model")
     specs: list[dict[str, Any]] = []
-    for index, item in enumerate(previous, start=1):
+    for ordinal, item in enumerate(previous, start=1):
         if not isinstance(item, Mapping):
             continue
-        ordinal = _previous_attempt_ordinal(item)
-        if ordinal is None:
-            # A capped tail has already lost older attempts. Do not renumber
-            # the survivors as a new 1..3 series, and do not invent the dropped
-            # rows.
-            if capped:
-                continue
-            ordinal = index
         call_id = _previous_call_id(item)
         native_usage = _provider_shaped_usage(item)
         # Caller is_fallback and fallback_model_group do not reclassify a send.
-        kind = "primary" if ordinal == 1 else "retry"
+        kind = _invocation_history_kind(item, ordinal, original_model)
         outcome = (
             "cancelled"
             if _cancelled_dispatch(item.get("exception_type")) or _cancelled_dispatch(item.get("exception_string"))
