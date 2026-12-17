@@ -3317,28 +3317,39 @@ def _sealed_read_details(native_usage: Any) -> dict[str, Any] | None:
     return None
 
 
-def _callback_detail_key(usage: Any) -> str | None:
-    """Details key this callback already has. Absent stays absent."""
+def _usage_snapshot(usage: Any) -> dict[str, Any]:
+    """A private mapping. Nothing is written back onto ``usage``."""
 
     if isinstance(usage, Mapping):
-        for key in _OPENAI_DETAIL_KEYS:
-            if isinstance(usage.get(key), Mapping):
-                return key
-        return None
+        return dict(usage)
+    model_dump = getattr(usage, "model_dump", None)
+    if not callable(model_dump):
+        return {}
+    try:
+        dumped = model_dump(exclude_none=True)
+    except TypeError:
+        dumped = model_dump()
+    return dict(dumped) if isinstance(dumped, dict) else {}
+
+
+def _private_pc16_usage(usage: Any, details: Mapping[str, Any]) -> dict[str, Any]:
+    """Count view for this seal. The caller's usage instance stays as it was."""
+
+    private = _usage_snapshot(usage)
     for key in _OPENAI_DETAIL_KEYS:
-        value = _maybe(usage, key)
-        if isinstance(value, Mapping) or (value is not None and _field_is_set(usage, key)):
-            return key
-    return None
+        private.pop(key, None)
+    private["input_tokens_details"] = dict(details)
+    return private
 
 
 def _add_matched_native_read(usage: Any, native_usage: Any) -> Any:
-    """Reuse the callback usage and add only this seal's reported read.
+    """Return a private count view when this seal has the only trusted read.
 
     A missing partial callback and an unknown unstamped 0 are not trusted
     reads. A sealed 0 or a sealed positive count fills that gap. A trusted
     positive, explicit zero, or invalid callback read stays. No read on the
-    matched seal leaves the callback unchanged.
+    matched seal leaves the callback unchanged. The original usage object is
+    not given cached tokens or token-detail fields.
     """
 
     if usage is None or _trusted_callback_read(usage):
@@ -3346,11 +3357,7 @@ def _add_matched_native_read(usage: Any, native_usage: Any) -> Any:
     details = _sealed_read_details(native_usage)
     if details is None:
         return usage
-    key = _callback_detail_key(usage) or "input_tokens_details"
-    if isinstance(usage, Mapping):
-        return {**usage, key: details}
-    object.__setattr__(usage, key, details)
-    return usage
+    return _private_pc16_usage(usage, details)
 
 
 def _usage_for_matched_seal(

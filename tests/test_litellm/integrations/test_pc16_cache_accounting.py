@@ -3575,6 +3575,8 @@ def _attach_sealed(call_id: str, attempts: dict, usage, **kwargs_extra) -> dict:
 def test_matched_completed_seal_keeps_reported_zero_only_for_that_attempt() -> None:
     """Callback usage that would be unknown keeps this attempt's sealed 0."""
 
+    from openai.types.completion_usage import PromptTokensDetails
+
     from litellm.types.utils import Usage
 
     matched = _sealed_attempt(
@@ -3594,11 +3596,12 @@ def test_matched_completed_seal_keeps_reported_zero_only_for_that_attempt() -> N
     attempts = {"1": matched, "2": other}
     unknown_callback = {"prompt_tokens": 120, "prompt_tokens_details": {"cached_tokens": 0}}
     evidence = _attach_sealed("call-matched", attempts, unknown_callback)
-    usage_object = _attach_sealed(
-        "call-matched",
-        attempts,
-        Usage(prompt_tokens=120, completion_tokens=1),
+    typed = Usage(
+        prompt_tokens=120,
+        completion_tokens=1,
+        prompt_tokens_details=PromptTokensDetails(audio_tokens=11),
     )
+    usage_object = _attach_sealed("call-matched", attempts, typed)
     positive = _attach_sealed(
         "call-matched",
         attempts,
@@ -3630,6 +3633,11 @@ def test_matched_completed_seal_keeps_reported_zero_only_for_that_attempt() -> N
     assert usage_object["cached_read"]["state"] == "explicit_zero"
     assert usage_object["cached_read"]["count"] == 0
     assert usage_object["input"]["count"] == 120
+    assert (
+        type(typed.prompt_tokens_details).__name__ == "PromptTokensDetailsWrapper"
+        and typed.prompt_tokens_details.audio_tokens == 11
+        and "input_tokens_details" not in typed.__dict__
+    )
     assert positive["cached_read"]["state"] == "positive"
     assert positive["cached_read"]["count"] == 9
     assert invalid["cached_read"]["state"] == "invalid"
