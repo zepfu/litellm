@@ -136,7 +136,7 @@ null_start_count AS (
       AND sh.start_time IS NULL
       AND (b.session_filter IS NULL OR sh.session_id = b.session_filter)
 ),
-lookbehind_rows AS (
+lookbehind_rows AS MATERIALIZED (
     SELECT
         sh.id,
         sh.litellm_call_id,
@@ -257,7 +257,7 @@ session_floor AS (
         LIMIT 1
     ) AS older ON TRUE
 ),
-combined AS (
+combined AS NOT MATERIALIZED (
     SELECT * FROM window_rows
     UNION ALL
     SELECT * FROM lookbehind_rows
@@ -888,7 +888,92 @@ classed AS (
 ),
 measured AS MATERIALIZED (
     SELECT
-        classed.*,
+        classed.id,
+        classed.litellm_call_id,
+        classed.session_id,
+        classed.provider,
+        classed.model,
+        classed.inbound_model_alias,
+        classed.call_type,
+        classed.start_time,
+        classed.end_time,
+        classed.input_tokens,
+        classed.cache_read_input_tokens,
+        classed.provider_cache_status,
+        classed.provider_cache_miss,
+        classed.provider_cache_miss_reason,
+        classed.response_cost_usd,
+        classed.litellm_fork_version,
+        classed.client_name,
+        classed.client_user_agent,
+        classed.llm_upstream_elapsed_ms,
+        classed.empty_completion_failure,
+        classed.is_compact_summary,
+        classed.scan_role,
+        classed.attempt_map_size,
+        classed.attempts_with_clock,
+        classed.attempts_with_clock_key,
+        (classed.evidence IS NULL) AS evidence_missing,
+        classed.attempt_conflict,
+        classed.mirrored,
+        classed.attempt_key,
+        classed.dedup_account,
+        classed.codex_attempt_ordinal,
+        classed.dedup_key,
+        classed.since_ts,
+        classed.until_ts,
+        classed.comparison_gap_seconds,
+        classed.provider_filter,
+        classed.model_filter,
+        classed.endpoint_filter,
+        classed.alias_filter,
+        classed.account_filter,
+        classed.revision_filter,
+        classed.workload_filter,
+        classed.phase_filter,
+        classed.attempt_filter,
+        classed.classification->>'session_relation' AS session_relation,
+        classed.comparison,
+        classed.attempt_id,
+        classed.logical_call_id,
+        classed.dispatch_kind,
+        classed.terminal_outcome,
+        classed.cached_state,
+        classed.cached_presence,
+        classed.cached_count,
+        classed.input_presence,
+        classed.input_count_native,
+        classed.write_presence_native,
+        classed.write_count_native,
+        classed.started_epoch,
+        classed.completed_epoch,
+        classed.dispatch_ts,
+        classed.complete_ts,
+        classed.provider_name,
+        classed.model_name,
+        classed.endpoint_name,
+        classed.alias_name,
+        classed.account_scope,
+        classed.codex_pred_call_id,
+        classed.codex_pred_ordinal,
+        classed.attempt_ordinal,
+        classed.in_window,
+        classed.revision_name,
+        classed.workload_name,
+        classed.workload_source_name,
+        classed.producer_phase,
+        classed.explicit_ff,
+        classed.comp_reason,
+        classed.wanted_pred,
+        classed.link_mode,
+        classed.history_confidence,
+        classed.history_reason,
+        classed.row_estimate_quality,
+        classed.paid_state,
+        classed.free_route,
+        classed.codex_via_grok,
+        classed.attempt_class,
+        classed.token_source,
         (
             classed.attempt_class IN ('sent', 'retry', 'fallback', 'failed')
             AND classed.dispatch_ts IS NOT NULL
@@ -1095,7 +1180,7 @@ codex_ranked AS (
         ) AS pred_rank
     FROM with_lag AS current_row
     JOIN pred_keys AS pred
-      ON current_row.evidence IS NULL
+      ON current_row.evidence_missing
      AND current_row.codex_pred_call_id IS NOT NULL
      AND pred.call_id = current_row.codex_pred_call_id
      AND current_row.session_id IS NOT NULL
@@ -1266,8 +1351,8 @@ phased AS (
             WHEN evaluated.producer_phase IN ('compaction', 'post_compaction')
             THEN evaluated.producer_phase
             WHEN evaluated.comp_reason = 'compaction_boundary' THEN 'post_compaction'
-            WHEN evaluated.classification->>'session_relation' = 'new_session' THEN 'cold'
-            WHEN evaluated.classification->>'session_relation' = 'idle_gap' THEN 'cold'
+            WHEN evaluated.session_relation = 'new_session' THEN 'cold'
+            WHEN evaluated.session_relation = 'idle_gap' THEN 'cold'
             WHEN (
                 evaluated.wanted_pred IS NOT NULL
                 OR evaluated.codex_pred_call_id IS NOT NULL
@@ -1289,7 +1374,7 @@ phased AS (
              AND NOT evaluated.identity_switched
              AND (
                 (
-                    evaluated.evidence IS NULL
+                    evaluated.evidence_missing
                     AND evaluated.wanted_pred IS NULL
                     AND evaluated.codex_pred_call_id IS NULL
                 )
@@ -1303,8 +1388,8 @@ phased AS (
             WHEN evaluated.comp_reason = 'scope_mismatch'
               OR evaluated.identity_switched IS TRUE
             THEN 'unknown'
-            WHEN evaluated.classification->>'session_relation' = 'new_session' THEN 'new'
-            WHEN evaluated.classification->>'session_relation' = 'idle_gap' THEN 'idle'
+            WHEN evaluated.session_relation = 'new_session' THEN 'new'
+            WHEN evaluated.session_relation = 'idle_gap' THEN 'idle'
             WHEN (
                 evaluated.wanted_pred IS NOT NULL
                 OR evaluated.codex_pred_call_id IS NOT NULL
@@ -1325,7 +1410,7 @@ phased AS (
              AND NOT evaluated.identity_switched
              AND (
                 (
-                    evaluated.evidence IS NULL
+                    evaluated.evidence_missing
                     AND evaluated.wanted_pred IS NULL
                     AND evaluated.codex_pred_call_id IS NULL
                 )
@@ -1401,9 +1486,9 @@ labeled AS (
     SELECT
         population.*,
         CASE
-            WHEN population.evidence IS NULL AND population.pred_row_id IS NOT NULL
+            WHEN population.evidence_missing AND population.pred_row_id IS NOT NULL
             THEN 'inferred_session_order'
-            WHEN population.evidence IS NULL THEN 'missing_producer_evidence'
+            WHEN population.evidence_missing THEN 'missing_producer_evidence'
             ELSE population.history_reason
         END AS group_history_reason
     FROM population
@@ -1850,7 +1935,7 @@ SELECT jsonb_build_object(
                     END,
                     'outcome', miss_rows.outcome,
                     'miss_reason', CASE
-                        WHEN miss_rows.evidence IS NOT NULL
+                        WHEN NOT miss_rows.evidence_missing
                          AND miss_rows.cached_presence = 'present'
                          AND miss_rows.cached_state = 'explicit_zero'
                          AND miss_rows.cached_count = 0
