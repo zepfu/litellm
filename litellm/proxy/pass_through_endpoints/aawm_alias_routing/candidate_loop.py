@@ -161,6 +161,30 @@ from .state import (
     validate_alias_family,
 )
 
+
+def _make_issued_reasoning_proof_observer(
+    *, session_affinity: Any, session_key: str, candidate: Mapping[str, Any]
+) -> Any:
+    candidate_snapshot = dict(candidate)
+
+    async def observe(event_type: str, event_payload: dict[str, Any]) -> None:
+        if event_type != "response.output_item.done":
+            return
+        item = event_payload.get("item")
+        encrypted = (
+            item.get("encrypted_content")
+            if isinstance(item, Mapping) and item.get("type") == "reasoning"
+            else None
+        )
+        if isinstance(encrypted, str) and encrypted:
+            await session_affinity.record_issued_reasoning_proof(
+                session_key=session_key,
+                encrypted_content=encrypted,
+                candidate=candidate_snapshot,
+            )
+
+    return observe
+
 _MAX_ATTEMPT_FAILURE_PHASE_LENGTH = 128
 _ALPHA_PROBE_INJECTION_COUNT_STATE_KEY = (
     "aawm_openai_alpha_probe_injection_count"
@@ -5111,6 +5135,26 @@ async def handle_alias_route(  # noqa: PLR0915
                                 request=request,
                                 attributes=owner_attributes,
                                 candidate=candidate,
+                            )
+
+                        # The Responses adapter exposes its wire trace before the
+                        # body is sent. Record only reasoning ciphertext observed
+                        # after the corresponding ASGI send succeeds.
+                        wire_trace = getattr(response, "wire_trace", None)
+                        register_body_delivery = getattr(
+                            wire_trace, "register_body_delivery_callback", None
+                        )
+                        if (
+                            callable(register_body_delivery)
+                            and selection.get("session_key")
+                            and sa.is_codex_grok_native_responses_candidate(candidate)
+                        ):
+                            register_body_delivery(
+                                _make_issued_reasoning_proof_observer(
+                                    session_affinity=sa,
+                                    session_key=selection["session_key"],
+                                    candidate=candidate,
+                                )
                             )
 
                         if getattr(

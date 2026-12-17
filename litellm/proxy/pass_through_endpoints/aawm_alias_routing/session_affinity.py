@@ -2665,12 +2665,24 @@ def owner_record_as_affinity_hint(
     attrs = _owner_attributes(owner_record)
     if not attrs:
         return None
+    return owner_attributes_as_affinity_hint(
+        attrs, preserve_account_identity=preserve_account_identity
+    )
+
+
+def owner_attributes_as_affinity_hint(
+    attrs: Mapping[str, Any],
+    *,
+    preserve_account_identity: bool = False,
+    affinity_state_source: str = "session_owner",
+) -> dict[str, Any] | None:
+    """Build the same route/account pin from server-owned owner attributes."""
     affinity: dict[str, Any] = {
         "provider": _canonical_session_owner_provider(attrs) or attrs.get("provider"),
         "model": attrs.get("model"),
         "route_family": attrs.get("route_family"),
         "last_resort": False,
-        "affinity_state_source": "session_owner",
+        "affinity_state_source": affinity_state_source,
     }
     managed_xai_oauth = (
         str(attrs.get("provider") or "").strip().lower() == "xai"
@@ -2771,6 +2783,80 @@ async def _get_redis_cache() -> tuple[Optional[Any], Optional[str]]:
     if redis_cache is None:
         return None, "session_owner: durable cache missing redis_cache"
     return redis_cache, None
+
+
+_ISSUED_REASONING_PROOF_TTL_SECONDS = 120
+_ISSUED_REASONING_PROOF_PREFIX = "aawm:responses:issued_reasoning:v1:"
+
+
+def _issued_reasoning_cache_key(session_key: str, encrypted_content: str) -> str:
+    scope = json.dumps(
+        [session_key, hashlib.sha256(encrypted_content.encode("utf-8")).hexdigest()],
+        separators=(",", ":"),
+    )
+    return _ISSUED_REASONING_PROOF_PREFIX + hashlib.sha256(scope.encode()).hexdigest()
+
+
+async def record_issued_reasoning_proof(
+    *, session_key: Any, encrypted_content: str, candidate: Mapping[str, Any]
+) -> bool:
+    """Record short-lived server evidence for reasoning sent to a client."""
+    session = _clean_identity_str(session_key)
+    if (
+        session is None
+        or not isinstance(encrypted_content, str)
+        or not encrypted_content
+        or not is_codex_grok_native_responses_candidate(candidate)
+    ):
+        return False
+    producer = build_session_owner_attributes(candidate=candidate)
+    if not all(producer.get(field) for field in ("provider", "model", "route_family")):
+        return False
+    redis_cache, error = await _get_redis_cache()
+    if error is not None or redis_cache is None:
+        return False
+    cache_key = _issued_reasoning_cache_key(session, encrypted_content)
+    value = {
+        "proof_hash": hashlib.sha256(encrypted_content.encode("utf-8")).hexdigest(),
+        "producer": producer,
+    }
+    try:
+        await redis_cache.async_set_cache(
+            key=cache_key, value=value, ttl=_ISSUED_REASONING_PROOF_TTL_SECONDS,
+            nx=False, raise_on_error=True,
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def consume_issued_reasoning_proof(
+    *, session_key: Any, encrypted_content: str
+) -> Payload | None:
+    """Read the matching server-issued proof for this authenticated session key."""
+    session = _clean_identity_str(session_key)
+    if session is None or not isinstance(encrypted_content, str) or not encrypted_content:
+        return None
+    redis_cache, error = await _get_redis_cache()
+    if error is not None or redis_cache is None:
+        return None
+    try:
+        key = _issued_reasoning_cache_key(session, encrypted_content)
+        value = await redis_cache.async_get_cache(key=key)
+        if not isinstance(value, Mapping):
+            return None
+        expected_hash = hashlib.sha256(encrypted_content.encode("utf-8")).hexdigest()
+        if value.get("proof_hash") != expected_hash:
+            return None
+        producer = value.get("producer")
+        return (
+            cast(Payload, producer)
+            if isinstance(producer, Mapping)
+            and is_codex_grok_native_responses_candidate(producer)
+            else None
+        )
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _namespaced_key(redis_cache: Any, cache_key: str) -> str:
@@ -5087,6 +5173,14 @@ def _is_native_xai_owner_attributes(attributes: Mapping[str, Any]) -> bool:
     provider = str(attributes.get("provider") or "").strip().lower()
     route_family = str(attributes.get("route_family") or "").strip().lower()
     return provider == "xai" and route_family == GROK_NATIVE_OAUTH_ROUTE_FAMILY
+
+
+def is_codex_grok_native_responses_candidate(candidate: Mapping[str, Any]) -> bool:
+    return (
+        str(candidate.get("provider") or "").strip().lower() == "xai"
+        and str(candidate.get("route_family") or "").strip().lower()
+        == "codex_grok_native_responses_adapter"
+    )
 
 
 def _is_managed_xai_oauth_owner_attributes(attributes: Mapping[str, Any]) -> bool:

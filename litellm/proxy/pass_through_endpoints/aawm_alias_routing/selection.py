@@ -99,6 +99,24 @@ from .state import alias_routing_state
 
 _aawm_selection = sys.modules[__name__]
 
+
+def _extract_single_encrypted_reasoning_item(request_body: Mapping[str, Any]) -> str | None:
+    """Return the sole opaque reasoning item, preserving surrounding messages."""
+    if request_body.get("previous_response_id"):
+        return None
+    items = request_body.get("input")
+    if not isinstance(items, list):
+        return None
+    reasoning = [
+        item
+        for item in items
+        if isinstance(item, Mapping) and item.get("type") == "reasoning"
+    ]
+    if len(reasoning) != 1:
+        return None
+    encrypted = reasoning[0].get("encrypted_content")
+    return encrypted if isinstance(encrypted, str) and encrypted else None
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -7251,6 +7269,48 @@ async def _select_codex_auto_agent_candidate(  # noqa: PLR0915
     affinity_selection_reason = (
         _codex_oauth_mod._codex_oauth_affinity_selection_reason(affinity) if affinity is not None else None
     )
+    if (
+        provider_owned_continuation
+        and affinity is None
+        and session_owner_record is None
+        and session_key is not None
+        and _has_continuation_state(request_body)
+    ):
+        encrypted_reasoning = _aawm_selection._extract_single_encrypted_reasoning_item(
+            request_body
+        )
+        if encrypted_reasoning is not None:
+            input_items = request_body.get("input")
+            reasoning_removed = False
+            remaining_items = []
+            for item in (input_items if isinstance(input_items, list) else ()):
+                if (
+                    not reasoning_removed
+                    and isinstance(item, Mapping)
+                    and item.get("type") == "reasoning"
+                    and item.get("encrypted_content") == encrypted_reasoning
+                ):
+                    reasoning_removed = True
+                    continue
+                remaining_items.append(item)
+            request_without_issued_reasoning = dict(request_body)
+            request_without_issued_reasoning["input"] = remaining_items
+            assert _has_continuation_state is not None
+            if _has_continuation_state(request_without_issued_reasoning):
+                encrypted_reasoning = None
+        if encrypted_reasoning is not None:
+            producer = await sa.consume_issued_reasoning_proof(
+                session_key=session_key,
+                encrypted_content=encrypted_reasoning,
+            )
+            if producer is not None:
+                affinity = sa.owner_attributes_as_affinity_hint(
+                    producer,
+                    preserve_account_identity=True,
+                    affinity_state_source="issued_reasoning_proof",
+                )
+                if affinity is not None:
+                    affinity["affinity_state_source"] = "issued_reasoning_proof"
     ohmypi_client_history_without_owner = (
         _normalize_tui_family(client_product_label) == "ohmypi"
         and affinity is None
