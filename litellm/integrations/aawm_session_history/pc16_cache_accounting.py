@@ -507,7 +507,9 @@ def _cached_read(usage: Any, metadata: Mapping[str, Any] | None) -> dict[str, An
             candidates.append(parsed)
     elif state == "unknown":
         parsed = _exact_int(raw_openai)
-        if parsed is not None and parsed > 0:
+        if parsed is not None and parsed < 0:
+            saw_invalid = True
+        elif parsed is not None and parsed > 0:
             candidates.append(parsed)
 
     # A reconstructed 0 must not override a stamped missing. An inferred
