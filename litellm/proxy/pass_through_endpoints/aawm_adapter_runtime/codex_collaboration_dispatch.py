@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, MutableSequence, Optional
@@ -74,6 +75,18 @@ _STOCK_FORK_PORTABLE_COLLABORATION_CALLS = frozenset(
 # readable text history in the same way a completed ``exec`` exchange is.
 _STOCK_FORK_PORTABLE_JS_NAMESPACE = "mcp__cua_repl"
 _STOCK_FORK_PORTABLE_JS_TOOL_NAME = "js"
+# A stock client yields a long-running ``exec`` by closing its output with
+# a plain string that names the background cell, then polls it with the
+# unnamespaced native ``wait`` function. Both are closed readable history.
+_STOCK_FORK_YIELDED_EXEC_OUTPUT_PATTERN = re.compile(
+    r"\AScript running with cell ID [A-Za-z0-9_]+:\d+\n"
+    r"Wall time \d+(?:\.\d+)? seconds\n"
+    r"Output:\n\Z"
+)
+_STOCK_FORK_WAIT_ALLOWED_ARGUMENT_KEYS = frozenset(
+    {"cell_id", "max_tokens", "terminate", "yield_time_ms"}
+)
+_STOCK_FORK_WAIT_CELL_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_]+:\d+\Z")
 _V1_NAMESPACES = frozenset(
     {
         "multi_agent_v1",
@@ -1211,7 +1224,12 @@ def _is_stock_fork_exec_exchange(
     call: Mapping[str, Any],
     output: Mapping[str, Any],
 ) -> bool:
-    """Match one completed stock ``exec`` exchange by call id and order."""
+    """Match one completed stock ``exec`` exchange by call id and order.
+
+    A finished exec returns a list of plain text parts. A yielded exec is
+    also completed, but its result is the plain string naming the
+    background cell that the native ``wait`` function later polls.
+    """
     call_id = call.get("call_id")
     return (
         call.get("type") == "custom_tool_call"
@@ -1222,9 +1240,28 @@ def _is_stock_fork_exec_exchange(
         and isinstance(call.get("input"), str)
         and isinstance(call.get("id"), str)
         and set(call) - {"type", "id", "call_id", "name", "input", "status"} == set()
-        and _is_stock_fork_completed_text_output(
-            output, call_id=call_id, output_type="custom_tool_call_output"
+        and (
+            _is_stock_fork_completed_text_output(
+                output, call_id=call_id, output_type="custom_tool_call_output"
+            )
+            or _is_stock_fork_yielded_exec_output(output, call_id=call_id)
         )
+    )
+
+
+def _is_stock_fork_yielded_exec_output(
+    output: Mapping[str, Any],
+    *,
+    call_id: str,
+) -> bool:
+    """Match a yielded ``exec`` result, the stock cell placeholder string."""
+    return (
+        output.get("type") == "custom_tool_call_output"
+        and output.get("call_id") == call_id
+        and isinstance(output.get("id"), str)
+        and isinstance(output.get("output"), str)
+        and _STOCK_FORK_YIELDED_EXEC_OUTPUT_PATTERN.match(output["output"]) is not None
+        and set(output) - {"type", "id", "call_id", "output"} == set()
     )
 
 
@@ -1275,6 +1312,58 @@ def _is_stock_fork_js_exchange(
     )
 
 
+def _is_stock_fork_native_wait_call(call: Mapping[str, Any]) -> bool:
+    """Match the unnamespaced native ``wait`` used to poll a yielded cell."""
+    if (
+        call.get("type") != "function_call"
+        or call.get("name") != "wait"
+        or call.get("namespace") is not None
+        or call.get("status") != "completed"
+        or set(call)
+        - {"type", "id", "call_id", "name", "namespace", "arguments", "status"}
+        != set()
+        or not isinstance(call.get("id"), str)
+        or not isinstance(call.get("call_id"), str)
+        or not call["call_id"]
+        or not isinstance(call.get("arguments"), str)
+    ):
+        return False
+    try:
+        args = json.loads(
+            call["arguments"], object_pairs_hook=_duplicate_rejecting_object
+        )
+    except (TypeError, ValueError, RecursionError, CodexCollaborationDispatchError):
+        return False
+    return (
+        isinstance(args, dict)
+        and "cell_id" in args
+        and args.keys() - _STOCK_FORK_WAIT_ALLOWED_ARGUMENT_KEYS == set()
+        and isinstance(args["cell_id"], str)
+        and _STOCK_FORK_WAIT_CELL_ID_PATTERN.match(args["cell_id"]) is not None
+        and _is_stock_fork_wait_number(args, "max_tokens")
+        and _is_stock_fork_wait_number(args, "yield_time_ms")
+        and ("terminate" not in args or isinstance(args["terminate"], bool))
+    )
+
+
+def _is_stock_fork_wait_number(args: Mapping[str, Any], name: str) -> bool:
+    return name not in args or (
+        isinstance(args[name], (int, float))
+        and not isinstance(args[name], bool)
+        and math.isfinite(args[name])
+    )
+
+
+def _is_stock_fork_native_wait_output(
+    output: Mapping[str, Any],
+    call: Mapping[str, Any],
+) -> bool:
+    """Match a completed native ``wait`` result, a list of plain text parts."""
+    return _is_stock_fork_completed_text_output(
+        output, call_id=call["call_id"], output_type="function_call_output"
+    )
+
+
 def _pair_stock_fork_control_items(
     control_items: list[dict[str, Any]],
 ) -> list[tuple[dict[str, Any], dict[str, Any]]] | None:
@@ -1295,6 +1384,16 @@ def _pair_stock_fork_control_items(
         output = control_items[index + 1]
         if call.get("type") == "custom_tool_call":
             if not _is_stock_fork_exec_exchange(call, output):
+                return None
+            pairs.append((call, output))
+            index += 2
+            continue
+        if _is_stock_fork_native_wait_call(call):
+            # The native wait polls a background exec cell. It is never the
+            # terminal spawn pair and has already closed with plain text
+            # parts. Its yielded exec may be absent when the client
+            # compacted earlier history, so the pair is validated alone.
+            if not _is_stock_fork_native_wait_output(output, call):
                 return None
             pairs.append((call, output))
             index += 2
