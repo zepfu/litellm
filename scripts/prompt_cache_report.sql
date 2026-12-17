@@ -47,7 +47,7 @@ parsed AS (
         COALESCE(NULLIF(raw->>'comparison_gap_seconds', '')::numeric, 600) AS comparison_gap_seconds
     FROM params
 ),
-bounds AS (
+bounds AS NOT MATERIALIZED (
     SELECT
         parsed.*,
         (
