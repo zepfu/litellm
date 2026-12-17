@@ -214,6 +214,12 @@ class _FakeRedisCache:
                 raise
             return None
 
+    async def async_get_cache(self, key: str) -> Any:
+        return self._get_cache_logic(await self._client.get(self.check_and_fix_namespace(key=key)))
+
+    async def async_delete_cache(self, key: str) -> Any:
+        return await self._client.delete(self.check_and_fix_namespace(key=key))
+
 
 class _FakeDualCache:
     def __init__(self, redis_cache: Optional[_FakeRedisCache]) -> None:
@@ -225,6 +231,56 @@ def _patch_dual(redis_cache: Optional[_FakeRedisCache]):
     return patch.object(
         durable_mod, "get_aawm_alias_routing_dual_cache", return_value=dual
     )
+
+
+@pytest.mark.asyncio
+async def test_issued_grok_reasoning_proof_is_session_and_ciphertext_scoped() -> None:
+    redis = _FakeRedisCache()
+    candidate = {
+        "provider": "xai",
+        "model": "grok-4.7",
+        "route_family": "codex_grok_native_responses_adapter",
+        "xai_oauth_account_hash": "account-hash",
+        "xai_oauth_account_label": "account-label",
+        "xai_oauth_lane_key": "account-lane",
+    }
+    with _patch_dual(redis):
+        assert await sa.record_issued_reasoning_proof(
+            session_key="caller-bound-session-key",
+            encrypted_content="encrypted-issued-token",
+            candidate=candidate,
+        )
+        assert await sa.consume_issued_reasoning_proof(
+            session_key="different-session-key",
+            encrypted_content="encrypted-issued-token",
+        ) is None
+        producer = await sa.consume_issued_reasoning_proof(
+            session_key="caller-bound-session-key",
+            encrypted_content="encrypted-issued-token",
+        )
+        assert producer is not None
+        assert producer["provider"] == "xai"
+        assert producer["model"] == "grok-4.7"
+        assert producer["route_family"] == "codex_grok_native_responses_adapter"
+        assert producer["account_hash"] == "account-hash"
+        assert await sa.consume_issued_reasoning_proof(
+            session_key="caller-bound-session-key",
+            encrypted_content="encrypted-issued-token",
+        ) == producer
+        assert await sa.consume_issued_reasoning_proof(
+            session_key="caller-bound-session-key",
+            encrypted_content="unmatched-client-ciphertext",
+        ) is None
+
+
+@pytest.mark.asyncio
+async def test_issued_reasoning_proof_rejects_non_native_grok_producer() -> None:
+    with _patch_dual(_FakeRedisCache()):
+        assert not await sa.record_issued_reasoning_proof(
+            session_key="caller-bound-session-key",
+            encrypted_content="encrypted-issued-token",
+            candidate={"provider": "openai", "model": "gpt-4o", "route_family": "openai_responses"},
+        )
 
 
 def _full_attrs(**over: Any) -> dict[str, Any]:

@@ -73,6 +73,118 @@ def _candidate(provider: str = "openai", model: str = "gpt-4o", last_resort: boo
     }
 
 
+def test_extract_single_encrypted_reasoning_rejects_mixed_continuation_state() -> None:
+    body = {
+        "input": [
+            {"type": "message", "role": "developer", "content": "instructions"},
+            {
+                "type": "reasoning",
+                "id": "rs_opaque",
+                "summary": [],
+                "encrypted_content": "server-issued-ciphertext",
+            },
+            {"type": "message", "role": "user", "content": "continue"},
+        ],
+    }
+
+    assert selection._extract_single_encrypted_reasoning_item(body) == "server-issued-ciphertext"
+    mixed = {**body, "previous_response_id": "resp_previous"}
+    assert selection._extract_single_encrypted_reasoning_item(mixed) is None
+    body["input"].append(
+        {"type": "reasoning", "id": "rs_unmatched", "encrypted_content": "other"}
+    )
+    assert selection._extract_single_encrypted_reasoning_item(body) is None
+
+
+@pytest.mark.asyncio
+async def test_issued_reasoning_proof_selects_matching_native_grok_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import codex_oauth
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import session_affinity as sa
+
+    producer = {
+        "provider": "xai",
+        "model": "xai/grok-4.7",
+        "route_family": "codex_grok_native_responses_adapter",
+        "account_label": "account1",
+        "account_hash": "hash-account-1",
+        "account_lane": "xai:account1",
+    }
+    candidate = {**producer, "last_resort": False}
+    state = {
+        "candidate": candidate,
+        "lane_key": "xai:account1",
+        "cooldown_seconds": 0.0,
+        "skip_reason": None,
+        "cooldown_state_source": "local_fallback",
+    }
+    body = {
+        "model": "basic",
+        "client_metadata": {"thread_id": "grok-thread"},
+        "input": [
+            {"type": "message", "role": "developer", "content": "instructions"},
+            {"type": "reasoning", "id": "rs_issued", "summary": [], "encrypted_content": "cipher"},
+            {"type": "message", "role": "user", "content": "continue"},
+        ],
+    }
+    monkeypatch.setattr(sa, "get_session_owner_record", AsyncMock(return_value=(None, "owner-key", None)))
+    monkeypatch.setattr(sa, "consume_issued_reasoning_proof", AsyncMock(return_value=producer))
+    monkeypatch.setattr(codex_oauth, "_load_request_codex_oauth_inventory", AsyncMock(return_value=None))
+    _set_selection_runtime_value("_resolve_codex_session_key", lambda *_a, **_kw: "session-key", monkeypatch)
+    _set_selection_runtime_value(
+        "_has_continuation_state",
+        lambda value: bool(value.get("previous_response_id"))
+        or any(isinstance(item, dict) and item.get("type") == "reasoning" for item in value.get("input", [])),
+        monkeypatch,
+    )
+    _set_selection_runtime_value("_has_account_bound_state", lambda _value: False, monkeypatch)
+    _set_selection_runtime_value(
+        "_apply_codex_oauth_inventory_affinity_policy",
+        lambda affinity, inventory=None, *, account_bound=False: affinity,
+        monkeypatch,
+    )
+    _set_selection_runtime_value("_find_codex_auto_agent_affinity_candidate", lambda *_a, **_kw: candidate, monkeypatch)
+    _set_selection_runtime_value(
+        "_build_codex_auto_agent_affinity_candidate_state",
+        AsyncMock(return_value=state),
+        monkeypatch,
+    )
+    _set_selection_candidates((candidate,))
+
+    result = await selection._select_codex_auto_agent_candidate(
+        request=_make_request(), request_body=body
+    )
+
+    assert result["candidate"]["route_family"] == "codex_grok_native_responses_adapter"
+    assert result["session_owner_decision"] == "unowned"
+    assert result["selection_reason"] == "session_affinity"
+    proof_lookup = sa.consume_issued_reasoning_proof
+    proof_lookup.assert_awaited_once_with(
+        session_key="session-key", encrypted_content="cipher"
+    )
+
+    proof_lookup.reset_mock(return_value=True)
+    proof_lookup.return_value = None
+    with pytest.raises(HTTPException) as unmatched:
+        await selection._select_codex_auto_agent_candidate(
+            request=_make_request(), request_body=body
+        )
+    assert unmatched.value.detail["failure_phase"] == "session_owner_continuation_no_owner_affinity"
+    proof_lookup.assert_awaited_once_with(
+        session_key="session-key", encrypted_content="cipher"
+    )
+
+    proof_lookup.reset_mock(return_value=True)
+    mixed_state_body = {**body, "previous_response_id": "resp_other"}
+    with pytest.raises(HTTPException) as mixed_state:
+        await selection._select_codex_auto_agent_candidate(
+            request=_make_request(), request_body=mixed_state_body
+        )
+    assert mixed_state.value.detail["failure_phase"] == "session_owner_continuation_no_owner_affinity"
+    proof_lookup.assert_not_awaited()
+
+
 def _nvidia_candidate(model: str) -> dict[str, Any]:
     return {
         "provider": CODEX_AUTO_AGENT_NVIDIA_PROVIDER,

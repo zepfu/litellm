@@ -140,6 +140,9 @@ class OpenAIResponsesWireTrace:
     _on_response_start: Callable[[list[tuple[bytes, bytes]]], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False
     )
+    _on_body_delivery: Callable[[str, dict[str, Any]], Awaitable[None]] | None = field(
+        default=None, repr=False, compare=False
+    )
     _response_start_callback_run: bool = field(default=False, repr=False, compare=False)
     _post_finalization_task: Optional[Any] = field(
         default=None,
@@ -453,6 +456,29 @@ class OpenAIResponsesWireTrace:
             if self.state is OpenAIResponsesWireState.HEADERS_STARTED:
                 self.state = OpenAIResponsesWireState.BODY_STARTED
         self.publish_request_commitment()
+
+    async def observe_body_delivery(self, body: Any) -> None:
+        """Record commitment synchronously, then run optional durable observer."""
+        self.record_body_delivery(body)
+        value = bytes(body) if isinstance(body, (bytes, bytearray, memoryview)) else b""
+        callback = self._on_body_delivery
+        if callback is not None and value:
+            try:
+                event_type, payload, saw_done, malformed = _parse_sse_block(
+                    value, allow_response_done=self.state is not OpenAIResponsesWireState.NEW
+                )
+                if not malformed and not saw_done and event_type and payload is not None:
+                    await callback(event_type, payload)
+            except Exception as exc:  # noqa: BLE001
+                self.metadata["body_delivery_callback_error"] = type(exc).__name__
+
+    def register_body_delivery_callback(
+        self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]
+    ) -> None:
+        """Register a consumer for body bytes after the ASGI send succeeds."""
+        if self.first_body_sent:
+            return
+        self._on_body_delivery = callback
 
     def register_post_finalization_callback(
         self,
@@ -1339,7 +1365,7 @@ class OpenAIResponsesStreamingResponse(StreamingResponse):
         if message_type == "http.response.start":
             self.wire_trace.record_response_start_delivery()
         elif message_type == "http.response.body":
-            self.wire_trace.record_body_delivery(message.get("body"))
+            await self.wire_trace.observe_body_delivery(message.get("body"))
 
     async def _close_body_iterator(self) -> None:
         close = getattr(self.body_iterator, "aclose", None)
@@ -1456,7 +1482,7 @@ class OpenAIResponsesBufferedResponse(Response):
             if message_type == "http.response.start":
                 self.wire_trace.record_response_start_delivery()
             elif message_type == "http.response.body":
-                self.wire_trace.record_body_delivery(message.get("body"))
+                await self.wire_trace.observe_body_delivery(message.get("body"))
 
         try:
             await super().__call__(scope, receive, tracked_send)
