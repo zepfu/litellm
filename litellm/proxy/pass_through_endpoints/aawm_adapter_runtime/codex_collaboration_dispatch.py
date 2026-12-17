@@ -79,14 +79,17 @@ _STOCK_FORK_PORTABLE_JS_TOOL_NAME = "js"
 # a plain string that names the background cell, then polls it with the
 # unnamespaced native ``wait`` function. Both are closed readable history.
 _STOCK_FORK_YIELDED_EXEC_OUTPUT_PATTERN = re.compile(
-    r"\AScript running with cell ID [A-Za-z0-9_]+:\d+\n"
+    r"\AScript running with cell ID (?:[A-Za-z0-9_]+:\d+|\d+)\n"
     r"Wall time \d+(?:\.\d+)? seconds\n"
     r"Output:\n\Z"
 )
 _STOCK_FORK_WAIT_ALLOWED_ARGUMENT_KEYS = frozenset(
     {"cell_id", "max_tokens", "terminate", "yield_time_ms"}
 )
-_STOCK_FORK_WAIT_CELL_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_]+:\d+\Z")
+_STOCK_FORK_WAIT_CELL_ID_PATTERN = re.compile(r"\A(?:[A-Za-z0-9_]+:\d+|\d+)\Z")
+_STOCK_FORK_INLINE_PNG_URL_PREFIX = "data:image/png;base64,"
+_STOCK_FORK_BASE64_CHARACTER_PATTERN = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+_STOCK_FORK_PNG_SIGNATURE_BASE64 = "iVBORw0KGgo"
 _V1_NAMESPACES = frozenset(
     {
         "multi_agent_v1",
@@ -1226,9 +1229,9 @@ def _is_stock_fork_exec_exchange(
 ) -> bool:
     """Match one completed stock ``exec`` exchange by call id and order.
 
-    A finished exec returns a list of plain text parts. A yielded exec is
-    also completed, but its result is the plain string naming the
-    background cell that the native ``wait`` function later polls.
+    A finished exec returns a list of plain text or inline PNG parts. A
+    yielded exec is also completed, but its result is the plain string
+    naming the background cell that the native ``wait`` function later polls.
     """
     call_id = call.get("call_id")
     return (
@@ -1241,7 +1244,7 @@ def _is_stock_fork_exec_exchange(
         and isinstance(call.get("id"), str)
         and set(call) - {"type", "id", "call_id", "name", "input", "status"} == set()
         and (
-            _is_stock_fork_completed_text_output(
+            _is_stock_fork_completed_tool_output(
                 output, call_id=call_id, output_type="custom_tool_call_output"
             )
             or _is_stock_fork_yielded_exec_output(output, call_id=call_id)
@@ -1265,13 +1268,40 @@ def _is_stock_fork_yielded_exec_output(
     )
 
 
-def _is_stock_fork_completed_text_output(
+def _is_stock_fork_inline_png_part(part: Mapping[str, Any]) -> bool:
+    """Match a closed stock inline PNG part without decoding or copying it."""
+    if set(part) != {"type", "image_url", "detail"} or part.get("type") != "input_image":
+        return False
+    image_url = part.get("image_url")
+    prefix_length = len(_STOCK_FORK_INLINE_PNG_URL_PREFIX)
+    if (
+        not isinstance(image_url, str)
+        or not image_url.startswith(_STOCK_FORK_INLINE_PNG_URL_PREFIX)
+        or part.get("detail") != "original"
+    ):
+        return False
+    encoded_length = len(image_url) - prefix_length
+    return (
+        encoded_length > 0
+        and encoded_length % 4 == 0
+        and image_url.startswith(_STOCK_FORK_PNG_SIGNATURE_BASE64, prefix_length)
+        and _STOCK_FORK_BASE64_CHARACTER_PATTERN.fullmatch(image_url, prefix_length)
+        is not None
+    )
+
+
+def _is_stock_fork_completed_tool_output(
     output: Mapping[str, Any],
     *,
     call_id: str,
     output_type: str,
+    allow_images: bool = True,
 ) -> bool:
-    """Match a closed output whose result is a list of plain text parts."""
+    """Match a closed output whose result is a list of readable tool parts.
+
+    Stock tool results carry text parts and, for ``exec`` and the native
+    ``wait``, optional inline PNG parts. ``mcp__cua_repl.js`` stays text-only.
+    """
     return (
         output.get("type") == output_type
         and output.get("call_id") == call_id
@@ -1279,9 +1309,14 @@ def _is_stock_fork_completed_text_output(
         and isinstance(output.get("output"), list)
         and all(
             isinstance(part, dict)
-            and part.get("type") == "input_text"
-            and isinstance(part.get("text"), str)
-            and set(part) == {"type", "text"}
+            and (
+                (
+                    part.get("type") == "input_text"
+                    and isinstance(part.get("text"), str)
+                    and set(part) == {"type", "text"}
+                )
+                or (allow_images and _is_stock_fork_inline_png_part(part))
+            )
             for part in output["output"]
         )
         and set(output) - {"type", "id", "call_id", "output"} == set()
@@ -1306,8 +1341,8 @@ def _is_stock_fork_js_exchange(
         and set(call)
         - {"type", "id", "call_id", "name", "namespace", "arguments", "status"}
         == set()
-        and _is_stock_fork_completed_text_output(
-            output, call_id=call_id, output_type="function_call_output"
+        and _is_stock_fork_completed_tool_output(
+            output, call_id=call_id, output_type="function_call_output", allow_images=False
         )
     )
 
@@ -1358,8 +1393,8 @@ def _is_stock_fork_native_wait_output(
     output: Mapping[str, Any],
     call: Mapping[str, Any],
 ) -> bool:
-    """Match a completed native ``wait`` result, a list of plain text parts."""
-    return _is_stock_fork_completed_text_output(
+    """Match a completed native ``wait`` result, a list of readable tool parts."""
+    return _is_stock_fork_completed_tool_output(
         output, call_id=call["call_id"], output_type="function_call_output"
     )
 
@@ -1390,9 +1425,10 @@ def _pair_stock_fork_control_items(
             continue
         if _is_stock_fork_native_wait_call(call):
             # The native wait polls a background exec cell. It is never the
-            # terminal spawn pair and has already closed with plain text
-            # parts. Its yielded exec may be absent when the client
-            # compacted earlier history, so the pair is validated alone.
+            # terminal spawn pair and has already closed with text and
+            # optional inline PNG parts. Its yielded exec may be absent
+            # when the client compacted earlier history, so the pair is
+            # validated alone.
             if not _is_stock_fork_native_wait_output(output, call):
                 return None
             pairs.append((call, output))
