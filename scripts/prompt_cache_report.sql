@@ -93,11 +93,11 @@ window_rows AS MATERIALIZED (
         sh.client_user_agent,
         -- the scan keeps only metadata keys this statement reads.
         CASE
-            WHEN sh.metadata IS NULL THEN NULL
-            WHEN jsonb_typeof(sh.metadata) IS DISTINCT FROM 'object' THEN sh.metadata
+            WHEN opened.meta IS NULL THEN NULL
+            WHEN jsonb_typeof(opened.meta) IS DISTINCT FROM 'object' THEN opened.meta
             ELSE COALESCE((
                 SELECT jsonb_object_agg(entry.key, entry.value)
-                FROM jsonb_each(sh.metadata) AS entry(key, value)
+                FROM jsonb_each(opened.meta) AS entry(key, value)
                 WHERE entry.key = ANY (ARRAY[
                     'mirrored_observation',
                     'attempt_id',
@@ -119,6 +119,9 @@ window_rows AS MATERIALIZED (
         'window'::text AS scan_role
     FROM public.session_history AS sh
     CROSS JOIN bounds AS b
+    CROSS JOIN LATERAL (
+        SELECT (ARRAY[sh.metadata])[1] AS meta
+    ) AS opened
     WHERE b.ok
       AND sh.litellm_environment = b.environment
       AND sh.start_time > b.since_ts
@@ -162,11 +165,11 @@ lookbehind_rows AS MATERIALIZED (
         sh.client_user_agent,
         -- the scan keeps only metadata keys this statement reads.
         CASE
-            WHEN sh.metadata IS NULL THEN NULL
-            WHEN jsonb_typeof(sh.metadata) IS DISTINCT FROM 'object' THEN sh.metadata
+            WHEN opened.meta IS NULL THEN NULL
+            WHEN jsonb_typeof(opened.meta) IS DISTINCT FROM 'object' THEN opened.meta
             ELSE COALESCE((
                 SELECT jsonb_object_agg(entry.key, entry.value)
-                FROM jsonb_each(sh.metadata) AS entry(key, value)
+                FROM jsonb_each(opened.meta) AS entry(key, value)
                 WHERE entry.key = ANY (ARRAY[
                     'mirrored_observation',
                     'attempt_id',
@@ -188,6 +191,9 @@ lookbehind_rows AS MATERIALIZED (
         'lookbehind'::text AS scan_role
     FROM public.session_history AS sh
     CROSS JOIN bounds AS b
+    CROSS JOIN LATERAL (
+        SELECT (ARRAY[sh.metadata])[1] AS meta
+    ) AS opened
     WHERE b.ok
       AND sh.litellm_environment = b.environment
       AND sh.start_time > b.since_ts - make_interval(secs => b.lookbehind_seconds::double precision)
@@ -204,16 +210,16 @@ lookbehind_rows AS MATERIALIZED (
                   SELECT attempt.value AS evidence
                   FROM jsonb_each(
                       CASE
-                          WHEN jsonb_typeof(sh.metadata->'pc16_cache_evidence_v1'->'attempts') = 'object'
-                          THEN sh.metadata->'pc16_cache_evidence_v1'->'attempts'
+                          WHEN jsonb_typeof(opened.meta->'pc16_cache_evidence_v1'->'attempts') = 'object'
+                          THEN opened.meta->'pc16_cache_evidence_v1'->'attempts'
                           ELSE '{}'::jsonb
                       END
                   ) AS attempt(key, value)
                   WHERE jsonb_typeof(attempt.value) = 'object'
                   UNION ALL
-                  SELECT sh.metadata->'pc16_cache_evidence_v1' AS evidence
-                  WHERE jsonb_typeof(sh.metadata->'pc16_cache_evidence_v1') = 'object'
-                    AND jsonb_typeof(sh.metadata->'pc16_cache_evidence_v1'->'attempts') IS DISTINCT FROM 'object'
+                  SELECT opened.meta->'pc16_cache_evidence_v1' AS evidence
+                  WHERE jsonb_typeof(opened.meta->'pc16_cache_evidence_v1') = 'object'
+                    AND jsonb_typeof(opened.meta->'pc16_cache_evidence_v1'->'attempts') IS DISTINCT FROM 'object'
               ) AS candidate
               WHERE CASE
                   WHEN jsonb_typeof(candidate.evidence->'started_at') = 'number'
