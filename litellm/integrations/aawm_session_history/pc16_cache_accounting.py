@@ -3290,83 +3290,67 @@ def _cache_read_state(usage: Any) -> str | None:
     return state if isinstance(state, str) else None
 
 
-def _sealed_native_reports_zero(native_usage: Any) -> bool:
-    """True only for this seal's reported cached-token zero."""
+def _trusted_callback_read(usage: Any) -> bool:
+    """A measured or invalid callback read. Missing and unknown are not."""
+
+    return _cache_read_state(usage) in {"positive", "explicit_zero", "invalid"}
+
+
+def _sealed_read_details(native_usage: Any) -> dict[str, Any] | None:
+    """Reported cached-token details from this matched seal only."""
 
     if not isinstance(native_usage, Mapping):
-        return False
+        return None
     read = _cached_read(native_usage, None)
-    return read.get("state") == "explicit_zero" and read.get("count") == 0
-
-
-def _copy_callback_usage(usage: Any) -> dict[str, Any]:
-    """Dict view of callback usage. The callback object itself is not mutated."""
-
-    if isinstance(usage, Mapping):
-        return dict(usage)
-    copied: dict[str, Any] = {}
-    for key in (
-        "prompt_tokens",
-        "input_tokens",
-        "completion_tokens",
-        "output_tokens",
-        "total_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-        *_OPENAI_DETAIL_KEYS,
-    ):
-        if not _field_is_set(usage, key):
-            continue
-        value = _maybe(usage, key)
-        if value is None:
-            continue
-        if isinstance(value, Mapping):
-            copied[key] = dict(value)
-            continue
-        model_dump = getattr(value, "model_dump", None)
-        if callable(model_dump):
-            try:
-                dumped = model_dump()
-            except TypeError:
-                dumped = None
-            if isinstance(dumped, dict):
-                copied[key] = dumped
-                continue
-        copied[key] = value
-    return copied
-
-
-def _with_reported_cache_zero(usage: Any) -> dict[str, Any]:
-    """Keep callback totals and mark the matched seal's reported 0 as present."""
-
-    merged = _copy_callback_usage(usage)
-    merged["cached_tokens_state"] = "explicit_zero"
-    merged["cached_tokens"] = 0
+    if read.get("state") not in {"positive", "explicit_zero"}:
+        return None
     for key in _OPENAI_DETAIL_KEYS:
-        details = merged.get(key)
+        details = native_usage.get(key)
         if not isinstance(details, Mapping):
             continue
-        if _exact_int(details.get("cached_tokens", details.get("cachedTokens"))) != 0:
+        if details.get("cached_tokens_field_present") is not True:
             continue
-        updated = dict(details)
-        updated["cached_tokens_field_present"] = True
-        merged[key] = updated
-    return merged
+        count = _exact_int(details.get("cached_tokens", details.get("cachedTokens")))
+        if count is None or count < 0:
+            continue
+        return dict(details)
+    return None
 
 
-def _completed_usage_with_sealed_zero(usage: Any, native_usage: Any) -> Any:
-    """A matched completed seal's reported 0 wins only over an unknown read.
+def _callback_detail_key(usage: Any) -> str | None:
+    """Details key this callback already has. Absent stays absent."""
 
-    A positive or explicit provider count stays. An invalid counter stays
-    invalid. Missing details stay missing. Another attempt's seal is not
-    visible here.
+    if isinstance(usage, Mapping):
+        for key in _OPENAI_DETAIL_KEYS:
+            if isinstance(usage.get(key), Mapping):
+                return key
+        return None
+    for key in _OPENAI_DETAIL_KEYS:
+        value = _maybe(usage, key)
+        if isinstance(value, Mapping) or (value is not None and _field_is_set(usage, key)):
+            return key
+    return None
+
+
+def _add_matched_native_read(usage: Any, native_usage: Any) -> Any:
+    """Reuse the callback usage and add only this seal's reported read.
+
+    A missing partial callback and an unknown unstamped 0 are not trusted
+    reads. A sealed 0 or a sealed positive count fills that gap. A trusted
+    positive, explicit zero, or invalid callback read stays. No read on the
+    matched seal leaves the callback unchanged.
     """
 
-    if usage is None or not _sealed_native_reports_zero(native_usage):
+    if usage is None or _trusted_callback_read(usage):
         return usage
-    if _cache_read_state(usage) != "unknown":
+    details = _sealed_read_details(native_usage)
+    if details is None:
         return usage
-    return _with_reported_cache_zero(usage)
+    key = _callback_detail_key(usage) or "input_tokens_details"
+    if isinstance(usage, Mapping):
+        return {**usage, key: details}
+    object.__setattr__(usage, key, details)
+    return usage
 
 
 def _usage_for_matched_seal(
@@ -3388,7 +3372,7 @@ def _usage_for_matched_seal(
         if kind in _DISPATCH_KINDS:
             identity["dispatch_kind"] = kind
     elif outcome == "completed":
-        return _completed_usage_with_sealed_zero(usage, matched_spec.get("native_usage"))
+        return _add_matched_native_read(usage, matched_spec.get("native_usage"))
     else:
         return usage
     sealed_usage = matched_spec.get("native_usage")

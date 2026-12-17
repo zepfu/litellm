@@ -3640,3 +3640,136 @@ def test_matched_completed_seal_keeps_reported_zero_only_for_that_attempt() -> N
     assert other_only["attempts"]["call-other"]["cached_read"]["state"] == "positive"
     assert proxy["cached_read"]["state"] == "proxy_response_cache"
     assert proxy["cached_read"]["count"] is None
+
+
+def _publish_completed_openai_read(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    suffix: str,
+    call_id: str,
+    cached_tokens: int | None,
+    prompt_tokens: int = 127,
+) -> dict:
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+        codex_prompt_cache_native as native,
+    )
+
+    transport = _isolated_codex_transport(monkeypatch, f"logical-{suffix}")
+    request = Request({"type": "http", "method": "POST", "path": "/x"})
+    transport["attempts"][1] = _seal_context(history_litellm_call_id=call_id)
+    if cached_tokens is None:
+        projection = native.NativeResponseProjection(
+            native_terminal_observed_at_utc="2026-12-17T04:55:30Z",
+            input_tokens=native.NativeUsage("reported", prompt_tokens, native._INPUT_TOKENS_PATH),
+        )
+    else:
+        projection = _usage_projection(native, prompt_tokens, cached_tokens, "2026-12-17T04:55:30Z")
+    assert (
+        native.seal_prompt_cache_attempt(
+            request=request,
+            ordinal=1,
+            terminal_outcome="completed",
+            projection=projection,
+        )
+        is not None
+    )
+    metadata = {"session_id": f"session-{suffix}"}
+    native.publish_prompt_cache_attempts(request=request, metadata=metadata, litellm_call_id=call_id)
+    return metadata
+
+
+def _attached_read(metadata: dict, call_id: str, usage) -> dict:
+    evidence = attach_pc16_generation_evidence(
+        metadata=metadata,
+        kwargs={
+            "litellm_call_id": call_id,
+            "standard_logging_object": {"metadata": {}, "request_tags": []},
+        },
+        usage=usage,
+        resolved_provider="openai",
+        wire_model="gpt-6.3",
+    )
+    assert evidence is not None
+    return evidence
+
+
+def test_partial_callback_keeps_the_matched_sealed_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A partial callback keeps its own totals and the matched seal's read."""
+
+    partial = {"input_tokens": 127, "output_tokens": 8}
+    unstamped = {**partial, "input_tokens_details": {"cached_tokens": 0}}
+    positive = {
+        **partial,
+        "input_tokens_details": {"cached_tokens": 9, "cached_tokens_field_present": True},
+    }
+    invalid = {**partial, "cache_read_input_tokens": "nope"}
+
+    zero = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="zero", call_id="call-zero", cached_tokens=0),
+        "call-zero",
+        partial,
+    )
+    counted = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="count", call_id="call-count", cached_tokens=64),
+        "call-count",
+        partial,
+    )
+    replaced = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="unstamped", call_id="call-unstamped", cached_tokens=64),
+        "call-unstamped",
+        unstamped,
+    )
+    absent = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="absent", call_id="call-absent", cached_tokens=None),
+        "call-absent",
+        partial,
+    )
+    kept_positive = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="positive", call_id="call-positive", cached_tokens=0),
+        "call-positive",
+        positive,
+    )
+    kept_invalid = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="invalid", call_id="call-invalid", cached_tokens=64),
+        "call-invalid",
+        invalid,
+    )
+    no_callback_zero = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="bare-zero", call_id="call-bare-zero", cached_tokens=0),
+        "call-bare-zero",
+        None,
+    )
+    no_callback_count = _attached_read(
+        _publish_completed_openai_read(monkeypatch, suffix="bare-count", call_id="call-bare-count", cached_tokens=64),
+        "call-bare-count",
+        None,
+    )
+    other = _publish_completed_openai_read(monkeypatch, suffix="other", call_id="call-other-read", cached_tokens=0)
+    untouched = _attached_read(other, "call-plain", partial)
+
+    assert zero["cached_read"]["state"] == "explicit_zero"
+    assert zero["cached_read"]["count"] == 0
+    assert zero["cached_read"]["presence"] == "present"
+    assert zero["input"]["count"] == 127
+    assert counted["cached_read"]["state"] == "positive"
+    assert counted["cached_read"]["count"] == 64
+    assert counted["input"]["count"] == 127
+    assert replaced["cached_read"]["count"] == 64
+    assert replaced["cached_read"]["state"] == "positive"
+    assert replaced["input"]["count"] == 127
+    assert absent["cached_read"]["state"] == "missing"
+    assert absent["cached_read"]["count"] is None
+    assert absent["input"]["count"] == 127
+    assert kept_positive["cached_read"]["count"] == 9
+    assert kept_positive["cached_read"]["state"] == "positive"
+    assert kept_invalid["cached_read"]["state"] == "invalid"
+    assert kept_invalid["cached_read"]["count"] is None
+    assert no_callback_zero["cached_read"]["state"] == "explicit_zero"
+    assert no_callback_zero["cached_read"]["count"] == 0
+    assert no_callback_count["cached_read"]["count"] == 64
+    assert untouched["attempt_id"] == "call-plain"
+    assert untouched["cached_read"]["state"] == "missing"
+    assert untouched["cached_read"]["count"] is None
+    assert untouched["attempts"]["call-other-read"]["cached_read"]["state"] == "explicit_zero"
