@@ -359,3 +359,5 @@ environment_variables:
   AAWM_CAPTURE_RESPONSES_FAILURE_EVIDENCE: "1"
   AAWM_CAPTURE_RESPONSES_FAILURE_EVIDENCE_DIR: "/app/.analysis/runtime/litellm-alpha/responses_failure_evidence"
   AAWM_ROUTE_HOST_LOCAL_SERVICE_VIP: "100.109.19.233"
+  LANGFUSE_THREADS: "2"
+  LANGFUSE_TIMEOUT: "45"
