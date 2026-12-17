@@ -175,16 +175,25 @@ def _post(path: str, content: bytes, headers: dict[str, str]) -> httpx.Response:
     return asyncio.run(_send())
 
 
-def _completed_sse(usage: dict[str, Any]) -> bytes:
+def _completed_sse(
+    usage: dict[str, Any] | None,
+    *,
+    response_id: str = "resp_muse_gateway_receipt",
+    output: list[dict[str, Any]] | None = None,
+) -> bytes:
+    response: dict[str, Any] = {
+        "id": response_id,
+        "object": "response",
+        "status": "completed",
+        "model": "muse-spark-1.3-contributor",
+    }
+    if usage is not None:
+        response["usage"] = usage
+    if output:
+        response["output"] = output
     event = {
         "type": "response.completed",
-        "response": {
-            "id": "resp_muse_gateway_receipt",
-            "object": "response",
-            "status": "completed",
-            "model": "muse-spark-1.3-contributor",
-            "usage": usage,
-        },
+        "response": response,
     }
     return (
         b"event: response.completed\n"
@@ -1918,26 +1927,29 @@ def _validation_headers(*, native: bool, accept: str) -> dict[str, str]:
     return headers
 
 
-def _json_completed(usage: dict[str, Any], *, tools: bool, response_id: str) -> bytes:
+def _function_call_output() -> dict[str, Any]:
+    return {
+        "type": "function_call",
+        "id": "fc_pwd",
+        "call_id": "call_pwd",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"pwd\"}",
+        "status": "completed",
+    }
+
+
+def _json_completed(usage: dict[str, Any] | None, *, tools: bool, response_id: str) -> bytes:
     body: dict[str, Any] = {
         "id": response_id,
         "object": "response",
         "status": "completed",
         "model": "muse-spark-1.3-contributor",
-        "usage": usage,
         "output": [],
     }
+    if usage is not None:
+        body["usage"] = usage
     if tools:
-        body["output"] = [
-            {
-                "type": "function_call",
-                "id": "fc_pwd",
-                "call_id": "call_pwd",
-                "name": "exec_command",
-                "arguments": "{\"cmd\":\"pwd\"}",
-                "status": "completed",
-            }
-        ]
+        body["output"] = [_function_call_output()]
     return json.dumps(body).encode("utf-8")
 
 
@@ -2190,3 +2202,81 @@ def test_success_clock_is_the_dispatch_not_the_header_delay(
     )
     for record, moment in zip(ordered, dispatched, strict=True):
         assert abs((record["start_time"] - moment).total_seconds()) < 0.01
+
+
+_MISSING_USAGE_CASES = [
+    (native, as_json, prior_failure, tools)
+    for native in (True, False)
+    for as_json in (True, False)
+    for prior_failure in (False, True)
+    for tools in ((False,) if native else (False, True))
+]
+
+
+@pytest.mark.parametrize(("native", "as_json", "prior_failure", "tools"), _MISSING_USAGE_CASES)
+def test_completed_terminal_without_usage_keeps_the_send(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+    native: bool,
+    as_json: bool,
+    prior_failure: bool,
+    tools: bool,
+) -> None:
+    """A completed id, model, and status are a send when usage was omitted."""
+
+    response_id = "resp_missing_usage"
+    output = [_function_call_output()] if tools else None
+    raw = (
+        _json_completed(None, tools=tools, response_id=response_id)
+        if as_json
+        else _completed_sse(None, response_id=response_id, output=output)
+    )
+    cache_key = _SESSION if native else _SYNTHETIC_CACHE_KEY
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if prior_failure and calls["n"] == 1:
+            return _json_error(503, _ABANDONED_USAGE)(request)
+        if as_json:
+            return _json_upstream(raw)(request)
+        return _sse_upstream(raw)(request)
+
+    response, sent, records = _post_muse(
+        monkeypatch,
+        native=native,
+        body=_plain_body(stream=not as_json, cache_key=cache_key, tools=tools),
+        accept="application/json" if as_json else "text/event-stream",
+        handler=_handler,
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw
+    if as_json:
+        assert all(json.loads(request.content)["stream"] is False for request in sent)
+    assert len(records) == (2 if prior_failure else 1)
+    assert not any(str(record.get("litellm_call_id", "")).startswith("muse_code:tool:") for record in records)
+    _assert_identifiers_omit(records, cache_key)
+    completed = records[-1]
+    _assert_missing_usage(completed)
+    _assert_validation(completed)
+    assert str(completed["litellm_call_id"]).startswith(f"muse_code:response:{response_id}")
+    evidence = completed["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "completed"
+    if tools:
+        assert completed["tool_names"] == ["exec_command"]
+        assert completed["tool_call_count"] == 1
+        assert len(completed["tool_activity"]) == 1
+    else:
+        assert completed["tool_call_count"] == 0
+    if prior_failure:
+        _assert_one_logical_call(records, [1, 2])
+        assert evidence["dispatch_kind"] == "retry"
+        assert evidence["attempt_ordinal"] == 2
+        _assert_usage(records[0], input_tokens=17, cached=4, output_tokens=2)
+    else:
+        assert evidence["dispatch_kind"] == "primary"
+        assert evidence["attempt_ordinal"] == 1
+        assert evidence["logical_call_id"] == completed["litellm_call_id"]
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == len(records)

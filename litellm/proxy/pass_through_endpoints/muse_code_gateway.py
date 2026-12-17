@@ -271,11 +271,17 @@ class _NativeMuseUsageObserver:
 
 
 def _terminal_from_completed_response(response: dict[str, Any]) -> dict[str, Any] | None:
-    """Terminal usage from a completed Responses object. Absent usage stays absent."""
+    """A completed Responses object. Absent usage stays absent."""
 
     if response.get("status") != "completed":
         return None
-    usage = response.get("usage")
+    terminal: dict[str, Any] = {
+        "response_id": response.get("id"),
+        "response_model": response.get("model"),
+    }
+    if "usage" not in response or response.get("usage") is None:
+        return terminal
+    usage = response["usage"]
     if not isinstance(usage, dict) or any(
         isinstance(usage.get(key), bool)
         or not isinstance(usage.get(key), int)
@@ -300,11 +306,21 @@ def _terminal_from_completed_response(response: dict[str, Any]) -> dict[str, Any
             normalized_usage["prompt_tokens_details"] = normalized_prompt_details
             normalized_usage = _NativeMuseUsage(normalized_usage)
             normalized_usage._aawm_cached_tokens_field_present = True
-    return {
-        "usage": normalized_usage,
-        "response_id": response.get("id"),
-        "response_model": response.get("model"),
+    terminal["usage"] = normalized_usage
+    return terminal
+
+
+def _muse_completed_result(terminal: dict[str, Any], model: str) -> dict[str, Any]:
+    """Completed callback body. Omit usage when the provider omitted it."""
+
+    result: dict[str, Any] = {
+        "object": "response",
+        "status": "completed",
+        "model": model,
     }
+    if "usage" in terminal:
+        result["usage"] = terminal["usage"]
+    return result
 
 
 def _completed_muse_terminal(raw: bytes) -> dict[str, Any] | None:
@@ -630,12 +646,7 @@ async def _record_native_muse_session_history_success(
     )
     response_id = _bounded_native_identity(terminal.get("response_id"))
     response_model = _bounded_native_identity(terminal.get("response_model"))
-    result = {
-        "object": "response",
-        "status": "completed",
-        "model": response_model or kwargs["model"],
-        "usage": terminal["usage"],
-    }
+    result = _muse_completed_result(terminal, response_model or kwargs["model"])
     if response_id is not None:
         result["id"] = response_id
     _seal_muse_dispatch(
@@ -723,13 +734,8 @@ async def _record_adapted_muse_session_history_success(
     kwargs["litellm_params"]["proxy_server_request"] = proxy_server_request
     response_id = _bounded_native_identity(terminal.get("response_id"))
     response_model = _bounded_native_identity(terminal.get("response_model"))
-    result = {
-        "object": "response",
-        "status": "completed",
-        "model": response_model or kwargs["model"],
-        "usage": terminal["usage"],
-        "output": _response_output_items_from_sse(output_chunks),
-    }
+    result = _muse_completed_result(terminal, response_model or kwargs["model"])
+    result["output"] = _response_output_items_from_sse(output_chunks)
     if response_id is not None:
         result["id"] = response_id
     _seal_muse_dispatch(
