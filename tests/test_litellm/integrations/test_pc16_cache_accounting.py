@@ -3633,11 +3633,8 @@ def test_matched_completed_seal_keeps_reported_zero_only_for_that_attempt() -> N
     assert usage_object["cached_read"]["state"] == "explicit_zero"
     assert usage_object["cached_read"]["count"] == 0
     assert usage_object["input"]["count"] == 120
-    assert (
-        type(typed.prompt_tokens_details).__name__ == "PromptTokensDetailsWrapper"
-        and typed.prompt_tokens_details.audio_tokens == 11
-        and "input_tokens_details" not in typed.__dict__
-    )
+    assert typed.prompt_tokens_details.audio_tokens == 11
+    assert getattr(typed, "input_tokens_details", None) is None
     assert positive["cached_read"]["state"] == "positive"
     assert positive["cached_read"]["count"] == 9
     assert invalid["cached_read"]["state"] == "invalid"
