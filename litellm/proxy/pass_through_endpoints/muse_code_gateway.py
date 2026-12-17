@@ -282,13 +282,18 @@ def _terminal_from_completed_response(response: dict[str, Any]) -> dict[str, Any
     if "usage" not in response or response.get("usage") is None:
         return terminal
     usage = response["usage"]
-    if not isinstance(usage, dict) or any(
+    if not isinstance(usage, dict) or not usage:
+        return terminal
+    if any(
         isinstance(usage.get(key), bool)
         or not isinstance(usage.get(key), int)
         or usage[key] < 0
         for key in ("input_tokens", "output_tokens")
     ):
-        return None
+        # Keep the provider object so a negative counter stays invalid.
+        # Do not zero it, and do not stamp a cached read from it.
+        terminal["usage"] = usage
+        return terminal
     normalized_usage: Any = dict(usage)
     input_details = usage.get("input_tokens_details")
     if isinstance(input_details, dict):
@@ -567,7 +572,8 @@ async def _record_adapted_muse_tool_activity(
     ):
         return
     model = request_payload.get("model")
-    call_id = f"muse_code:tool:{session_id}:{start_time.timestamp():.6f}"
+    # Session selects the call. The stored id must not carry that text.
+    call_id = "muse_code:tool:" + uuid.uuid4().hex
     kwargs = {
         "model": model if isinstance(model, str) else "muse_code/unknown",
         "custom_llm_provider": "muse_code",

@@ -2280,3 +2280,93 @@ def test_completed_terminal_without_usage_keeps_the_send(
         assert evidence["logical_call_id"] == completed["litellm_call_id"]
     report = _published_report(report_database, records)
     assert report["coverage"]["counted_sends"] == len(records)
+
+
+def _assert_invalid_input(record: dict[str, Any]) -> None:
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    part = evidence["input"]
+    assert part["state"] == "invalid"
+    assert part["presence"] == "invalid"
+    assert part["count"] is None
+    cached = evidence["cached_read"]
+    assert cached["state"] != "explicit_zero"
+    assert cached["count"] is None
+    assert evidence["cache_write"]["count"] is None
+    assert record["response_cost_usd"] is None
+    assert record["provider_cache_miss"] is False
+    assert record["output_tokens"] == 29
+
+
+_UNUSABLE_USAGE_CASES = [
+    (as_json, prior_failure, shape)
+    for as_json in (True, False)
+    for prior_failure in (False, True)
+    for shape in ("empty", "negative")
+]
+
+
+@pytest.mark.parametrize(("as_json", "prior_failure", "shape"), _UNUSABLE_USAGE_CASES)
+def test_unusable_usage_keeps_the_adapted_tool_send(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+    as_json: bool,
+    prior_failure: bool,
+    shape: str,
+) -> None:
+    """Unusable counters stay on the completed tool send and out of its ids."""
+
+    usage: dict[str, Any] = {} if shape == "empty" else {**_zero_usage(), "input_tokens": -7}
+    response_id = "resp_unusable_usage"
+    raw = (
+        _json_completed(usage, tools=True, response_id=response_id)
+        if as_json
+        else _completed_sse(usage, response_id=response_id, output=[_function_call_output()])
+    )
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if prior_failure and calls["n"] == 1:
+            return _json_error(503, _ABANDONED_USAGE)(request)
+        if as_json:
+            return _json_upstream(raw)(request)
+        return _sse_upstream(raw)(request)
+
+    response, sent, records = _post_muse(
+        monkeypatch,
+        native=False,
+        body=_plain_body(stream=not as_json, cache_key=_SYNTHETIC_CACHE_KEY, tools=True),
+        accept="application/json" if as_json else "text/event-stream",
+        handler=_handler,
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw
+    if as_json:
+        assert all(json.loads(request.content)["stream"] is False for request in sent)
+    assert len(records) == (2 if prior_failure else 1)
+    assert not any(str(record.get("litellm_call_id", "")).startswith("muse_code:tool:") for record in records)
+    _assert_identifiers_omit(records, _SYNTHETIC_CACHE_KEY)
+    completed = records[-1]
+    _assert_validation(completed)
+    assert str(completed["litellm_call_id"]).startswith(f"muse_code:response:{response_id}")
+    assert completed["tool_names"] == ["exec_command"]
+    assert completed["tool_call_count"] == 1
+    assert len(completed["tool_activity"]) == 1
+    evidence = completed["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["terminal_outcome"] == "completed"
+    if shape == "empty":
+        _assert_missing_usage(completed)
+    else:
+        _assert_invalid_input(completed)
+    if prior_failure:
+        _assert_one_logical_call(records, [1, 2])
+        assert evidence["dispatch_kind"] == "retry"
+        assert evidence["attempt_ordinal"] == 2
+    else:
+        assert evidence["dispatch_kind"] == "primary"
+        assert evidence["attempt_ordinal"] == 1
+        assert evidence["logical_call_id"] == completed["litellm_call_id"]
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == len(records)
+    assert report["summary"]["misses"] == 0
