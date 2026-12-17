@@ -3084,6 +3084,20 @@ def _pc16_response_error_code(value: Any) -> Any:
     return error.get("code")
 
 
+def _pc16_response_has_upstream_code(value: Any) -> bool:
+    """True when the response object itself carries an upstream error code.
+
+    Metadata and exception text are not a code. No single HTTP status is special.
+    """
+
+    code = _pc16_response_error_code(value)
+    if isinstance(code, bool) or code is None:
+        return False
+    if isinstance(code, int):
+        return True
+    return isinstance(code, str) and code.strip().isdigit()
+
+
 def _pc16_response_is_provider_503(value: Any) -> bool:
     """True when this response object is an HTTP 503, not an ingress label."""
 
@@ -3181,11 +3195,11 @@ def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
     if any(flag is False for flag in flags):
         return True
     # Caller dispatch_state does not unbill a provider payload that has usage.
-    # A 503 that carries usage is that payload. The stale preflight has no 503.
+    # Any upstream error code on that payload counts. The stale preflight has no code.
     response_has_usage = _pc16_callback_has_native_usage({}, response_obj)
     exact_pre_send = any(_pc16_text_marks_unsent(item) for item in candidates)
-    provider_503 = _pc16_response_is_provider_503(response_obj)
-    if response_has_usage and (any(flag is True for flag in flags) or not exact_pre_send or provider_503):
+    upstream_code = _pc16_response_has_upstream_code(response_obj)
+    if response_has_usage and (any(flag is True for flag in flags) or not exact_pre_send or upstream_code):
         return False
     if metadata.get("dispatch_state") in _PC16_UNSENT_OUTCOMES:
         return True
@@ -3491,6 +3505,7 @@ def _install_record_functions() -> None:
         "_pc16_status_text",
         "_pc16_structured_error_message",
         "_pc16_response_error_code",
+        "_pc16_response_has_upstream_code",
         "_pc16_response_is_provider_503",
         "_pc16_attempted_provider_flag",
         "_pc16_response_was_not_dispatched",

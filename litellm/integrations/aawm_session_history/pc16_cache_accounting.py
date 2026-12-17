@@ -796,9 +796,6 @@ _ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
 _ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
 _ROUTER_FALLBACK_DEPTH_KEY = "_aawm_router_fallback_depth"
 _ROUTER_INVOCATION_MAC_KEY = secrets.token_bytes(32)
-_EXPLICIT_UNSENT_STATES = frozenset(
-    {"pre_send_aborted", "unsent", "synthetic", "reserved_not_dispatched"}
-)
 
 
 def mint_router_invocation_secret() -> str:
@@ -3416,8 +3413,7 @@ def _explicit_unsent_override(
 
     if isinstance(matched_spec, Mapping) and matched_spec.get("terminal_outcome") == "unsent":
         return True
-    if metadata.get("dispatch_state") in _EXPLICIT_UNSENT_STATES:
-        return True
+    # Caller dispatch_state is not an unsent seal. A used upstream error stays failed.
     for key in ("exception", "original_exception"):
         if _provider_call_attempted(call.get(key)) is False:
             return True
@@ -3436,7 +3432,8 @@ def _relabel_billed_pre_send_as_failed(
     """A row that keeps provider usage is a failed send, not an unsent preflight.
 
     The exact message may sit on ``exception`` while the tokens sit on the
-    response. An explicit preflight flag, dispatch state, or unsent seal wins.
+    response. An explicit preflight flag or an unsent seal wins. Caller
+    dispatch_state does not.
     """
 
     if identity.get("terminal_outcome") != "unsent":

@@ -231,6 +231,30 @@ def _coerce_fallback_depth(value: Any) -> int:
     return value
 
 
+def _breadcrumb_attempted_retries(entry: dict) -> int | None:
+    for key in ("litellm_metadata", "metadata"):
+        nested = entry.get(key)
+        if not isinstance(nested, dict) or "attempted_retries" not in nested:
+            continue
+        retries = nested.get("attempted_retries")
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            return None
+        return retries
+    return None
+
+
+def _duplicate_invocation_breadcrumb(invocation: list, entry: dict) -> bool:
+    """A fallback logs the failure this invocation already stored. Not another send."""
+
+    if not invocation or not isinstance(invocation[-1], dict):
+        return False
+    previous = invocation[-1]
+    if previous.get("model") != entry.get("model"):
+        return False
+    ordinal = _breadcrumb_attempted_retries(entry)
+    return ordinal is not None and ordinal == _breadcrumb_attempted_retries(previous)
+
+
 def _begin_router_invocation_retries(metadata: dict, *, fallback_depth: int = 0) -> None:
     """Replace a caller retry list and secret with this invocation's own.
 
@@ -5731,6 +5755,9 @@ class Router:
                 )
                 setattr(original_exception, "num_retries", actual_retries_attempted)
 
+            # Fallback runs on this same kwargs dict. Put back what this function popped.
+            kwargs["original_function"] = original_function
+            kwargs["num_retries"] = num_retries
             raise original_exception
 
     async def make_call(self, original_function: Any, *args, **kwargs):
@@ -6291,7 +6318,9 @@ class Router:
             kwargs[_metadata_var]["previous_models"] = self.previous_models
             if isinstance(metadata, dict) and isinstance(secret, str) and secret:
                 invocation = metadata.get(_ROUTER_INVOCATION_RETRIES_KEY)
-                if isinstance(invocation, list):
+                if isinstance(invocation, list) and not _duplicate_invocation_breadcrumb(
+                    invocation, previous_model
+                ):
                     invocation.append(previous_model)
             return kwargs
         except Exception as e:
