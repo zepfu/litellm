@@ -1440,10 +1440,6 @@ _PC16_PROCESS_MARKER_KEYS = frozenset(
     {
         "_pc16_memory_token",
         "_pc16_validation_token",
-        # Same string as litellm.router._ROUTER_OWNED_RETRY_KEY. Importing the
-        # router here would cycle. The value stays a process object; only the
-        # key is stripped before JSON.
-        "_aawm_router_owned_retry",
         *(key for key, _token in _PC16_WORKLOAD_TOKENS.values()),
     }
 )
@@ -3019,16 +3015,14 @@ def _nested_attempt_mappings(item: Mapping[str, Any]) -> list[Mapping[str, Any]]
 
 
 def _previous_attempt_ordinal(item: Mapping[str, Any]) -> int | None:
-    """Ordinal carried on the failed call. List position is not an ordinal."""
+    """Ordinal from the router's attempted_retries. A caller attempt_ordinal is not one."""
 
     for source in _nested_attempt_mappings(item):
-        ordinal = _ordinal_int(source.get("attempt_ordinal"), 0)
-        if ordinal >= 1:
-            return ordinal
-        if "attempted_retries" in source:
-            retries = _int_or_none(source.get("attempted_retries"))
-            if retries is not None and retries >= 0:
-                return retries + 1
+        if "attempted_retries" not in source:
+            continue
+        retries = _int_or_none(source.get("attempted_retries"))
+        if retries is not None and retries >= 0:
+            return retries + 1
     return None
 
 
@@ -3102,11 +3096,12 @@ def _previous_model_specs(metadata: Mapping[str, Any], kwargs: Mapping[str, Any]
             ordinal = index
         nested_meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
         litellm_nested = item.get("litellm_metadata") if isinstance(item.get("litellm_metadata"), Mapping) else {}
-        fallback = (
-            item.get("is_fallback") is True
-            or nested_meta.get("is_fallback") is True
-            or litellm_nested.get("is_fallback") is True
-            or bool(item.get("fallback_model_group") or nested_meta.get("fallback_model_group"))
+        # is_fallback on the copied caller metadata is not a router fallback.
+        # fallback_model_group is the value this router writes when it falls back.
+        fallback = bool(
+            item.get("fallback_model_group")
+            or nested_meta.get("fallback_model_group")
+            or litellm_nested.get("fallback_model_group")
         )
         call_id = _previous_call_id(item)
         native_usage = _provider_shaped_usage(item)

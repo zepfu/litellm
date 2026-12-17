@@ -205,28 +205,11 @@ else:
     PreRoutingHookResponse = Any
 
 
-# Process token for retry fields this router wrote. A caller JSON value is not it.
-# Ownership is the per-invocation secret below. This token is not that mechanism.
-_ROUTER_OWNED_RETRY_KEY = "_aawm_router_owned_retry"
-_ROUTER_OWNED_RETRY_TOKEN = object()
 _ROUTER_INVOCATION_SECRET_KEY = "_aawm_router_invocation_secret"
 _ROUTER_INVOCATION_RETRIES_KEY = "_aawm_router_invocation_retries"
 _ROUTER_RETRY_METADATA_SKIP = frozenset(
     {"previous_models", _ROUTER_INVOCATION_RETRIES_KEY}
 )
-
-
-def router_owned_retry_marker() -> tuple[str, object]:
-    """Key and token that mark a retry dict written by this process."""
-
-    return _ROUTER_OWNED_RETRY_KEY, _ROUTER_OWNED_RETRY_TOKEN
-
-
-def mark_router_owned_retry(entry: dict) -> None:
-    """Mark one router retry write. Callers cannot copy the token."""
-
-    key, token = router_owned_retry_marker()
-    entry[key] = token
 
 
 def _router_call_metadata(kwargs: dict) -> dict:

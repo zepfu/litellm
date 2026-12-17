@@ -3160,14 +3160,18 @@ def _pc16_failure_is_unsent(kwargs: Any, response_obj: Any) -> bool:
         candidates.append(kwargs.get("original_exception"))
     flags = [_pc16_attempted_provider_flag(item) for item in candidates]
     # Missing attempted_provider_call is not unsent. Only an explicit False.
-    # That flag and an explicit dispatch_state win over stale usage.
     if any(flag is False for flag in flags):
         return True
+    # Caller dispatch_state does not unbill a provider payload that has usage.
+    # The exact pre_send body is the stale preflight, and that one stays unsent.
+    response_has_usage = _pc16_callback_has_native_usage({}, response_obj)
+    exact_pre_send = any(_pc16_text_marks_unsent(item) for item in candidates)
+    if response_has_usage and (any(flag is True for flag in flags) or not exact_pre_send):
+        return False
     if metadata.get("dispatch_state") in _PC16_UNSENT_OUTCOMES:
         return True
-    # A billed upstream payload beats a bare exact pre_send message. Usage that
-    # exists only on the logging kwargs does not, so a no-usage preflight stays unsent.
-    if _pc16_callback_has_native_usage({}, response_obj):
+    # Usage that exists only on the logging kwargs does not, so a no-usage preflight stays unsent.
+    if response_has_usage:
         return False
     # attempted_provider_call=True means the provider was called. A mention of
     # pre_send_aborted in the error text does not undo that.
