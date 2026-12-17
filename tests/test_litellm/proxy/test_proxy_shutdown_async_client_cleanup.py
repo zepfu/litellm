@@ -38,6 +38,46 @@ async def test_proxy_shutdown_event_flushes_initialized_langfuse_client():
 
 
 @pytest.mark.asyncio
+async def test_proxy_shutdown_event_flushes_yaml_initialized_langfuse_callback_once():
+    """The YAML loader stores the instance on both lists without the string."""
+    from litellm.integrations.langfuse.langfuse_prompt_management import (
+        LangfusePromptManagement,
+    )
+    from litellm.litellm_core_utils import litellm_logging
+    from litellm.proxy import proxy_server as proxy_server_module
+
+    langfuse_client = SimpleNamespace(flush=Mock(name="Langfuse.flush"))
+    callback = Mock(spec=LangfusePromptManagement, Langfuse=langfuse_client)
+
+    with patch.object(
+        litellm_logging, "langFuseLogger", None
+    ), patch.object(
+        proxy_server_module.litellm,
+        "success_callback",
+        [callback],
+    ), patch.object(
+        proxy_server_module.litellm,
+        "_async_success_callback",
+        [callback],
+    ), patch.object(
+        proxy_server_module.litellm,
+        "close_litellm_async_clients",
+        new=AsyncMock(),
+    ), patch.object(
+        proxy_server_module, "_close_guardrail_shutdown_hooks", new=AsyncMock()
+    ), patch.object(
+        proxy_server_module.litellm, "cache", None
+    ), patch.object(
+        proxy_server_module, "prisma_client", None
+    ), patch.object(
+        proxy_server_module, "db_writer_client", None
+    ):
+        await proxy_server_module.proxy_shutdown_event()
+
+    callback.Langfuse.flush.assert_called_once_with()
+
+
+@pytest.mark.asyncio
 async def test_proxy_shutdown_event_closes_cached_async_clients():
     from litellm.proxy import proxy_server as proxy_server_module
 
