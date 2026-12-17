@@ -7,6 +7,7 @@ set -euo pipefail
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly SERVICE_IP="100.109.19.233"
 readonly SERVICE_PORT="4001"
+readonly ALPHA_SERVICE_PORT="4011"
 readonly SERVICE_CIDR="${SERVICE_IP}/32"
 readonly TAILSCALE_SERVICE="svc:litellm-dev"
 readonly TAILNET_SOURCE_CIDR="100.64.0.0/10"
@@ -43,6 +44,7 @@ Usage:
   scripts/litellm-dev-transport.sh activate
   scripts/litellm-dev-transport.sh status
   scripts/litellm-dev-transport.sh rollback
+  scripts/litellm-dev-transport.sh render-rules
 USAGE
 }
 
@@ -175,6 +177,10 @@ table inet ${NFT_TABLE} {
       ct original ip daddr ${SERVICE_IP} ct original proto-dst ${SERVICE_PORT} \
       meta mark & ${TAILNET_MARK} == ${TAILNET_MARK} \
       meta mark set meta mark & ${TAILNET_MARK_CLEAR_MASK}
+    ip saddr ${TAILNET_SOURCE_CIDR} meta l4proto tcp \
+      ct original ip daddr ${SERVICE_IP} ct original proto-dst ${ALPHA_SERVICE_PORT} \
+      meta mark & ${TAILNET_MARK} == ${TAILNET_MARK} \
+      meta mark set meta mark & ${TAILNET_MARK_CLEAR_MASK}
   }
 }
 EOF
@@ -294,6 +300,14 @@ status_tailscale() {
   fi
 }
 
+cmd_render_rules() {
+  local rules_file
+  rules_file="$(mktemp)"
+  render_nft_rules "$rules_file"
+  cat "$rules_file"
+  rm -f "$rules_file"
+}
+
 cmd_prepare() {
   require_root
   require_cmd nmcli
@@ -362,6 +376,9 @@ main() {
       ;;
     rollback)
       cmd_rollback
+      ;;
+    render-rules)
+      cmd_render_rules
       ;;
     -h|--help|help)
       usage
