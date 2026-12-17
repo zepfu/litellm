@@ -46,6 +46,7 @@ from litellm._logging import _redact_string, verbose_proxy_logger
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     note_pc16_provider_send,
     place_pc16_reduced_server_context,
+    stamp_pc16_server_validation_marker,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.secret_managers.credential_error_sanitizer import (
@@ -418,6 +419,11 @@ def _response_output_items_from_sse(chunks: bytes) -> list[dict[str, Any]]:
     return []
 
 
+# Process object for one verified projection. A copied hash is not this.
+_MUSE_CARRIED_PROJECTION = "_muse_carried_projection"
+_MUSE_PROJECTION_SENTINEL = object()
+
+
 def _muse_callback_principal(
     user_api_key_dict: Any,
     request: Any,
@@ -445,6 +451,63 @@ def _muse_callback_principal(
     if not isinstance(token, str) or set(principal) != {"token"}:
         return None
     return {"token": token}
+
+
+def _direct_muse_responses_principal(
+    user_api_key_dict: Any,
+    request: Any,
+) -> dict[str, Any] | None:
+    """Carry the verified token projection. A Muse bearer never reaches this."""
+
+    projected = _muse_callback_principal(user_api_key_dict, request)
+    if not isinstance(projected, dict) or set(projected) != {"token"}:
+        return None
+    token = projected.get("token")
+    if not isinstance(token, str) or not token:
+        return None
+    return {"token": token, _MUSE_CARRIED_PROJECTION: _MUSE_PROJECTION_SENTINEL}
+
+
+def _accept_carried_muse_projection(
+    principal: Any,
+    request: Any,
+) -> dict[str, str] | None:
+    """Unwrap one projection from ``_direct_muse_responses_principal``.
+
+    Unverified requests and a dict without this process's sentinel stay
+    untrusted. The callback receives ``token`` only.
+    """
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        HttpPassThroughEndpointHelpers,
+    )
+
+    if HttpPassThroughEndpointHelpers._prompt_cache_auth_unverified(request):
+        return None
+    if not isinstance(principal, dict):
+        return None
+    if principal.get(_MUSE_CARRIED_PROJECTION) is not _MUSE_PROJECTION_SENTINEL:
+        return None
+    token = principal.get("token")
+    if (
+        not isinstance(token, str)
+        or not token
+        or set(principal) != {"token", _MUSE_CARRIED_PROJECTION}
+        or token.startswith("sk-")
+        or token.lower().startswith("bearer ")
+    ):
+        return None
+    return {"token": token}
+
+
+def _stamp_muse_responses_validation(request: Request) -> None:
+    """Native auth returns before ``responses_api`` can stamp this header.
+
+    The marker stays on the request. The client body is not rewritten, and
+    the Muse bearer is not a principal.
+    """
+
+    stamp_pc16_server_validation_marker({}, request.headers, request=request)
 
 
 def _attach_muse_callback_context(
@@ -2035,6 +2098,7 @@ async def _proxy_muse_code_request(
     alias_subscription_snapshots: Optional[list[dict[str, Any]]] = None,
     inbound_model_alias: str | None = None,
     user_api_key_dict: Any | None = None,
+    principal: Any | None = None,
 ) -> Response:
     register_aawm_route_rollup_access_log_replacement(request)
     if request_body is None:
@@ -2109,7 +2173,9 @@ async def _proxy_muse_code_request(
                 separators=(",", ":"),
             ).encode("utf-8")
     provider_send_logging = _MuseProviderSendLogging()
-    callback_principal = _muse_callback_principal(user_api_key_dict, request)
+    callback_principal = _muse_callback_principal(
+        user_api_key_dict, request
+    ) or _accept_carried_muse_projection(principal, request)
     try:
         client, upstream_response = await _send_upstream_with_transient_retry(
             request=request,
@@ -2488,7 +2554,11 @@ async def proxy_muse_code_responses_candidate(
     return response
 
 
-async def maybe_proxy_muse_code_responses(request: Request) -> Optional[Response]:
+async def maybe_proxy_muse_code_responses(
+    request: Request,
+    *,
+    principal: Any | None = None,
+) -> Optional[Response]:
     """Forward Muse-shaped ``POST /responses`` to Meta, or return None.
 
     Callers must invoke this *before* LiteLLM virtual-key auth so Muse's Meta
@@ -2524,10 +2594,13 @@ async def maybe_proxy_muse_code_responses(request: Request) -> Optional[Response
     if not is_muse_code_responses_request(request, cached_body):
         return None
 
+    _stamp_muse_responses_validation(request)
+    accepted_principal = _accept_carried_muse_projection(principal, request)
     return await _proxy_muse_code_request(
         request,
         upstream_url=MUSE_CODE_RESPONSES_UPSTREAM_URL,
         catalog=False,
+        principal=principal if accepted_principal is not None else None,
     )
 
 
