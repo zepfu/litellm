@@ -10,7 +10,6 @@ import subprocess
 import sys
 import textwrap
 import time
-import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -654,6 +653,10 @@ def test_nonstream_callback_digests_bytes_the_transport_received(
     assert len(sent) == 1
     records = _evidence_records(queued)
     assert len(records) == 1
+    assert records[0]["input_tokens"] == 40
+    assert records[0]["output_tokens"] == 4
+    assert records[0]["cache_read_input_tokens"] == 0
+    assert not any(str(record.get("litellm_call_id", "")).startswith("muse_code:tool:") for record in queued)
     evidence = records[0]["metadata"]["pc16_cache_evidence_v1"]
     _assert_evidence_digests_sent(
         evidence,
@@ -1060,60 +1063,9 @@ def _report_harness() -> Any:
 
 @pytest.fixture(scope="module")
 def report_database() -> Any:
-    """Published SQL against a disposable dev fixture. Never aawm_tristore."""
+    """The report harness database. This module does not create or drop one."""
 
-    harness = _report_harness()
-    name = "pc16_report_fixture_" + uuid.uuid4().hex
-    if harness._database_owner(name):
-        raise RuntimeError("refusing to reuse an existing fixture database")
-    harness._psql("postgres", f"CREATE DATABASE {name} OWNER aawm", user="postgres")
-    if harness._database_owner(name) != "aawm":
-        raise RuntimeError("fixture database owner is not aawm")
-    harness._psql(
-        name,
-        """
-        CREATE TABLE public.session_history (
-            id bigserial PRIMARY KEY,
-            litellm_call_id text,
-            session_id text,
-            provider text,
-            model text,
-            inbound_model_alias text,
-            call_type text,
-            start_time timestamptz,
-            end_time timestamptz,
-            created_at timestamptz,
-            input_tokens integer,
-            cache_read_input_tokens integer,
-            cache_creation_input_tokens integer,
-            provider_cache_status text,
-            provider_cache_miss boolean,
-            provider_cache_miss_reason text,
-            response_cost_usd double precision,
-            litellm_environment text,
-            litellm_fork_version text,
-            client_name text,
-            client_user_agent text,
-            metadata jsonb,
-            llm_upstream_elapsed_ms double precision,
-            empty_completion_failure boolean,
-            is_compact_summary boolean
-        )
-        """,
-    )
-    try:
-        yield name
-    finally:
-        if harness._database_owner(name) != "aawm":
-            raise RuntimeError("refusing to drop a fixture database that aawm does not own")
-        connected = harness._psql(
-            "postgres",
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = " + harness._sql_text(name),
-            user="postgres",
-        ).strip()
-        if connected != "0":
-            raise RuntimeError("refusing to drop a fixture database that still has connections")
-        harness._psql("postgres", "DROP DATABASE " + harness._quote_ident(name), user="postgres")
+    yield from _report_harness().fixture_database.__wrapped__()
 
 
 def _as_utc(value: Any) -> datetime:
@@ -1941,3 +1893,300 @@ def test_slow_error_stream_does_not_hold_the_retry(
     report = _published_report(report_database, records)
     assert report["coverage"]["counted_sends"] == 2
     assert _attempts_by_class(report) == {"failed": 1, "retry": 1}
+
+
+_SYNTHETIC_CACHE_KEY = "synthetic-prompt-cache-key-r46"
+
+
+def _validation_headers(*, native: bool, accept: str) -> dict[str, str]:
+    headers = {
+        "content-type": "application/json",
+        "accept": accept,
+        "x-aawm-cache-validation": "1",
+    }
+    if native:
+        headers.update(
+            {
+                "authorization": f"Bearer {_BEARER}",
+                "user-agent": "muse-build/1.4.25",
+                "x-client-id": "tbh:exec",
+                "x-tbh-session-id": _SESSION,
+            }
+        )
+    else:
+        headers["user-agent"] = "codex-cli/0.144.6"
+    return headers
+
+
+def _json_completed(usage: dict[str, Any], *, tools: bool, response_id: str) -> bytes:
+    body: dict[str, Any] = {
+        "id": response_id,
+        "object": "response",
+        "status": "completed",
+        "model": "muse-spark-1.3-contributor",
+        "usage": usage,
+        "output": [],
+    }
+    if tools:
+        body["output"] = [
+            {
+                "type": "function_call",
+                "id": "fc_pwd",
+                "call_id": "call_pwd",
+                "name": "exec_command",
+                "arguments": "{\"cmd\":\"pwd\"}",
+                "status": "completed",
+            }
+        ]
+    return json.dumps(body).encode("utf-8")
+
+
+def _json_upstream(raw: bytes) -> Any:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=raw,
+            headers={"content-type": "application/json"},
+            request=request,
+        )
+
+    return _handler
+
+
+def _plain_body(*, stream: bool, cache_key: str, tools: bool) -> bytes:
+    body: dict[str, Any] = {
+        "model": "muse-spark-1.3-contributor",
+        "input": [{"role": "user", "content": f"Reply pong. {_SECRET}"}],
+        "stream": stream,
+        "store": False,
+        "prompt_cache_key": cache_key,
+    }
+    if tools:
+        body["tools"] = [{"type": "function", "name": "exec_command", "description": "run"}]
+    return json.dumps(body).encode("utf-8")
+
+
+def _assert_validation(record: dict[str, Any]) -> None:
+    classification = record["metadata"]["pc16_cache_evidence_v1"]["classification"]
+    assert classification["validation_marker"] == "present"
+    assert classification["workload"] == "validation"
+
+
+def _assert_identifiers_omit(records: list[dict[str, Any]], secret: str) -> None:
+    for record in records:
+        evidence = record["metadata"]["pc16_cache_evidence_v1"]
+        classification = evidence["classification"]
+        pieces = [
+            evidence.get("logical_call_id"),
+            evidence.get("attempt_id"),
+            record.get("litellm_call_id"),
+            classification.get("logical_request_id"),
+            classification.get("attempt_id"),
+            *list((evidence.get("attempts") or {}).keys()),
+        ]
+        for piece in pieces:
+            assert secret not in str(piece)
+
+
+def _post_muse(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    native: bool,
+    body: bytes,
+    accept: str,
+    handler: Any,
+) -> tuple[httpx.Response, list[httpx.Request], list[dict[str, Any]]]:
+    _enable(monkeypatch)
+    monkeypatch.setenv("AAWM_MUSE_CODE_HIDDEN_RETRY_BUDGET_SECONDS", "12")
+    if not native:
+        _patch_host_bearer(monkeypatch)
+    sent = _install_transport(monkeypatch, handler)
+    queued = _capture_records(monkeypatch)
+    response = _post("/v1/responses", body, _validation_headers(native=native, accept=accept))
+    return response, sent, _evidence_records(queued)
+
+
+@pytest.mark.parametrize("pattern", ["503-sse", "503-503-sse", "503-400"])
+def test_adapted_cache_key_stays_out_of_call_identifiers(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+    pattern: str,
+) -> None:
+    """A synthetic prompt_cache_key is not a session and is not an attempt id."""
+
+    failures = 2 if pattern == "503-503-sse" else 1
+    success = _completed_sse(_zero_usage()) if pattern != "503-400" else b""
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] <= failures:
+            return _json_error(503, _ABANDONED_USAGE)(request)
+        if pattern == "503-400":
+            return _json_error(400, _TERMINAL_USAGE)(request)
+        return _sse_upstream(success)(request)
+
+    response, sent, records = _post_muse(
+        monkeypatch,
+        native=False,
+        body=_plain_body(stream=pattern != "503-400", cache_key=_SYNTHETIC_CACHE_KEY, tools=False),
+        accept="text/event-stream" if pattern != "503-400" else "application/json",
+        handler=_handler,
+    )
+
+    assert calls["n"] == failures + 1
+    assert len(sent) == failures + 1
+    assert len(records) == failures + 1
+    _assert_identifiers_omit(records, _SYNTHETIC_CACHE_KEY)
+    _assert_one_logical_call(records, list(range(1, failures + 2)))
+    if pattern == "503-400":
+        assert response.status_code == 400
+        assert records[-1]["metadata"]["pc16_cache_evidence_v1"]["dispatch_kind"] == "retry"
+        assert str(records[-1]["litellm_call_id"]).startswith("muse_code:failed-terminal:400:")
+    else:
+        assert response.status_code == 200
+        assert response.content == success
+        assert str(records[-1]["litellm_call_id"]).startswith("muse_code:response:")
+        assert records[-1]["metadata"]["pc16_cache_evidence_v1"]["dispatch_kind"] == "retry"
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == failures + 1
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("prior_failure", [False, True])
+def test_json_completed_response_keeps_validation_and_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+    native: bool,
+    prior_failure: bool,
+) -> None:
+    """A non-stream completed JSON body is a send, with the validation marker."""
+
+    raw = _json_completed(_zero_usage(), tools=False, response_id="resp_json_usage")
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if prior_failure and calls["n"] == 1:
+            return _json_error(503, _ABANDONED_USAGE)(request)
+        return _json_upstream(raw)(request)
+
+    response, sent, records = _post_muse(
+        monkeypatch,
+        native=native,
+        body=_plain_body(stream=False, cache_key=_SESSION, tools=False),
+        accept="application/json",
+        handler=_handler,
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw
+    assert all(json.loads(request.content)["stream"] is False for request in sent)
+    assert len(records) == (2 if prior_failure else 1)
+    completed = records[-1]
+    _assert_usage(completed, input_tokens=21976, cached=0, output_tokens=29)
+    _assert_validation(completed)
+    evidence = completed["metadata"]["pc16_cache_evidence_v1"]
+    assert str(completed["litellm_call_id"]).startswith("muse_code:response:resp_json_usage")
+    if prior_failure:
+        _assert_one_logical_call(records, [1, 2])
+        assert evidence["dispatch_kind"] == "retry"
+        assert evidence["attempt_ordinal"] == 2
+    else:
+        assert evidence["dispatch_kind"] == "primary"
+        assert evidence["logical_call_id"] == completed["litellm_call_id"]
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == len(records)
+
+
+@pytest.mark.parametrize("prior_failure", [False, True])
+def test_adapted_json_tool_success_keeps_usage_ordinal_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+    prior_failure: bool,
+) -> None:
+    """A function_call JSON success is the same call, not an unmarked extra send."""
+
+    raw = _json_completed(_zero_usage(), tools=True, response_id="resp_json_tool")
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if prior_failure and calls["n"] == 1:
+            return _json_error(503, _ABANDONED_USAGE)(request)
+        return _json_upstream(raw)(request)
+
+    response, _sent, records = _post_muse(
+        monkeypatch,
+        native=False,
+        body=_plain_body(stream=False, cache_key=_SESSION, tools=True),
+        accept="application/json",
+        handler=_handler,
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw
+    assert len(records) == (2 if prior_failure else 1)
+    assert not any(str(record.get("litellm_call_id", "")).startswith("muse_code:tool:") for record in records)
+    completed = records[-1]
+    _assert_usage(completed, input_tokens=21976, cached=0, output_tokens=29)
+    _assert_validation(completed)
+    assert completed["tool_names"] == ["exec_command"]
+    assert completed["tool_call_count"] == 1
+    evidence = completed["metadata"]["pc16_cache_evidence_v1"]
+    if prior_failure:
+        _assert_one_logical_call(records, [1, 2])
+        assert evidence["dispatch_kind"] == "retry"
+        assert evidence["attempt_ordinal"] == 2
+    else:
+        assert evidence["dispatch_kind"] == "primary"
+        assert evidence["attempt_ordinal"] == 1
+    report = _published_report(report_database, records)
+    assert report["coverage"]["counted_sends"] == len(records)
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_success_clock_is_the_dispatch_not_the_header_delay(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+    as_json: bool,
+) -> None:
+    """Headers that arrive 60ms later do not move the successful send clock."""
+
+    raw = (
+        _json_completed(_zero_usage(), tools=False, response_id="resp_clock")
+        if as_json
+        else _completed_sse(_zero_usage())
+    )
+    dispatched: list[datetime] = []
+    calls = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        dispatched.append(datetime.now(UTC))
+        calls["n"] += 1
+        time.sleep(0.06)
+        if calls["n"] == 1:
+            return _json_error(503, _ABANDONED_USAGE)(request)
+        if as_json:
+            return _json_upstream(raw)(request)
+        return _sse_upstream(raw)(request)
+
+    response, _sent, records = _post_muse(
+        monkeypatch,
+        native=native,
+        body=_plain_body(stream=not as_json, cache_key=_SESSION, tools=False),
+        accept="application/json" if as_json else "text/event-stream",
+        handler=_handler,
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw
+    assert len(records) == 2
+    assert len(dispatched) == 2
+    ordered = sorted(
+        records,
+        key=lambda record: int(record["metadata"]["pc16_cache_evidence_v1"]["attempt_ordinal"]),
+    )
+    for record, moment in zip(ordered, dispatched, strict=True):
+        assert abs((record["start_time"] - moment).total_seconds()) < 0.01

@@ -33,6 +33,7 @@ import asyncio
 import json
 import os
 import re
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Optional
@@ -46,6 +47,7 @@ from litellm._logging import _redact_string, verbose_proxy_logger
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     note_pc16_provider_send,
     place_pc16_reduced_server_context,
+    stamp_pc16_server_validation_marker,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.secret_managers.credential_error_sanitizer import (
@@ -224,40 +226,15 @@ class _NativeMuseUsageObserver:
         if event_type != "response.completed":
             return
         response = payload.get("response") if isinstance(payload, dict) else None
-        if not isinstance(response, dict) or response.get("status") != "completed":
+        terminal = (
+            _terminal_from_completed_response(response)
+            if isinstance(response, dict)
+            else None
+        )
+        if terminal is None:
             self._invalidate()
             return
-        usage = response.get("usage")
-        if not isinstance(usage, dict) or any(
-            isinstance(usage.get(key), bool)
-            or not isinstance(usage.get(key), int)
-            or usage[key] < 0
-            for key in ("input_tokens", "output_tokens")
-        ):
-            self._invalidate()
-            return
-        normalized_usage = dict(usage)
-        input_details = usage.get("input_tokens_details")
-        if isinstance(input_details, dict):
-            cached_tokens = input_details.get("cached_tokens")
-            if (
-                isinstance(cached_tokens, int)
-                and not isinstance(cached_tokens, bool)
-                and cached_tokens >= 0
-            ):
-                prompt_details = usage.get("prompt_tokens_details")
-                normalized_prompt_details = (
-                    dict(prompt_details) if isinstance(prompt_details, dict) else {}
-                )
-                normalized_prompt_details["cached_tokens"] = cached_tokens
-                normalized_usage["prompt_tokens_details"] = normalized_prompt_details
-                normalized_usage = _NativeMuseUsage(normalized_usage)
-                normalized_usage._aawm_cached_tokens_field_present = True
-        self._terminal = {
-            "usage": normalized_usage,
-            "response_id": response.get("id"),
-            "response_model": response.get("model"),
-        }
+        self._terminal = terminal
 
     def feed(self, chunk: bytes) -> None:
         if self._invalid:
@@ -293,6 +270,66 @@ class _NativeMuseUsageObserver:
         return self._terminal
 
 
+def _terminal_from_completed_response(response: dict[str, Any]) -> dict[str, Any] | None:
+    """Terminal usage from a completed Responses object. Absent usage stays absent."""
+
+    if response.get("status") != "completed":
+        return None
+    usage = response.get("usage")
+    if not isinstance(usage, dict) or any(
+        isinstance(usage.get(key), bool)
+        or not isinstance(usage.get(key), int)
+        or usage[key] < 0
+        for key in ("input_tokens", "output_tokens")
+    ):
+        return None
+    normalized_usage: Any = dict(usage)
+    input_details = usage.get("input_tokens_details")
+    if isinstance(input_details, dict):
+        cached_tokens = input_details.get("cached_tokens")
+        if (
+            isinstance(cached_tokens, int)
+            and not isinstance(cached_tokens, bool)
+            and cached_tokens >= 0
+        ):
+            prompt_details = usage.get("prompt_tokens_details")
+            normalized_prompt_details = (
+                dict(prompt_details) if isinstance(prompt_details, dict) else {}
+            )
+            normalized_prompt_details["cached_tokens"] = cached_tokens
+            normalized_usage["prompt_tokens_details"] = normalized_prompt_details
+            normalized_usage = _NativeMuseUsage(normalized_usage)
+            normalized_usage._aawm_cached_tokens_field_present = True
+    return {
+        "usage": normalized_usage,
+        "response_id": response.get("id"),
+        "response_model": response.get("model"),
+    }
+
+
+def _completed_muse_terminal(raw: bytes) -> dict[str, Any] | None:
+    """A JSON completed response. SSE bodies stay on the stream observer."""
+
+    if not raw or len(raw) > _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    response = parsed.get("response") if parsed.get("type") == "response.completed" else parsed
+    if not isinstance(response, dict):
+        return None
+    return _terminal_from_completed_response(response)
+
+
+def _remember_muse_validation(request: Request) -> None:
+    """Keep a server validation header on this request. Do not store the header."""
+
+    stamp_pc16_server_validation_marker({}, dict(request.headers), request=request)
+
+
 def _bounded_native_identity(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -310,6 +347,7 @@ def _build_native_muse_session_history_kwargs(
     upstream_request_id: str | None,
     provider_bound_body: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    _remember_muse_validation(request)
     session_id = _bounded_native_identity(
         _muse_code_session_id(request, provider_bound_body=provider_bound_body)
     )
@@ -1756,7 +1794,7 @@ async def _stream_response(  # noqa: PLR0915
         bytearray() if capture_adapted_tool_activity else None
     )
     start_time = (
-        datetime.now(UTC)
+        _muse_attempt_started_at(logging_obj)
         if usage_observer is not None or capture_adapted_tool_activity
         else None
     )
@@ -1964,10 +2002,11 @@ def _native_muse_logical_call_id(
     ``litellm_call_id`` so an upsert does not collapse usage or timestamps.
     """
 
+    del session_id, start_time
     current = getattr(request.state, "aawm_muse_native_logical_call_id", None)
     if isinstance(current, str) and current:
         return current
-    logical = f"muse_code:logical:{session_id}:{start_time.timestamp():.6f}"
+    logical = "muse_code:logical:" + uuid.uuid4().hex
     request.state.aawm_muse_native_logical_call_id = logical
     return logical
 
@@ -2091,6 +2130,7 @@ def _retried_muse_dispatch_kwargs(
     start_time: datetime,
     call_id: str | None = None,
 ) -> dict[str, Any] | None:
+    _remember_muse_validation(request)
     resolved_session = session_id or _codex_body_session_id(provider_bound_body)
     resolved_session = _bounded_native_identity(resolved_session) or ""
     model = _bounded_native_identity(request_payload.get("model"))
@@ -2120,10 +2160,10 @@ def _retried_muse_dispatch_kwargs(
         if attribution.get("user_agent"):
             metadata["client_user_agent"] = attribution["user_agent"]
     if call_id is None:
-        # Distinct from the logical id, so each send remains its own upsert row.
+        # Distinct from the logical id, and free of session or cache-key text.
         call_id = (
             f"muse_code:failed-send:{_muse_prior_sends(request) + 1}:"
-            f"{resolved_session}:{start_time.timestamp():.6f}"
+            f"{uuid.uuid4().hex}"
         )
     kwargs: dict[str, Any] = {
         "model": model,
@@ -2334,12 +2374,7 @@ async def _record_terminal_muse_provider_failure(
         return
     try:
         usage = _usage_from_abandoned_muse_body(raw)
-        resolved_session = session_id or _codex_body_session_id(provider_bound_body)
-        resolved_session = _bounded_native_identity(resolved_session) or "unknown"
-        call_id = (
-            f"muse_code:failed-terminal:{status_code}:{resolved_session}:"
-            f"{started_at.timestamp():.6f}"
-        )
+        call_id = f"muse_code:failed-terminal:{status_code}:{uuid.uuid4().hex}"
         kwargs = _retried_muse_dispatch_kwargs(
             request=request,
             request_payload=request_payload,
@@ -2598,7 +2633,7 @@ async def _send_upstream_with_transient_retry(
         return client, upstream_response
 
 
-async def _record_nonstream_adapted_muse_tool_activity(
+async def _record_nonstream_muse_success(
     *,
     request: Request,
     catalog: bool,
@@ -2606,21 +2641,43 @@ async def _record_nonstream_adapted_muse_tool_activity(
     session_id: str,
     response_body: bytes,
     provider_bound_body: dict[str, Any] | None,
+    upstream_request_id: str | None,
+    inbound_model_alias: str | None,
     logging_obj: Any | None = None,
     user_api_key_dict: Any | None = None,
 ) -> None:
-    """Store function calls from a non-streaming adapted Muse response."""
+    """One JSON success, including its tools. Not a second provider send."""
 
-    if catalog or _is_muse_client_identity(request):
+    if catalog:
         return
-    recorded_at = datetime.now(UTC)
-    await _record_adapted_muse_tool_activity(
+    terminal = _completed_muse_terminal(response_body)
+    if terminal is None:
+        return
+    started_at = _muse_attempt_started_at(logging_obj)
+    ended_at = datetime.now(UTC)
+    if _is_muse_client_identity(request):
+        await _record_native_muse_session_history_success(
+            request=request,
+            request_payload=request_payload,
+            terminal=terminal,
+            upstream_request_id=upstream_request_id,
+            start_time=started_at,
+            end_time=ended_at,
+            logging_obj=logging_obj,
+            user_api_key_dict=user_api_key_dict,
+        )
+        return
+    await _record_adapted_muse_session_history_success(
+        request=request,
         request_payload=request_payload,
-        session_id=session_id,
-        chunks=response_body,
-        start_time=recorded_at,
-        end_time=recorded_at,
+        terminal=terminal,
+        upstream_request_id=upstream_request_id,
+        start_time=started_at,
+        end_time=ended_at,
         provider_bound_body=provider_bound_body,
+        output_chunks=response_body,
+        record_tool_activity=True,
+        inbound_model_alias=inbound_model_alias,
         logging_obj=logging_obj,
         user_api_key_dict=user_api_key_dict,
     )
@@ -2823,13 +2880,18 @@ async def _proxy_muse_code_request(
         )
     else:
         record_aawm_route_rollup_turn(route_kwargs)
-        await _record_nonstream_adapted_muse_tool_activity(
+        await _record_nonstream_muse_success(
             request=request,
             catalog=catalog,
             request_payload=request_payload,
             session_id=session_id,
             response_body=response_body,
             provider_bound_body=provider_bound_body,
+            upstream_request_id=(
+                upstream_response.headers.get("x-request-id")
+                or upstream_response.headers.get("x-fb-request-id")
+            ),
+            inbound_model_alias=inbound_model_alias,
             logging_obj=provider_send_logging,
             user_api_key_dict=callback_principal,
         )
