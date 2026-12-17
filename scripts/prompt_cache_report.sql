@@ -96,8 +96,9 @@ window_rows AS MATERIALIZED (
             WHEN sh.metadata IS NULL THEN NULL
             WHEN jsonb_typeof(sh.metadata) IS DISTINCT FROM 'object' THEN sh.metadata
             ELSE COALESCE((
-                SELECT jsonb_object_agg(closed_key, sh.metadata -> closed_key)
-                FROM unnest(ARRAY[
+                SELECT jsonb_object_agg(entry.key, entry.value)
+                FROM jsonb_each(sh.metadata) AS entry(key, value)
+                WHERE entry.key = ANY (ARRAY[
                     'mirrored_observation',
                     'attempt_id',
                     'logical_call_id',
@@ -109,8 +110,7 @@ window_rows AS MATERIALIZED (
                     'pc16_cache_evidence_v1',
                     'codex_prompt_cache_v1',
                     'grok_prompt_cache_v1'
-                ]::text[]) AS closed_key
-                WHERE sh.metadata ? closed_key
+                ]::text[])
             ), '{}'::jsonb)
         END AS metadata,
         sh.llm_upstream_elapsed_ms,
@@ -161,8 +161,9 @@ lookbehind_rows AS MATERIALIZED (
             WHEN sh.metadata IS NULL THEN NULL
             WHEN jsonb_typeof(sh.metadata) IS DISTINCT FROM 'object' THEN sh.metadata
             ELSE COALESCE((
-                SELECT jsonb_object_agg(closed_key, sh.metadata -> closed_key)
-                FROM unnest(ARRAY[
+                SELECT jsonb_object_agg(entry.key, entry.value)
+                FROM jsonb_each(sh.metadata) AS entry(key, value)
+                WHERE entry.key = ANY (ARRAY[
                     'mirrored_observation',
                     'attempt_id',
                     'logical_call_id',
@@ -174,8 +175,7 @@ lookbehind_rows AS MATERIALIZED (
                     'pc16_cache_evidence_v1',
                     'codex_prompt_cache_v1',
                     'grok_prompt_cache_v1'
-                ]::text[]) AS closed_key
-                WHERE sh.metadata ? closed_key
+                ]::text[])
             ), '{}'::jsonb)
         END AS metadata,
         sh.llm_upstream_elapsed_ms,
