@@ -2928,7 +2928,7 @@ async def _read_session_owner_record(
         # and propagates; all other failures keep their fail-closed handling.
         try:
             raw = await client.get(namespaced)
-        except Exception as retry_exc:  # noqa: BLE001
+        except Exception as retry_exc:
             raise RuntimeError(
                 f"session_owner: redis get failed: {retry_exc}"
             ) from retry_exc
