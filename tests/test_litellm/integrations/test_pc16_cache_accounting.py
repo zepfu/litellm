@@ -1,5 +1,6 @@
 """Native PC16 cache-count and attempt-identity tests."""
 
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     normalize_pc16_native_counts,
     note_pc16_provider_send,
     resolve_pc16_provider,
+    without_pc16_process_markers,
 )
 
 
@@ -678,6 +680,16 @@ def test_record_keeps_each_dispatched_attempt_and_merge_preserves_them() -> None
     assert len({failed["attempt_id"], cancelled["attempt_id"], evidence["attempt_id"]}) == 3
     assert attempts[evidence["attempt_id"]]["terminal_outcome"] == "completed"
     assert len(attempts) == 3
+    prior = kwargs["litellm_params"]["metadata"]["previous_models"]
+    assert prior[0]["_aawm_router_owned_retry"] is not None
+    assert type(prior[0]["_aawm_router_owned_retry"]) is object
+    rendered = json.dumps(without_pc16_process_markers(record["metadata"]))
+    rendered_kwargs = json.dumps(without_pc16_process_markers(kwargs))
+    assert "_aawm_router_owned_retry" not in rendered
+    assert "_aawm_router_owned_retry" not in rendered_kwargs
+    assert "object at" not in rendered
+    assert "object at" not in rendered_kwargs
+    json.dumps(evidence)
 
     replay = merge_pc16_cache_evidence(evidence, dict(evidence))
     assert replay["attempts"]["logical-multi:retry:1"]["terminal_outcome"] == "failed"

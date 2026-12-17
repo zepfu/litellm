@@ -1372,6 +1372,10 @@ _PC16_PROCESS_MARKER_KEYS = frozenset(
     {
         "_pc16_memory_token",
         "_pc16_validation_token",
+        # Same string as litellm.router._ROUTER_OWNED_RETRY_KEY. Importing the
+        # router here would cycle. The value stays a process object; only the
+        # key is stripped before JSON.
+        "_aawm_router_owned_retry",
         *(key for key, _token in _PC16_WORKLOAD_TOKENS.values()),
     }
 )
