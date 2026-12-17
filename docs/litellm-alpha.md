@@ -109,6 +109,33 @@ seconds for active connections and 60 seconds for lifespan shutdown, plus two
 seconds for process teardown. Watchfiles then retains its one-second SIGKILL
 timeout. Both the Compose command and image default use this deadline.
 
+## Caller addresses on the shared VIP
+
+Alpha and dev share the Tailscale VIP `100.109.19.233`. At boot,
+`litellm-dev-transport.service` runs `scripts/litellm-dev-transport.sh prepare`
+from the persistent checkout. Its nftables rule preserves the source address
+of tailnet clients connecting to the VIP on TCP ports `4011` and `4001`.
+It matches the original destination before Docker translation and clears
+only Tailscale's subnet routing mark before masquerading. The ingress
+restriction on `4001` remains specific to dev. Alpha still publishes only
+the VIP and loopback.
+
+Without the rule, alpha sees the Docker gateway as the caller and can label
+remote requests as local. Compare the rendered and installed rules after a
+transport change. The alpha source watcher does not update host nftables.
+
+```bash
+scripts/litellm-dev-transport.sh render-rules
+sudo nft list table inet litellm_dev_transport
+```
+
+Verify a new connection from a remote client and one from Thoth. Match the
+request's trace ID to `client_ip` and `host_name` in `session_history`.
+Existing connections retain their original NAT mapping. A routed LAN
+client keeps its source address. See
+[host attribution](aawm-session-history.md#host-attribution) for DNS lookup
+and IP fallback.
+
 ## Routing Redis Persistence
 
 The shared alias-routing Redis is owned by the dev Compose file and is not part
