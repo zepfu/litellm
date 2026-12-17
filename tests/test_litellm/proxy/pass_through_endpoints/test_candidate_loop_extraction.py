@@ -2222,7 +2222,7 @@ def test_provider_capacity_does_not_prefer_failover_without_account_exhaustion(
 async def test_healthy_same_key_traffic_skips_probe_lock_acquire(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two currently-cool same-key successes overlap and never acquire the probe lock."""
+    """Cached durable misses remain healthy and allow same-key requests to overlap."""
     candidate = {
         "provider": "openrouter",
         "model": "openrouter/owl-alpha",
@@ -2236,7 +2236,19 @@ async def test_healthy_same_key_traffic_skips_probe_lock_acquire(
     }
     probe = _ConcurrentProviderProbe()
     state = AliasRoutingStateManager()
+    previous_manager = cooldown_state_mod._manager
+    configure_cooldown_state_runtime(manager=state)
     monkeypatch.setattr(candidate_loop, "alias_routing_state", state)
+
+    class _YieldingMissDualCache:
+        async def async_get_cache(self, key, raise_on_error=False, **_kwargs: Any):
+            await asyncio.sleep(0.001)
+
+    monkeypatch.setattr(
+        cooldown_state_mod,
+        "get_aawm_alias_routing_dual_cache",
+        lambda: _YieldingMissDualCache(),
+    )
     monkeypatch.setattr(
         candidate_loop,
         "_session_affinity_mod",
@@ -2269,8 +2281,11 @@ async def test_healthy_same_key_traffic_skips_probe_lock_acquire(
     async def _select(**_kwargs: Any) -> dict[str, Any]:
         return selection
 
-    async def _no_cooldown(_key: str) -> tuple[float, str]:
-        return 0.0, "local_fallback"
+    primed_cooldown = await cooldown_state_mod._get_codex_auto_agent_active_cooldown_state(
+        selection["cooldown_key"]
+    )
+    assert primed_cooldown == (0.0, "local_fallback")
+    assert not primed_cooldown.recovery
 
     async def _noop_async(*_a: Any, **_k: Any) -> None:
         return None
@@ -2293,18 +2308,23 @@ async def test_healthy_same_key_traffic_skips_probe_lock_acquire(
             request=request,
             prepared_request_body={"model": "basic", "input": session_id},
             max_candidate_attempts=1,
-            get_active_cooldown_state_fn=_no_cooldown,
+            get_active_cooldown_state_fn=(
+                cooldown_state_mod._get_codex_auto_agent_active_cooldown_state
+            ),
             attempts_metadata_key="codex_auto_agent_attempts",
             skipped_candidates_metadata_key="codex_auto_agent_skipped_candidates",
             no_candidate_detail="no candidates",
             log_label="Codex",
         )
 
-    responses = await asyncio.gather(_one("ok-1"), _one("ok-2"))
-    assert all(getattr(r, "body", None) == b'{"ok":true}' for r in responses)
-    assert probe.total == 2
-    assert probe.max_current > 1
-    assert probe.lock_acquires == 0
+    try:
+        responses = await asyncio.gather(_one("ok-1"), _one("ok-2"))
+        assert all(getattr(r, "body", None) == b'{"ok":true}' for r in responses)
+        assert probe.total == 2
+        assert probe.max_current > 1
+        assert probe.lock_acquires == 0
+    finally:
+        cooldown_state_mod._manager = previous_manager
 
 
 @pytest.mark.asyncio
