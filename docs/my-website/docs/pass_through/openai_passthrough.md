@@ -59,10 +59,12 @@ is preserved and new searches remain disabled. Nonempty tool lists, forced
 tool choices and other provider routes retain their existing behavior.
 
 Client disconnects and response-socket send failures retain a `disconnected`
-disposition; external task cancellation retains `cancelled`. Terminal logs
+disposition. External task cancellation retains `cancelled`. Terminal logs
 include `cancellation_origin` (`client_disconnect`, `client_send_error`, or
-`task_cancelled`) when observed. These local aborts do not imply an upstream
-failure and cannot authorize replay. Any observed provider error remains
+`task_cancelled`) when observed. If the provider already sent
+`response.completed`, the log keeps that event and `provider_returned=true`
+while attributing the delivery failure to the local interruption. A local
+interruption cannot authorize replay. Any observed provider error remains
 attributed to the provider.
 
 A socket read timeout during private-prefix acquisition follows the existing
