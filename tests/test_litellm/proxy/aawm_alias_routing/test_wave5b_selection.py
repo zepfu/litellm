@@ -393,7 +393,26 @@ NEW_REJECT_VARIANTS = (
     "yielded_exec_output_prose",
     "native_wait_unknown_argument",
     "native_wait_namespaced",
+    "native_wait_image_extra_part_key",
+    "native_wait_malformed_image",
 )
+
+
+_STOCK_FORK_TINY_PNG_DATA_URL = (
+    "data:image/png;base64,"
+    # One red pixel: a complete, valid 1x1 RGB PNG.
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4"
+    "z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+)
+
+
+def _stock_fork_inline_png_part() -> dict:
+    """Build the observed stock tool-result inline PNG part."""
+    return {
+        "type": "input_image",
+        "image_url": _STOCK_FORK_TINY_PNG_DATA_URL,
+        "detail": "original",
+    }
 
 
 def _stock_fork_yielded_exec_and_native_wait(
@@ -415,6 +434,13 @@ def _stock_fork_yielded_exec_and_native_wait(
         # The public wait schema also admits optional terminate and
         # yield_time_ms fields, with no declared minimum for either number.
         wait_arguments.update(yield_time_ms=5000.5, terminate=False)
+    elif variant == "decimal_cell_id":
+        wait_arguments = {"cell_id": "411", "yield_time_ms": 120000}
+        yielded_exec_output["output"] = (
+            "Script running with cell ID 411\n"
+            "Wall time 0.0 seconds\n"
+            "Output:\n"
+        )
     wait_call: dict = {
         "type": "function_call",
         "id": "fc_wait_native",
@@ -437,6 +463,21 @@ def _stock_fork_yielded_exec_and_native_wait(
         )
     elif variant == "native_wait_namespaced":
         wait_call["namespace"] = "collaboration"
+    elif variant == "native_wait_image":
+        wait_output["output"] = [
+            {"type": "input_text", "text": "Wall time: 0.5 seconds"},
+            {"type": "input_text", "text": "Output:\nScreenshot:"},
+            _stock_fork_inline_png_part(),
+        ]
+    elif variant == "native_wait_image_extra_part_key":
+        wait_output["output"] = [{**_stock_fork_inline_png_part(), "file_id": "file_reject"}]
+    elif variant == "native_wait_malformed_image":
+        wait_output["output"] = [
+            {
+                **_stock_fork_inline_png_part(),
+                "image_url": _STOCK_FORK_TINY_PNG_DATA_URL[:-4] + "@@@@",
+            }
+        ]
     return [
         {
             "type": "custom_tool_call",
@@ -1042,6 +1083,8 @@ class TestCodexSelectorFirstChoice:
         "variant",
         (
             "portable",
+            "decimal_cell_id",
+            "native_wait_image",
             "plain_final_answer",
             "normalized_message",
             "opaque_history",
@@ -1097,8 +1140,8 @@ class TestCodexSelectorFirstChoice:
             "client_metadata": {"thread_id": "child", "x-codex-parent-thread-id": "parent"},
             "input": [
                 *(
-                    _stock_fork_yielded_exec_and_native_wait("portable")
-                    if variant == "portable"
+                    _stock_fork_yielded_exec_and_native_wait(variant)
+                    if variant in {"portable", "decimal_cell_id", "native_wait_image"}
                     else []
                 ),
                 {
@@ -1249,7 +1292,13 @@ class TestCodexSelectorFirstChoice:
             )
         effective_body = normalize_codex_collaboration_dispatch_body(body)
 
-        if variant in {"portable", "plain_final_answer", "normalized_message"}:
+        if variant in {
+            "portable",
+            "decimal_cell_id",
+            "native_wait_image",
+            "plain_final_answer",
+            "normalized_message",
+        }:
             if variant == "plain_final_answer":
                 report = next(
                     item for item in effective_body["input"]
@@ -1341,7 +1390,10 @@ class TestCodexSelectorFirstChoice:
                 "type": "custom_tool_call_output",
                 "id": "ctco_1",
                 "call_id": "call_exec_1",
-                "output": [{"type": "input_text", "text": "/srv"}],
+                "output": [
+                    {"type": "input_text", "text": "/srv"},
+                    _stock_fork_inline_png_part(),
+                ],
             },
         )
         prior_spawn_pair = (
@@ -1406,7 +1458,9 @@ class TestCodexSelectorFirstChoice:
                 "output": [{"type": "input_text", "text": "State: ready"}],
             },
         )
-        yielded_exec_and_native_wait = _stock_fork_yielded_exec_and_native_wait()
+        yielded_exec_and_native_wait = _stock_fork_yielded_exec_and_native_wait(
+            "native_wait_image"
+        )
         opaque_reasoning = {
             "type": "reasoning",
             "id": "rs_parent",
@@ -1501,6 +1555,17 @@ class TestCodexSelectorFirstChoice:
         assert result["_stock_fork_body_fingerprint"] == (
             session_affinity.session_owner_body_fingerprint(effective_body)
         )
+        retained_image_outputs = [
+            item["output"]
+            for item in effective_body["input"]
+            if item.get("call_id") in {"call_exec_1", "call_wait_native"}
+        ]
+        assert retained_image_outputs == [
+            exec_pair[1]["output"],
+            yielded_exec_and_native_wait[3]["output"],
+        ]
+        assert retained_image_outputs[0][1] == retained_image_outputs[1][2]
+        assert retained_image_outputs[0][1]["type"] == "input_image"
         # The inbound body is never mutated.
         assert effective_body["input"][reasoning_indexes[0]]["type"] == "reasoning"
 
