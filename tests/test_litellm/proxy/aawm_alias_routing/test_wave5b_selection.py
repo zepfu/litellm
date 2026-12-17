@@ -389,8 +389,10 @@ def _stock_fork_history_report(variant: str) -> dict:
     }
 
 
-NEW_REJECT_VARIANTS = frozenset(
-    {"yielded_exec_output_prose", "native_wait_unknown_argument", "native_wait_namespaced"}
+NEW_REJECT_VARIANTS = (
+    "yielded_exec_output_prose",
+    "native_wait_unknown_argument",
+    "native_wait_namespaced",
 )
 
 
