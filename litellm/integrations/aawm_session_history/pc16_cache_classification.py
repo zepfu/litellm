@@ -277,8 +277,11 @@ def _classify_phase(
         return "post_compaction"
     if overlap:
         return "overlap"
-    if scope_changed or not same_session or _gap_exceeds_convention(gap_seconds):
+    if scope_changed or _gap_exceeds_convention(gap_seconds):
         return "cold"
+    # Not a new session. A lost baseline stays unknown.
+    if not same_session:
+        return "unknown"
     if has_predecessor and append_only is True:
         return "warm"
     if not has_predecessor:
@@ -316,7 +319,7 @@ def _classify_session_relation(
     if scope_changed:
         return "scope_change"
     if not same_session:
-        return "new_session"
+        return "unknown"
     if _gap_exceeds_convention(gap_seconds):
         return "idle_gap"
     return "same_session"

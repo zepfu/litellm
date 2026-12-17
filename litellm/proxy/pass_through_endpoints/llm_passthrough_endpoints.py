@@ -6796,6 +6796,17 @@ async def openai_proxy_route(  # noqa: PLR0915
     if request.method == "POST":
         request_body = await get_request_body(request)
         if _is_openai_responses_endpoint(endpoint):
+            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
+                note_pc16_codex_responses_ingress,
+            )
+
+            # Establish the workload before Muse returns. The return keeps
+            # this decision; it does not choose a different route.
+            note_pc16_codex_responses_ingress(
+                request_body,
+                request=request,
+                user_api_key_dict=user_api_key_dict,
+            )
             muse_passthrough = await maybe_proxy_muse_code_responses(request)
             if muse_passthrough is not None:
                 return muse_passthrough
@@ -6877,6 +6888,7 @@ async def openai_proxy_route(  # noqa: PLR0915
     forward_headers = False
     extra_headers: Optional[dict[str, str]] = None
     direct_codex_selection_state: Optional[dict[str, Any]] = None
+    metadata_body: dict[str, Any] = request_body
     if is_oa_xai_request:
         base_target_url = os.getenv("LITELLM_XAI_OAUTH_API_BASE") or XAI_API_BASE
     elif is_grok_native_oauth_request:
@@ -6894,11 +6906,13 @@ async def openai_proxy_route(  # noqa: PLR0915
             (
                 selected_auth,
                 direct_codex_selection_state,
-                _metadata_body,
+                bound_metadata_body,
             ) = await _aawm_codex_oauth.select_and_bind_direct_codex_oauth_inventory(
                 request,
                 request_body=request_body,
             )
+            if isinstance(bound_metadata_body, dict):
+                metadata_body = bound_metadata_body
         except HTTPException as exc:
             terminal_response = _codex_responses_terminal_response(
                 request=request,
@@ -6931,28 +6945,17 @@ async def openai_proxy_route(  # noqa: PLR0915
                     direct_codex_selection_state is not None
                     and direct_codex_selection_state.get("ordinary_quota_applicable") is False
                 ):
+                    # Quota exemption forwards the header. It is not a child label.
                     subagent = request.headers.get("x-openai-subagent")
                     if subagent is not None and extra_headers is not None:
                         extra_headers["x-openai-subagent"] = subagent
-                        if str(subagent).strip().casefold() != "memory_consolidation":
-                            from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
-                                note_pc16_codex_responses_ingress,
-                            )
-
-                            note_pc16_codex_responses_ingress(
-                                request_body,
-                                request=request,
-                                user_api_key_dict=user_api_key_dict,
-                                server_established=True,
-                                subagent_header=subagent,
-                            )
-                elif direct_codex_selection_state is not None:
+                if direct_codex_selection_state is not None:
                     from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
                         note_pc16_codex_responses_ingress,
                     )
 
                     note_pc16_codex_responses_ingress(
-                        request_body,
+                        metadata_body,
                         request=request,
                         user_api_key_dict=user_api_key_dict,
                         server_established=True,

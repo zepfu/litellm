@@ -75,6 +75,7 @@ from litellm.integrations.aawm_session_history.adapter_prompt_cache_report impor
 )
 from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     attach_pc16_generation_evidence,
+    without_pc16_process_markers,
 )
 
 
@@ -1877,7 +1878,7 @@ def _build_session_history_db_payload(record: Dict[str, Any]) -> Tuple[Any, ...]
         record.get("token_permission_input", 0),
         record.get("token_permission_output", 0),
         record.get("permission_usd_cost", 0),
-        json.dumps(record.get("metadata", {})),
+        json.dumps(without_pc16_process_markers(record.get("metadata", {}))),
         record.get("repository"),
         record.get("input_system_tokens_estimated", 0),
         record.get("input_tool_advertisement_tokens_estimated", 0),
@@ -3336,6 +3337,7 @@ def _install_record_functions() -> None:
     # Assign, do not setdefault: a process that imported identity before this
     # helper existed must still resolve the sanitizer after rebind.
     host_globals["GROK_PROMPT_CACHE_METADATA_KEY"] = GROK_PROMPT_CACHE_METADATA_KEY
+    host_globals["without_pc16_process_markers"] = without_pc16_process_markers
     host_globals["sanitize_grok_prompt_cache_namespace"] = sanitize_grok_prompt_cache_namespace
     host_globals["sanitized_grok_prompt_cache_metadata"] = sanitized_grok_prompt_cache_metadata
     host_globals["ADAPTER_PROMPT_CACHE_FAMILIES"] = ADAPTER_PROMPT_CACHE_FAMILIES
