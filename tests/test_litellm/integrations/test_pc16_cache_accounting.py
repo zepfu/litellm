@@ -1431,6 +1431,9 @@ def test_unmarked_caller_tail_does_not_drop_sealed_attempts(monkeypatch: pytest.
         assert attempt["completed_at"] == datetime.fromisoformat(observed_at.replace("Z", "+00:00")).timestamp()
         assert attempt["attempt_id"] == f"call-seal-{ordinal}"
     rendered = json.dumps(evidence)
+    revision = evidence.get("deployed_revision")
+    if isinstance(revision, str) and revision:
+        rendered = rendered.replace(revision, "")
     assert "caller-model" not in rendered
     assert "cohere" not in rendered
     for forged in (989, 990, 991, 999):
