@@ -228,10 +228,18 @@ def _classify_and_pop_expired_cooldown(
         family.cooldown_until_monotonic_by_key.pop(cooldown_key, None)
     neg_until = family.cooldown_negative_until_monotonic_by_key.get(cooldown_key, 0.0)
     negative = neg_until > now and last_good_until <= now
-    # A negative cache entry records a confirmed durable miss.  It suppresses
-    # repeat reads, but does not indicate a provider failure or require a
-    # recovery probe.  Expired cooldowns and failure evidence remain probes.
-    recovery = leftover_expired or pending_already or evidence
+    recovery_cached = family.has_cooldown_recovery(cooldown_key)
+    if leftover_expired:
+        family.mark_cooldown_recovery(
+            cooldown_key,
+            ttl_seconds=_AAWM_COOLDOWN_NEGATIVE_CACHE_TTL_SECONDS,
+            max_size=DEFAULT_MEMORY_STATE_MAX_SIZE,
+        )
+        recovery_cached = True
+    # A negative cache entry records a confirmed durable miss and suppresses
+    # repeat reads. Expired cooldowns and failure evidence independently keep
+    # the recovery classification alive.
+    recovery = leftover_expired or pending_already or evidence or recovery_cached
     held_pending = False
     if leftover_expired and not negative:
         family.pending_recovery_by_key[cooldown_key] = (
@@ -383,9 +391,7 @@ async def _get_codex_auto_agent_active_cooldown_state(
                 async with family.lock:
                     if family.get_generation(cooldown_key) != gen_before:
                         return _result(0.0, "local_fallback")
-                    family.cooldown_negative_until_monotonic_by_key.pop(cooldown_key, None)
-                    hydrate_cooldown_memory(
-                        memory_map=family.cooldown_until_monotonic_by_key,
+                    family.hydrate_cooldown(
                         cooldown_key=cooldown_key,
                         expires_at_epoch=expires_at_epoch,
                         max_size=DEFAULT_MEMORY_STATE_MAX_SIZE,
@@ -420,6 +426,7 @@ async def _set_codex_auto_agent_cooldown(
         if until > current_until:
             family.cooldown_until_monotonic_by_key[cooldown_key] = until
             family.cooldown_negative_until_monotonic_by_key.pop(cooldown_key, None)
+            family.clear_cooldown_recovery(cooldown_key)
             bound_memory_map(family.cooldown_until_monotonic_by_key, max_size=DEFAULT_MEMORY_STATE_MAX_SIZE)
     if ttl_seconds <= 0:
         return
