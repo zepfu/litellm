@@ -1610,6 +1610,10 @@ async def _perform_anthropic_completion_adapter_messages_call(  # noqa: PLR0915
     stamp_litellm_metadata = (
         raw_litellm_metadata if isinstance(raw_litellm_metadata, dict) else {}
     )
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_candidate_calls import (
+        _completion_adapter_proxy_server_request,
+    )
+
     handler_extra_kwargs: dict[str, Any] = {
         "custom_llm_provider": custom_llm_provider or config.custom_llm_provider,
         "api_key": api_key,
