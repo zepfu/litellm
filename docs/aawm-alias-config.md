@@ -297,10 +297,14 @@ Native completion adapters also receive the advertised tools.
 
 A new stock child can carry the parent's completed collaboration spawn call
 and the client's matching `aborted` placeholder alongside its own readable
-assignment. Codex 0.172.0 omits `fork_turns`, which inherits the parent's
-turns. The child also inherits the parent's completed `exec` exchanges, its
+assignment. When stock Codex omits `fork_turns`, the child inherits the
+parent's turns. Portable history includes completed `exec` exchanges,
 earlier collaboration calls with their outputs, and the bare `goal_objective`
-output. When every inherited item is portable and the child's session has no
+output. A completed `mcp__cua_repl.js` call is also portable when its matching
+output contains only text parts. The child sees the result without running
+the call again.
+
+When every inherited item is portable and the child's session has no
 owner or affinity, the alias router uses ordinary initial owner acquisition.
 The visible input remains model context. The parent's opaque `reasoning`
 items are dropped from the fresh child's provider body, because no route can
