@@ -1382,15 +1382,9 @@ async def test_responses_api_stamps_ordinary_for_verified_codex_principal(
 
     from litellm.proxy.response_api_endpoints import endpoints
 
-    from unittest.mock import Mock
-
-    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
     from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
         session_owner_body_fingerprint,
-        set_validated_cursor_replay,
-        validate_cursor_replay_matches_body,
     )
 
     route = _install_responses_route(monkeypatch)
@@ -1509,66 +1503,71 @@ async def test_responses_api_stamps_ordinary_for_verified_codex_principal(
             assert result == {"id": "responses"}
         assert len(recorded) == len(prepared)
         for case, call in zip(prepared, recorded, strict=True):
-            assert call["data"] is case["body"]
-            enriched = await add_litellm_data_to_request(
-                data=case["body"],
-                request=case["request"],
-                user_api_key_dict=case["principal"],
-                proxy_config=Mock(),
-                general_settings={},
-                version="test",
-            )
-            params = get_litellm_params(**enriched)
-            proxy = params.get("proxy_server_request")
-            assert isinstance(proxy, dict)
-            logged = _history_classification(
-                {"litellm_params": params, "model": enriched.get("model")}
-            )
-            assert logged["workload"] == case["workload"], case["name"]
-            assert logged["workload_source"] == case["source"]
-            assert logged["validation_marker"] == case["marker"]
-            replay_body = proxy.get("body")
-            assert isinstance(replay_body, dict)
-            assert session_owner_body_fingerprint(replay_body) == case["before"]
-            set_validated_cursor_replay(
-                case["request"],
-                body=replay_body,
-                stage="pc16",
-                reason="exact",
-            )
-            assert validate_cursor_replay_matches_body(
-                case["request"],
-                body=replay_body,
-            ) is True
-            original_model = replay_body["model"]
-            replay_body["model"] = "changed-model"
-            assert validate_cursor_replay_matches_body(
-                case["request"],
-                body=replay_body,
-            ) is False
-            replay_body["model"] = original_model
-            assert validate_cursor_replay_matches_body(
-                case["request"],
-                body=replay_body,
-            ) is True
-            stripped = dict(proxy)
-            stripped.pop("pc16_reduced_server_context", None)
-            echoed = _history_classification(
-                {
-                    "litellm_params": {
-                        "metadata": {},
-                        "proxy_server_request": stripped,
-                    }
-                }
-            )
-            assert echoed["workload"] == "unknown"
-            assert echoed["validation_marker"] == "absent"
+            await _assert_responses_logging_carrier(case, call)
         assert prepared[0]["body"]["metadata"].get("_pc16_ordinary_token") == "forged"
     finally:
         if previous is None:
             sys.modules.pop("litellm.proxy.proxy_server", None)
         else:
             sys.modules["litellm.proxy.proxy_server"] = previous
+
+
+async def _assert_responses_logging_carrier(case: dict, call: dict) -> None:
+    from unittest.mock import Mock
+
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.session_affinity import (
+        session_owner_body_fingerprint,
+        set_validated_cursor_replay,
+        validate_cursor_replay_matches_body,
+    )
+
+    assert call["data"] is case["body"]
+    enriched = await add_litellm_data_to_request(
+        data=case["body"],
+        request=case["request"],
+        user_api_key_dict=case["principal"],
+        proxy_config=Mock(),
+        general_settings={},
+        version="test",
+    )
+    params = get_litellm_params(**enriched)
+    proxy = params.get("proxy_server_request")
+    assert isinstance(proxy, dict)
+    logged = _history_classification(
+        {"litellm_params": params, "model": enriched.get("model")}
+    )
+    assert logged["workload"] == case["workload"], case["name"]
+    assert logged["workload_source"] == case["source"]
+    assert logged["validation_marker"] == case["marker"]
+    replay_body = proxy.get("body")
+    assert isinstance(replay_body, dict)
+    assert session_owner_body_fingerprint(replay_body) == case["before"]
+    set_validated_cursor_replay(
+        case["request"],
+        body=replay_body,
+        stage="pc16",
+        reason="exact",
+    )
+    assert validate_cursor_replay_matches_body(case["request"], body=replay_body) is True
+    original_model = replay_body["model"]
+    replay_body["model"] = "changed-model"
+    assert validate_cursor_replay_matches_body(case["request"], body=replay_body) is False
+    replay_body["model"] = original_model
+    assert validate_cursor_replay_matches_body(case["request"], body=replay_body) is True
+    stripped = dict(proxy)
+    stripped.pop("pc16_reduced_server_context", None)
+    echoed = _history_classification(
+        {
+            "litellm_params": {
+                "metadata": {},
+                "proxy_server_request": stripped,
+            }
+        }
+    )
+    assert echoed["workload"] == "unknown"
+    assert echoed["validation_marker"] == "absent"
 
 
 @pytest.mark.asyncio
