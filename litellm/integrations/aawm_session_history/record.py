@@ -1112,6 +1112,106 @@ def _muse_billed_tokens(provider: Any, value: int) -> int:
     return value
 
 
+def _muse_validated_counts(provider: Any, usage: Any) -> Optional[Dict[str, Any]]:
+    """Muse counters before int() coercion. Only a real nonnegative int counts."""
+
+    if provider != "muse_code":
+        return None
+    absent = object()
+
+    def raw(obj: Any, key: str) -> Any:
+        if isinstance(obj, dict):
+            if key not in obj:
+                return absent
+            return obj[key]
+        if obj is None:
+            return absent
+        return getattr(obj, key, absent)
+
+    def first(obj: Any, keys: tuple[str, ...]) -> Any:
+        for key in keys:
+            value = raw(obj, key)
+            if value is absent or value is None or value == "":
+                continue
+            return value
+        return absent
+
+    def column(value: Any) -> tuple[int, bool]:
+        if value is absent:
+            return 0, False
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return 0, True
+        return value, False
+
+    def cache_read() -> Any:
+        top = first(
+            usage,
+            (
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+                "cachedContentTokenCount",
+            ),
+        )
+        if top is not absent:
+            return top
+        for key in (
+            "prompt_tokens_details",
+            "input_tokens_details",
+            "promptTokensDetails",
+            "inputTokensDetails",
+        ):
+            detail = raw(usage, key)
+            if detail is absent or detail is None:
+                continue
+            nested = first(detail, ("cached_tokens", "cachedTokens"))
+            if nested is not absent:
+                return nested
+        return absent
+
+    input_count, input_rejected = column(
+        first(usage, ("prompt_tokens", "input_tokens", "input"))
+    )
+    output_count, output_rejected = column(
+        first(usage, ("completion_tokens", "output_tokens", "candidatesTokenCount"))
+    )
+    cache_count, cache_rejected = column(cache_read())
+    create_count, create_rejected = column(
+        first(
+            usage,
+            (
+                "cache_creation_input_tokens",
+                "cacheWriteInputTokens",
+                "cacheWriteInputTokenCount",
+                "cacheCreationInputTokens",
+            ),
+        )
+    )
+    total_raw = first(usage, ("total_tokens", "totalTokenCount"))
+    if total_raw is absent:
+        total_count = 0
+        if not input_rejected:
+            total_count += input_count
+        if not output_rejected:
+            total_count += output_count
+        total_rejected = False
+    else:
+        total_count, total_rejected = column(total_raw)
+    return {
+        "input": input_count,
+        "output": output_count,
+        "total": total_count,
+        "cache_read": cache_count,
+        "cache_creation": create_count,
+        "rejected": (
+            input_rejected
+            or output_rejected
+            or cache_rejected
+            or create_rejected
+            or total_rejected
+        ),
+    }
+
+
 # --- _build_session_history_record ---
 def _build_session_history_record(  # noqa: PLR0915
     kwargs: Dict[str, Any],
@@ -1451,6 +1551,16 @@ def _build_session_history_record(  # noqa: PLR0915
             if isinstance(tag, str) and tag and tag not in request_tags:
                 request_tags.append(tag)
 
+    muse_counts = _muse_validated_counts(resolved_provider, usage_obj)
+    if muse_counts is not None:
+        prompt_tokens = muse_counts["input"]
+        completion_tokens = muse_counts["output"]
+        total_tokens = muse_counts["total"]
+        cache_read_input_tokens = muse_counts["cache_read"]
+        cache_creation_input_tokens = muse_counts["cache_creation"]
+        muse_usage_rejected = bool(muse_counts["rejected"])
+    else:
+        muse_usage_rejected = False
     billed_prompt_tokens = _muse_billed_tokens(resolved_provider, prompt_tokens)
     billed_completion_tokens = _muse_billed_tokens(resolved_provider, completion_tokens)
     billed_cache_read_tokens = _muse_billed_tokens(
@@ -1527,6 +1637,7 @@ def _build_session_history_record(  # noqa: PLR0915
                     and billed_prompt_tokens == prompt_tokens
                     and billed_completion_tokens == completion_tokens
                     and billed_cache_read_tokens == cache_read_input_tokens
+                    and not muse_usage_rejected
                 ):
                     usage_for_cost = ResponseAPILoggingUtils._transform_response_api_usage_to_chat_usage(
                         dict(usage_obj)
@@ -1551,6 +1662,7 @@ def _build_session_history_record(  # noqa: PLR0915
                     usage_obj=(
                         usage_obj
                         if billed_cache_read_tokens == cache_read_input_tokens
+                        and not muse_usage_rejected
                         else None
                     ),
                 )
@@ -1569,6 +1681,7 @@ def _build_session_history_record(  # noqa: PLR0915
                     usage_obj=(
                         usage_obj
                         if billed_cache_read_tokens == cache_read_input_tokens
+                        and not muse_usage_rejected
                         else None
                     ),
                 )
@@ -3550,6 +3663,7 @@ def _install_record_functions() -> None:
     # after install, including when identity was imported first.
     host_globals["_muse_token_column"] = _muse_token_column
     host_globals["_muse_billed_tokens"] = _muse_billed_tokens
+    host_globals["_muse_validated_counts"] = _muse_validated_counts
     host_globals["_PC16_EXPLICIT_OUTCOMES"] = _PC16_EXPLICIT_OUTCOMES
     host_globals["_PC16_UNSENT_OUTCOMES"] = _PC16_UNSENT_OUTCOMES
     host_globals["_PC16_USAGE_METADATA_KEYS"] = _PC16_USAGE_METADATA_KEYS

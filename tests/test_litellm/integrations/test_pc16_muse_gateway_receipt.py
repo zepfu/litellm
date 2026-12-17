@@ -2409,3 +2409,110 @@ def test_unusable_usage_keeps_the_adapted_tool_send(
     report = _published_report(report_database, records)
     assert report["coverage"]["counted_sends"] == len(records)
     assert report["summary"]["misses"] == 0
+
+
+def _raw_coercion_usage(shape: str) -> dict[str, Any]:
+    usage = _zero_usage()
+    if shape != "keep_total":
+        usage.pop("total_tokens", None)
+    if shape in {"input_bool", "input_str", "input_float", "derive_negative_input", "keep_total"}:
+        usage["input_tokens"] = {
+            "input_bool": True,
+            "input_str": "23",
+            "input_float": 3.7,
+            "derive_negative_input": -7,
+            "keep_total": -7,
+        }[shape]
+    elif shape == "output_bool":
+        usage["output_tokens"] = True
+    elif shape == "derive_negative_output":
+        usage["output_tokens"] = -6
+    elif shape == "cache_str":
+        usage["input_tokens_details"] = {"cached_tokens": "12"}
+    else:
+        usage["input_tokens_details"] = {"cached_tokens": True}
+    return usage
+
+
+def _assert_raw_coercion(record: dict[str, Any], shape: str) -> None:
+    evidence = record["metadata"]["pc16_cache_evidence_v1"]
+    input_part = evidence["input"]
+    cached = evidence["cached_read"]
+    assert record["provider_cache_miss"] is False
+    if shape in {"input_bool", "input_str", "input_float", "derive_negative_input", "keep_total"}:
+        assert input_part["state"] == "invalid"
+        assert input_part["presence"] == "invalid"
+        assert input_part["count"] is None
+        assert record["input_tokens"] == 0
+        assert record["output_tokens"] == 29
+        assert record["total_tokens"] == (22005 if shape == "keep_total" else 29)
+        assert record["response_cost_usd"] is None
+        assert cached["count"] is None
+        assert cached["state"] != "explicit_zero"
+        return
+    if shape in {"cache_str", "cache_bool"}:
+        assert cached["state"] == "invalid"
+        assert cached["presence"] == "invalid"
+        assert cached["count"] is None
+        assert record["cache_read_input_tokens"] == 0
+        assert record["input_tokens"] == 21976
+        assert record["output_tokens"] == 29
+        assert record["total_tokens"] == 22005
+        assert input_part["count"] == 21976
+        assert record["response_cost_usd"] == pytest.approx(21976 * 1e-7 + 29 * 2e-7)
+        return
+    assert record["output_tokens"] == 0
+    assert record["input_tokens"] == 21976
+    assert record["total_tokens"] == 21976
+    assert input_part["count"] == 21976
+    assert cached["count"] is None
+    assert cached["state"] != "explicit_zero"
+    assert record["response_cost_usd"] == pytest.approx(21976 * 1e-7)
+
+
+_RAW_COERCION_CASES = (
+    "input_bool",
+    "input_str",
+    "input_float",
+    "output_bool",
+    "cache_str",
+    "cache_bool",
+    "derive_negative_input",
+    "derive_negative_output",
+    "keep_total",
+)
+
+
+@pytest.mark.parametrize("shape", _RAW_COERCION_CASES)
+def test_raw_muse_usage_is_not_priced_after_int_coercion(
+    monkeypatch: pytest.MonkeyPatch,
+    report_database: str,
+    shape: str,
+) -> None:
+    """Only a real nonnegative Muse int is stored, derived, or priced."""
+
+    response_id = "resp_raw_coercion"
+    raw = _json_completed(
+        _raw_coercion_usage(shape),
+        tools=True,
+        response_id=response_id,
+    )
+    response, sent, records = _post_muse(
+        monkeypatch,
+        native=False,
+        body=_plain_body(stream=False, cache_key=_SYNTHETIC_CACHE_KEY, tools=True),
+        accept="application/json",
+        handler=_json_upstream(raw),
+    )
+
+    assert response.status_code == 200
+    assert response.content == raw
+    assert all(json.loads(request.content)["stream"] is False for request in sent)
+    assert len(records) == 1
+    completed = records[0]
+    _assert_validation(completed)
+    assert completed["tool_call_count"] == 1
+    assert str(completed["litellm_call_id"]).startswith(f"muse_code:response:{response_id}")
+    _assert_raw_coercion(completed, shape)
+    report = _published_report(report_database, records)
+    assert report["summary"]["misses"] == 0
