@@ -364,6 +364,7 @@ def _build_native_muse_session_history_kwargs(
     }
     # History reads these kwargs and does not receive the request.
     place_pc16_reduced_server_context(built["litellm_params"], request)
+    _bind_native_muse_retry_success(request, built)
     return built
 
 
@@ -702,23 +703,9 @@ async def _record_adapted_muse_session_history_success(
             "Muse Code adapted session-history success callback failed (%s)",
             type(exc).__name__,
         )
-    if not record_tool_activity:
+    if record_tool_activity:
+        # Output items on this success row already store the tool telemetry.
         return
-    # This success row already holds the provider send. The tool row is
-    # telemetry for the same send, not a second dispatch.
-    await _record_adapted_muse_tool_activity(
-        request_payload=request_payload,
-        session_id=_muse_code_session_id(
-            request,
-            provider_bound_body=provider_bound_body,
-        ),
-        chunks=output_chunks,
-        start_time=start_time,
-        end_time=end_time,
-        provider_bound_body=provider_bound_body,
-        logging_obj=None,
-        user_api_key_dict=user_api_key_dict,
-    )
 
 
 def is_muse_code_facade_enabled() -> bool:
@@ -1952,6 +1939,63 @@ def _nonnegative_usage_int(value: Any) -> int | None:
     return value
 
 
+def _native_muse_logical_call_id(
+    request: Request,
+    session_id: str,
+    start_time: datetime,
+) -> str:
+    """One id for a native send and the success that retries it.
+
+    ``logical_call_id`` is the callback's ``litellm_call_id``. This value lives
+    on the request, not in caller metadata.
+    """
+
+    current = getattr(request.state, "aawm_muse_native_logical_call_id", None)
+    if isinstance(current, str) and current:
+        return current
+    logical = f"muse_code:logical:{session_id}:{start_time.timestamp():.6f}"
+    request.state.aawm_muse_native_logical_call_id = logical
+    return logical
+
+
+def _note_native_muse_abandoned_send(request: Request) -> None:
+    prior = getattr(request.state, "aawm_muse_native_prior_sends", 0)
+    if isinstance(prior, bool) or not isinstance(prior, int) or prior < 0:
+        prior = 0
+    request.state.aawm_muse_native_prior_sends = prior + 1
+
+
+def _bind_native_muse_retry_success(request: Request, built: dict[str, Any]) -> None:
+    """A native success after an abandoned send is the next ordinal, not a new call."""
+
+    if not _is_muse_client_identity(request):
+        return
+    prior = getattr(request.state, "aawm_muse_native_prior_sends", 0)
+    logical = getattr(request.state, "aawm_muse_native_logical_call_id", None)
+    if isinstance(prior, bool) or not isinstance(prior, int) or prior < 1:
+        return
+    if not isinstance(logical, str) or not logical:
+        return
+    built["litellm_call_id"] = logical
+    standard = built.get("standard_logging_object")
+    if isinstance(standard, dict):
+        standard["attempted_retries"] = prior
+
+
+def _remember_muse_attempt_start(logging_obj: Any | None, started_at: datetime) -> None:
+    details = getattr(logging_obj, "model_call_details", None)
+    if isinstance(details, dict):
+        details["aawm_muse_attempt_started_at"] = started_at
+
+
+def _muse_attempt_started_at(logging_obj: Any | None) -> datetime:
+    details = getattr(logging_obj, "model_call_details", None)
+    started_at = details.get("aawm_muse_attempt_started_at") if isinstance(details, dict) else None
+    if isinstance(started_at, datetime):
+        return started_at
+    return datetime.now(UTC)
+
+
 def _usage_from_abandoned_muse_body(raw: bytes) -> dict[str, Any] | None:
     """Provider usage on a discarded transient body. Missing usage stays missing."""
 
@@ -1989,6 +2033,7 @@ def _retried_muse_dispatch_kwargs(
     inbound_model_alias: str | None,
     attempt: int,
     start_time: datetime,
+    call_id: str | None = None,
 ) -> dict[str, Any] | None:
     resolved_session = session_id or _codex_body_session_id(provider_bound_body)
     resolved_session = _bounded_native_identity(resolved_session) or ""
@@ -2018,10 +2063,18 @@ def _retried_muse_dispatch_kwargs(
         metadata["muse_code_inbound_client"] = attribution
         if attribution.get("user_agent"):
             metadata["client_user_agent"] = attribution["user_agent"]
-    call_id = (
-        f"muse_code:failed-send:{attempt + 1}:{resolved_session}:"
-        f"{start_time.timestamp():.6f}"
-    )
+    if call_id is None:
+        if adapted:
+            call_id = (
+                f"muse_code:failed-send:{attempt + 1}:{resolved_session}:"
+                f"{start_time.timestamp():.6f}"
+            )
+        else:
+            call_id = _native_muse_logical_call_id(
+                request,
+                resolved_session,
+                start_time,
+            )
     kwargs: dict[str, Any] = {
         "model": model,
         "custom_llm_provider": "muse_code",
@@ -2052,6 +2105,50 @@ def _retried_muse_dispatch_kwargs(
     return kwargs
 
 
+async def _read_bounded_abandoned_muse_body(
+    upstream_response: httpx.Response,
+) -> bytes | None:
+    """Read at most the usage cap plus one byte. Do not drain the rest."""
+
+    cap = _MUSE_CODE_ALIAS_TERMINAL_MAX_BYTES + 1
+    if upstream_response.is_stream_consumed:
+        # httpx already stored this body. aread() returns that cache and
+        # does not pull another chunk. Slice to the same cap as the stream.
+        buffered = await upstream_response.aread()
+        return buffered[:cap]
+    chunks: list[bytes] = []
+    total = 0
+    iterator = upstream_response.aiter_raw()
+    try:
+        async for chunk in iterator:
+            if isinstance(chunk, str):
+                piece = chunk.encode()
+            elif isinstance(chunk, (bytes, bytearray)):
+                piece = bytes(chunk)
+            else:
+                return None
+            if not piece:
+                continue
+            room = cap - total
+            if len(piece) > room:
+                chunks.append(piece[:room])
+                break
+            chunks.append(piece)
+            total += len(piece)
+            if total >= cap:
+                break
+    except Exception:  # noqa: BLE001 - an unreadable body still retries
+        return None
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001 - closing the unread tail must not stall the retry
+                pass
+    return b"".join(chunks)
+
+
 async def _record_retried_muse_provider_dispatch(
     *,
     request: Request,
@@ -2072,10 +2169,9 @@ async def _record_retried_muse_provider_dispatch(
     try:
         raw = b""
         if upstream_response is not None:
-            try:
-                raw = await upstream_response.aread()
-            except Exception:  # noqa: BLE001 - usage is optional; the retry still proceeds
-                raw = b""
+            read = await _read_bounded_abandoned_muse_body(upstream_response)
+            if read:
+                raw = read
         usage = _usage_from_abandoned_muse_body(raw)
         kwargs = _retried_muse_dispatch_kwargs(
             request=request,
@@ -2110,11 +2206,184 @@ async def _record_retried_muse_provider_dispatch(
             started_at,
             datetime.now(UTC),
         )
+        if _is_muse_client_identity(request):
+            _note_native_muse_abandoned_send(request)
     except Exception as exc:  # noqa: BLE001 - retry accounting must not change the retry
         verbose_proxy_logger.warning(
             "Muse Code retried provider-send dispatch was not recorded (%s)",
             type(exc).__name__,
         )
+
+
+async def _record_terminal_muse_provider_failure(
+    *,
+    request: Request,
+    request_payload: _GatewayRequestPayload,
+    session_id: str,
+    provider_bound_body: dict[str, Any] | None,
+    inbound_model_alias: str | None,
+    logging_obj: Any | None,
+    user_api_key_dict: Any | None,
+    status_code: int,
+    raw: bytes,
+    started_at: datetime,
+) -> None:
+    """Record one sent provider response that is returned unsuccessful.
+
+    A rejection raised before ``_send_upstream`` never reaches this helper.
+    """
+
+    if logging_obj is None:
+        return
+    try:
+        usage = _usage_from_abandoned_muse_body(raw)
+        resolved_session = session_id or _codex_body_session_id(provider_bound_body)
+        resolved_session = _bounded_native_identity(resolved_session) or "unknown"
+        call_id = (
+            f"muse_code:failed-terminal:{status_code}:{resolved_session}:"
+            f"{started_at.timestamp():.6f}"
+        )
+        kwargs = _retried_muse_dispatch_kwargs(
+            request=request,
+            request_payload=request_payload,
+            session_id=session_id,
+            provider_bound_body=provider_bound_body,
+            inbound_model_alias=inbound_model_alias,
+            attempt=0,
+            start_time=started_at,
+            call_id=call_id,
+        )
+        if kwargs is None:
+            return
+        kwargs["exception"] = RuntimeError("muse code upstream terminal failure")
+        _attach_muse_callback_context(
+            kwargs,
+            logging_obj=logging_obj,
+            user_api_key_dict=user_api_key_dict,
+        )
+        result: dict[str, Any] = {
+            "object": "response",
+            "status": "failed",
+            "model": kwargs["model"],
+        }
+        if usage is not None:
+            result["usage"] = usage
+        from litellm.integrations.aawm_agent_identity import (
+            aawm_agent_identity_instance,
+        )
+
+        await aawm_agent_identity_instance.async_log_failure_event(
+            kwargs,
+            result,
+            started_at,
+            datetime.now(UTC),
+        )
+    except Exception as exc:  # noqa: BLE001 - failure accounting must not change the response
+        verbose_proxy_logger.warning(
+            "Muse Code terminal provider failure was not recorded (%s)",
+            type(exc).__name__,
+        )
+
+
+async def _log_terminal_muse_non_success(
+    *,
+    request: Request,
+    target: str,
+    request_payload: _GatewayRequestPayload,
+    route_kwargs: _GatewayRouteKwargs,
+    session_id: str,
+    provider_bound_body: dict[str, Any] | None,
+    inbound_model_alias: str | None,
+    logging_obj: Any | None,
+    user_api_key_dict: Any | None,
+    upstream_response: httpx.Response,
+    response_body: bytes,
+) -> None:
+    """Log the returned non-success and keep one failed-send history row."""
+
+    trace_id = (
+        upstream_response.headers.get("x-trace-id")
+        or upstream_response.headers.get("x-request-id")
+        or upstream_response.headers.get("x-fb-trace-id")
+    )
+    _log_gateway_failure(
+        request=request,
+        target=target,
+        request_payload=request_payload,
+        kwargs=route_kwargs,
+        status_code=upstream_response.status_code,
+        detail=response_body,
+        failure_kind="gateway_upstream_non_success",
+        session_id=session_id,
+        provider_bound_body=provider_bound_body,
+        trace_id=trace_id,
+    )
+    await _record_terminal_muse_provider_failure(
+        request=request,
+        request_payload=request_payload,
+        session_id=session_id,
+        provider_bound_body=provider_bound_body,
+        inbound_model_alias=inbound_model_alias,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+        status_code=upstream_response.status_code,
+        raw=response_body,
+        started_at=_muse_attempt_started_at(logging_obj),
+    )
+
+
+def _muse_transport_error_was_sent(exc: BaseException) -> bool:
+    """Connection setup is not a send. A read timeout means the request was written."""
+
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return False
+    return isinstance(exc, httpx.ReadTimeout)
+
+
+async def _account_muse_transport_error(
+    exc: BaseException,
+    *,
+    remaining: float,
+    request: Request,
+    request_payload: _GatewayRequestPayload,
+    session_id: str,
+    provider_bound_body: dict[str, Any] | None,
+    inbound_model_alias: str | None,
+    logging_obj: Any | None,
+    user_api_key_dict: Any | None,
+    attempt: int,
+    started_at: datetime,
+) -> None:
+    """History only. Does not decide whether the gateway retries."""
+
+    if not _muse_transport_error_was_sent(exc):
+        return
+    if remaining > 0:
+        await _record_retried_muse_provider_dispatch(
+            request=request,
+            request_payload=request_payload,
+            session_id=session_id,
+            provider_bound_body=provider_bound_body,
+            inbound_model_alias=inbound_model_alias,
+            logging_obj=logging_obj,
+            user_api_key_dict=user_api_key_dict,
+            upstream_response=None,
+            attempt=attempt,
+            started_at=started_at,
+        )
+        return
+    await _record_terminal_muse_provider_failure(
+        request=request,
+        request_payload=request_payload,
+        session_id=session_id,
+        provider_bound_body=provider_bound_body,
+        inbound_model_alias=inbound_model_alias,
+        logging_obj=logging_obj,
+        user_api_key_dict=user_api_key_dict,
+        status_code=502,
+        raw=b"",
+        started_at=started_at,
+    )
 
 
 async def _send_upstream_with_transient_retry(
@@ -2140,6 +2409,7 @@ async def _send_upstream_with_transient_retry(
             client = None
         attempt_logging = _provider_send_logging_for_attempt(logging_obj)
         started_at = datetime.now(UTC)
+        _remember_muse_attempt_start(attempt_logging, started_at)
         try:
             client, upstream_response = await _send_upstream(
                 request=request,
@@ -2148,21 +2418,22 @@ async def _send_upstream_with_transient_retry(
                 provider_bound_body=provider_bound_body,
                 logging_obj=attempt_logging,
             )
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
             remaining = deadline - loop.time()
+            await _account_muse_transport_error(
+                exc,
+                remaining=remaining,
+                request=request,
+                request_payload=request_payload,
+                session_id=session_id,
+                provider_bound_body=provider_bound_body,
+                inbound_model_alias=inbound_model_alias,
+                logging_obj=attempt_logging,
+                user_api_key_dict=user_api_key_dict,
+                attempt=attempt,
+                started_at=started_at,
+            )
             if remaining > 0:
-                await _record_retried_muse_provider_dispatch(
-                    request=request,
-                    request_payload=request_payload,
-                    session_id=session_id,
-                    provider_bound_body=provider_bound_body,
-                    inbound_model_alias=inbound_model_alias,
-                    logging_obj=attempt_logging,
-                    user_api_key_dict=user_api_key_dict,
-                    upstream_response=None,
-                    attempt=attempt,
-                    started_at=started_at,
-                )
                 wait_seconds = min(
                     _retry_after_seconds(httpx.Headers(), attempt=attempt),
                     remaining,
@@ -2428,19 +2699,18 @@ async def _proxy_muse_code_request(
         await client.aclose()
 
     if not 200 <= upstream_response.status_code < 300:
-        _log_gateway_failure(
+        await _log_terminal_muse_non_success(
             request=request,
             target=upstream_url,
             request_payload=request_payload,
-            kwargs=route_kwargs,
-            status_code=upstream_response.status_code,
-            detail=response_body,
-            failure_kind="gateway_upstream_non_success",
+            route_kwargs=route_kwargs,
             session_id=session_id,
             provider_bound_body=provider_bound_body,
-            trace_id=upstream_response.headers.get("x-trace-id")
-            or upstream_response.headers.get("x-request-id")
-            or upstream_response.headers.get("x-fb-trace-id"),
+            inbound_model_alias=inbound_model_alias,
+            logging_obj=provider_send_logging,
+            user_api_key_dict=callback_principal,
+            upstream_response=upstream_response,
+            response_body=response_body,
         )
     else:
         record_aawm_route_rollup_turn(route_kwargs)
