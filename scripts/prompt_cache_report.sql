@@ -497,7 +497,7 @@ scoped AS (
         ) AS dedup_key
     FROM keyed
 ),
-deduped AS MATERIALIZED (
+deduped AS NOT MATERIALIZED (
     SELECT DISTINCT ON (scoped.dedup_key)
         scoped.id,
         scoped.litellm_call_id,
@@ -965,6 +965,15 @@ measured AS MATERIALIZED (
             classed.attempt_class IN ('sent', 'retry', 'fallback', 'failed')
             AND classed.dispatch_ts IS NOT NULL
         ) AS is_send,
+        (classed.scan_role = 'lookbehind') AS is_context,
+        (
+            classed.scan_role = 'window'
+            AND NOT classed.evidence_missing
+            AND classed.started_at_key
+            AND classed.started_epoch IS NULL
+            AND classed.dispatch_kind IS DISTINCT FROM 'reservation'
+            AND classed.terminal_outcome IS DISTINCT FROM 'unsent'
+        ) AS is_clock_gap,
         (classed.alias_name IS NULL AND NOT classed.codex_via_grok) AS direct_route,
         (classed.alias_name IS NOT NULL) AS aliased_route,
         (
@@ -1667,15 +1676,11 @@ coverage_stats AS (
         ) AS historical_sends
     FROM population
 ),
-clock_gaps AS (
-    SELECT COUNT(*) AS gap_count
-    FROM features
-    WHERE features.scan_role = 'window'
-      AND NOT features.evidence_missing
-      AND features.started_at_key
-      AND features.started_epoch IS NULL
-      AND features.dispatch_kind IS DISTINCT FROM 'reservation'
-      AND features.terminal_outcome IS DISTINCT FROM 'unsent'
+measured_counts AS (
+    SELECT
+        COUNT(*) FILTER (WHERE measured.is_clock_gap) AS gap_count,
+        COUNT(*) FILTER (WHERE measured.is_context) AS context_rows
+    FROM measured
 ),
 summary_stats AS (
     SELECT
@@ -2013,7 +2018,7 @@ SELECT jsonb_build_object(
               )
             THEN 'truncated'
             WHEN COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0) > 0
-              OR COALESCE((SELECT clock_gaps.gap_count FROM clock_gaps), 0) > 0
+              OR COALESCE((SELECT measured_counts.gap_count FROM measured_counts), 0) > 0
               OR COALESCE((
                   SELECT COUNT(*) FROM population WHERE population.comp_reason = 'identity_unavailable'
               ), 0) > 0
@@ -2052,10 +2057,10 @@ SELECT jsonb_build_object(
                     UNION ALL
                     SELECT jsonb_build_object(
                         'kind', 'unobservable_dispatch',
-                        'count', clock_gaps.gap_count
+                        'count', measured_counts.gap_count
                     ) AS item
-                    FROM clock_gaps
-                    WHERE clock_gaps.gap_count > 0
+                    FROM measured_counts
+                    WHERE measured_counts.gap_count > 0
                 ) AS gap
             )
         END,
@@ -2106,7 +2111,7 @@ SELECT jsonb_build_object(
             + COALESCE((SELECT null_start_count.gap_count FROM null_start_count), 0),
         'counted_sends', COALESCE((SELECT coverage_stats.counted_sends FROM coverage_stats), 0),
         'predecessor_context_rows', COALESCE((
-            SELECT COUNT(*) FROM deduped WHERE deduped.scan_role = 'lookbehind'
+            SELECT measured_counts.context_rows FROM measured_counts
         ), 0),
         'ordinary_baseline_workloads', jsonb_build_array('ordinary'),
         'excluded_from_ordinary_baseline', jsonb_build_array(
