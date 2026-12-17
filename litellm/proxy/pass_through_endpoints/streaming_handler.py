@@ -6568,7 +6568,7 @@ class PassThroughStreamingHandler:
             local_failure_origin = "local_policy"
         elif (
             delivered_disposition in {"cancelled", "disconnected"}
-            and terminal_event_type is None
+            and (terminal_event_type is None or terminal_event_type == "response.completed")
             and not reconciled_provider_error
         ):
             cancellation_origin = (delivered_wire_disposition or {}).get(

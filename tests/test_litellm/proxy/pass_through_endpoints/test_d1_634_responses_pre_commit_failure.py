@@ -7293,6 +7293,67 @@ async def test_cancelled_stream_without_provider_error_is_not_retryable(
 
 
 @pytest.mark.asyncio
+async def test_client_disconnect_after_provider_completion_keeps_local_origin():
+    metadata: dict[str, Any] = {}
+    kwargs = {"litellm_params": {"metadata": metadata}}
+    logging_obj = MagicMock()
+    logging_obj.async_failure_handler = AsyncMock()
+    emitted: list[dict[str, Any]] = []
+    terminal_payload = {
+        "id": "resp_completed",
+        "status": "completed",
+        "output": [],
+    }
+
+    def _capture_emit(context: dict[str, Any], **_kwargs: Any) -> bool:
+        emitted.append(dict(context))
+        return True
+
+    with patch(
+        "litellm.proxy.pass_through_endpoints.streaming_handler._emit_aawm_terminal_error",
+        side_effect=_capture_emit,
+    ), patch(
+        "litellm.proxy.aawm_route_logging.record_aawm_route_rollup_failure"
+    ):
+        await PassThroughStreamingHandler._finalize_failed_responses_stream(
+            litellm_logging_obj=logging_obj,
+            kwargs=kwargs,
+            metadata=metadata,
+            all_chunks=[],
+            request_body={"model": "gpt-5.4"},
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+            terminal_event_type="response.completed",
+            terminal_payload=terminal_payload,
+            handler_branch_state=["initial"],
+            delivered_wire_disposition={
+                "delivered_disposition": "disconnected",
+                "cancellation_origin": "client_disconnect",
+            },
+        )
+
+    assert metadata["aawm_responses_stream_failure_class"] == "client_disconnected"
+    assert metadata["aawm_responses_stream_failure_retryable"] is False
+    assert metadata["aawm_failure_origin"] == "client_disconnect"
+    assert metadata["aawm_delivered_disposition"] == "disconnected"
+    assert metadata["provider_returned"] is True
+    assert metadata["aawm_provider_terminal_event_type"] == "response.completed"
+    assert metadata["aawm_provider_terminal_payload"] == terminal_payload
+    assert emitted[0]["event_type"] == "response.completed"
+    assert emitted[0]["failure_origin"] == "client_disconnect"
+    assert emitted[0]["cancellation_origin"] == "client_disconnect"
+    assert emitted[0]["provider_terminal_event_type"] == "response.completed"
+    assert emitted[0]["provider_returned"] is True
+    assert emitted[0]["terminal_outcome"] == "disconnected"
+    assert emitted[0]["redispatch_required"] is False
+    failure = logging_obj.async_failure_handler.call_args.kwargs["exception"]
+    assert failure.provider_returned is True
+    assert failure.failure_origin == "client_disconnect"
+    assert failure.retryable is False
+    assert failure.pre_commit_retry_exhausted is True
+
+
+@pytest.mark.asyncio
 async def test_stream_read_retry_admits_ordinary_replacement_sends(monkeypatch):
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.provider_call_ledger import (
         get_or_create_openai_provider_call_ledger,
