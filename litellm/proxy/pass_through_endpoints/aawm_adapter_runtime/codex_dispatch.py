@@ -491,7 +491,7 @@ async def _ensure_codex_nested_session_owner_pre_egress(
 
 def _alibaba_direct_route_rate_limit_error(
     exc: Exception,
-) -> Optional[HTTPException]:
+) -> HTTPException | None:
     """Translate the mapped Alibaba 429 into a FastAPI-safe HTTP error.
 
     ``litellm.acompletion`` remaps the provider 429 to ``litellm.RateLimitError``,
@@ -525,14 +525,14 @@ def _alibaba_direct_route_rate_limit_error(
     )
 
 
-def _alibaba_direct_route_upstream_error_code(exc: Exception) -> Optional[str]:
+def _alibaba_direct_route_upstream_error_code(exc: Exception) -> str | None:
     """Read ``error.code`` from the real Alibaba 429 on the exception chain.
 
     ``litellm.RateLimitError.response`` is a synthetic Vertex AI response. The
     real provider response survives only on ``__cause__``/``__context__``.
     """
 
-    current: Optional[BaseException] = exc
+    current: BaseException | None = exc
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
