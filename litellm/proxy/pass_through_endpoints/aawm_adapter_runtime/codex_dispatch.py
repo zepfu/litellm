@@ -9,10 +9,11 @@ Do not import ``llm_passthrough_endpoints`` at module scope.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing.policy import (
@@ -162,6 +163,8 @@ _HOST_FUNCTION_NAMES = (
     "_consult_codex_nested_session_owner",
     "_ensure_codex_nested_session_owner_pre_egress",
     "_finalize_nested_session_owner_lease",
+    "_alibaba_direct_route_rate_limit_error",
+    "_alibaba_direct_route_upstream_error_code",
 )
 
 
@@ -484,6 +487,67 @@ async def _ensure_codex_nested_session_owner_pre_egress(
         require_exact_attributes=True,
         failure_phase=failure_phase,
     )
+
+
+def _alibaba_direct_route_rate_limit_error(
+    exc: Exception,
+) -> Optional[HTTPException]:
+    """Translate the mapped Alibaba 429 into a FastAPI-safe HTTP error.
+
+    ``litellm.acompletion`` remaps the provider 429 to ``litellm.RateLimitError``,
+    which ``openai_proxy_route`` does not catch. The raw exception then escapes
+    to Hypercorn as ``Error in ASGI Framework`` and the client receives a 500.
+    Only the structured upstream ``error.code == "insufficient_quota"`` is
+    quota exhaustion. Every other 429 stays a generic rate limit. The client
+    receives a fixed sanitized message either way.
+    """
+
+    import litellm
+
+    if not isinstance(exc, litellm.RateLimitError):
+        return None
+    upstream_code = _alibaba_direct_route_upstream_error_code(exc)
+    if upstream_code == "insufficient_quota":
+        openai_code = "insufficient_quota"
+        message = "Alibaba Token Plan quota is exhausted."
+    else:
+        openai_code = "rate_limit_exceeded"
+        message = "Alibaba Token Plan rate limit exceeded."
+    return HTTPException(
+        status_code=429,
+        detail={
+            "error": {
+                "message": message,
+                "type": "rate_limit_error",
+                "code": openai_code,
+            }
+        },
+    )
+
+
+def _alibaba_direct_route_upstream_error_code(exc: Exception) -> Optional[str]:
+    """Read ``error.code`` from the real Alibaba 429 on the exception chain.
+
+    ``litellm.RateLimitError.response`` is a synthetic Vertex AI response. The
+    real provider response survives only on ``__cause__``/``__context__``.
+    """
+
+    current: Optional[BaseException] = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        response = getattr(current, "response", None)
+        body = getattr(response, "text", None) if response is not None else None
+        if getattr(response, "status_code", None) == 429 and isinstance(body, str):
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                parsed = None
+            error = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(error, dict) and isinstance(error.get("code"), str):
+                return error["code"]
+        current = current.__cause__ or current.__context__
+    return None
 
 
 async def try_dispatch_codex_request(  # noqa: PLR0915
@@ -1000,7 +1064,10 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
             )
         except Exception as _exc:
             await _finalize_nested_session_owner_lease(request, exc=_exc)
-            raise
+            _http_exc = _alibaba_direct_route_rate_limit_error(_exc)
+            if _http_exc is None:
+                raise
+            raise _http_exc from _exc
         await _finalize_nested_session_owner_lease(request, _resp)
         return _resp
 

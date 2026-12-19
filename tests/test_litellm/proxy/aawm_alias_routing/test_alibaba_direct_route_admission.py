@@ -10,13 +10,19 @@ decision stay real.
 
 from __future__ import annotations
 
+import json
 import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
+import httpx
+import openai
 import pytest
 from fastapi import HTTPException, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 
+import litellm
+from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.llms.alibaba_token_plan.chat.transformation import (
     ALIBABA_TOKEN_PLAN_ACCOUNT_QUOTA_COOLDOWN_KEY_PREFIX,
     ALIBABA_TOKEN_PLAN_SUBSCRIPTION_ID_ENV,
@@ -118,6 +124,48 @@ class _HandlerCounts:
         return self.calls.get(name, 0)
 
 
+def _mapped_alibaba_rate_limit_error(
+    *,
+    upstream_code: str,
+    upstream_message: str,
+) -> litellm.RateLimitError:
+    """Run the real upstream 429 through LiteLLM's provider error mapping."""
+
+    upstream_response = httpx.Response(
+        429,
+        request=httpx.Request(
+            "POST",
+            "https://token-plan.example/v1/chat/completions",
+        ),
+        json={
+            "error": {
+                "message": upstream_message,
+                "id": "chatcmpl-quota",
+                "type": upstream_code,
+                "code": upstream_code,
+            }
+        },
+    )
+    try:
+        raise openai.RateLimitError(
+            upstream_message,
+            response=upstream_response,
+            body=None,
+        )
+    except openai.RateLimitError as openai_exc:
+        try:
+            exception_type(
+                model="qwen3.8-max",
+                custom_llm_provider="alibaba_token_plan",
+                original_exception=openai_exc,
+            )
+        except litellm.RateLimitError as mapped:
+            # ``exception_type`` raises the mapped error inside this handler,
+            # so the real upstream response survives as ``__context__``.
+            return mapped
+    raise AssertionError("LiteLLM did not map the upstream 429")
+
+
 async def _dispatch(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, _HandlerCounts]:
     """Call the shipped explicit-route entry with only handlers replaced."""
 
@@ -164,6 +212,96 @@ def _assert_alibaba_denial(result: Any, *, reason: str) -> None:
     assert detail["model"] == _MODEL
     assert detail["reason"] == reason
     assert detail["subscription_identity"] == _IDENTITY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_stream", [False, True])
+@pytest.mark.parametrize(
+    ("upstream_code", "upstream_message", "expected_code", "expected_message"),
+    [
+        pytest.param(
+            "insufficient_quota",
+            (
+                "Your token-plan 1-month quota has been exhausted. "
+                "The quota will reset at 12-20 16:00:00 UTC."
+            ),
+            "insufficient_quota",
+            "Alibaba Token Plan quota is exhausted.",
+            id="quota-exhausted",
+        ),
+        pytest.param(
+            "rate_limit_exceeded",
+            "Requests to the model are being rate limited. Please try again later.",
+            "rate_limit_exceeded",
+            "Alibaba Token Plan rate limit exceeded.",
+            id="throttled",
+        ),
+    ],
+)
+async def test_direct_alibaba_provider_429_returns_sanitized_http_429(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_alibaba_state: AliasRoutingStateManager,
+    client_stream: bool,
+    upstream_code: str,
+    upstream_message: str,
+    expected_code: str,
+    expected_message: str,
+) -> None:
+    """A provider 429 leaves as a 429 with a sanitized quota/throttle class.
+
+    The statusless failed histories end in ``litellm.RateLimitError`` raised
+    out of the Alibaba handler. ``openai_proxy_route`` handles only
+    FastAPI-safe exceptions, so the raw exception escapes to Hypercorn as
+    ``Error in ASGI Framework`` and the client receives a 500.
+    """
+
+    _bind_identity(monkeypatch, _IDENTITY)
+    counts = _HandlerCounts()
+
+    async def _raise_upstream_refusal(*_args: Any, **_kwargs: Any) -> Response:
+        counts.calls[_ALIBABA_HANDLER] = counts.count(_ALIBABA_HANDLER) + 1
+        raise _mapped_alibaba_rate_limit_error(
+            upstream_code=upstream_code,
+            upstream_message=upstream_message,
+        )
+
+    for name in _PROVIDER_HANDLERS:
+        monkeypatch.setattr(
+            lpe,
+            name,
+            _raise_upstream_refusal
+            if name == _ALIBABA_HANDLER
+            else counts.handler(name),
+        )
+    body = {"model": _MODEL, "input": "ali-032"}
+    if client_stream:
+        body["stream"] = True
+
+    request = _request()
+    with pytest.raises(HTTPException) as exc_info:
+        await lpe.try_dispatch_codex_request(
+            endpoint=_ENDPOINT,
+            request=request,
+            request_body=body,
+            prepared_request_body=body,
+            fastapi_response=Response(),
+            user_api_key_dict=SimpleNamespace(),
+            target_url="https://chatgpt.com/backend-api/codex/responses",
+            api_key=None,
+            forward_headers=False,
+        )
+
+    # ``openai_proxy_route`` re-raises HTTPException; render it through the
+    # stock FastAPI handler to observe the actual client response body.
+    response = await http_exception_handler(request, exc_info.value)
+    assert response.status_code == 429
+    rendered = json.loads(response.body)
+    error = rendered["detail"]["error"]
+    assert error["code"] == expected_code
+    assert error["type"] == "rate_limit_error"
+    assert error["message"] == expected_message
+    assert upstream_message not in response.body.decode()
+    _assert_only_alibaba(counts, expected=1)
 
 
 @pytest.fixture
