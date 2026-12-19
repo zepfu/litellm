@@ -58,6 +58,10 @@ StreamTimeoutTerminalizer = Callable[[BaseException, StreamingTimeoutProgress], 
 _STREAM_TIMEOUT_TERMINALIZER_ATTR = "_aawm_stream_timeout_terminalizer"
 _RESPONSES_PREFETCH_ABORT_ATTR = "_aawm_responses_prefetch_abort"
 _PREFETCH_ABORT_REGISTER_ATTR = "_aawm_register_prefetch_continuation"
+# Marks a completed read whose iterator raised StopAsyncIteration. EOF is an
+# ordinary result for the peek, so it must not settle as an unretrieved task
+# exception when the pending-stream continuation is never awaited.
+_STREAM_EOF = object()
 
 
 def _bind_stream_timeout_terminalizer(
@@ -291,15 +295,14 @@ async def peek_streaming_response(  # noqa: PLR0915
             if next_chunk_task is not None:
                 try:
                     pending_chunk = await next_chunk_task
-                except StopAsyncIteration:
-                    pass
                 except timeout_types as exc:
                     async for terminal_chunk in _yield_terminalizer_chunks(exc):
                         yield terminal_chunk
                     return
-                else:
-                    _mark_emit(pending_chunk)
-                    yield pending_chunk
+                if pending_chunk is _STREAM_EOF:
+                    return
+                _mark_emit(pending_chunk)
+                yield pending_chunk
 
             async for remaining in iterator:
                 _mark_emit(remaining)
@@ -405,8 +408,14 @@ async def peek_streaming_response(  # noqa: PLR0915
 
             # create_task requires a Coroutine; AsyncIterator.__anext__ is typed
             # as Awaitable, so wrap it without changing scheduling/read semantics.
+            # EOF settles as a normal result: a pending-stream continuation may be
+            # abandoned before anything awaits this task, and an unobserved
+            # StopAsyncIteration would be reported as a lost task failure.
             async def _await_next_chunk() -> Any:
-                return await iterator.__anext__()
+                try:
+                    return await iterator.__anext__()
+                except StopAsyncIteration:
+                    return _STREAM_EOF
 
             next_chunk_coro: Coroutine[Any, Any, Any] = _await_next_chunk()
             next_chunk_task: asyncio.Task[Any] = asyncio.create_task(next_chunk_coro)
@@ -451,7 +460,7 @@ async def peek_streaming_response(  # noqa: PLR0915
                 )
 
             try:
-                chunk = next_chunk_task.result()
+                pending_chunk = next_chunk_task.result()
             except timeout_types as exc:
                 if terminalizer is None:
                     raise exc
@@ -492,8 +501,8 @@ async def peek_streaming_response(  # noqa: PLR0915
                     buffered_bytes=buffered_bytes,
                     stop_reason="stream_exhausted",
                 )
-            except StopAsyncIteration:
-                chunk = None
+            else:
+                chunk = None if pending_chunk is _STREAM_EOF else pending_chunk
     except BaseException:
         if active_cleanup is not None:
             await active_cleanup()

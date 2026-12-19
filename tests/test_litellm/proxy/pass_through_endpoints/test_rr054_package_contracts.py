@@ -7,6 +7,7 @@ covered under the extracted package scope.
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib
 import json
 import time
@@ -771,6 +772,50 @@ async def test_rr054_streaming_peek_pre_first_or_unrelated_exceptions_still_rais
             max_chunks=10,
             max_bytes=100,
         )
+
+
+@pytest.mark.asyncio
+async def test_rr054_streaming_peek_abandoned_read_end_is_not_an_orphan_error() -> None:
+    """An abandoned pending-stream peek owns its read through stream end.
+
+    The peek returns while the next-chunk read is still running. When the
+    upstream then ends and the caller never iterates the continuation, the
+    finished read is garbage-collected. A normal stream end must not reach the
+    loop's exception handler as an unretrieved task exception.
+    """
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def pending_body() -> Any:
+        yield b"first"
+        # Hold the peeked read until the peek has returned, then end the stream.
+        await release.wait()
+        finished.set()
+
+    loop = asyncio.get_running_loop()
+    unretrieved: list[BaseException] = []
+    original_handler = loop.get_exception_handler()
+    loop.set_exception_handler(
+        lambda _loop, context: unretrieved.append(context.get("exception"))
+    )
+    try:
+        peek = await streaming.peek_streaming_response(
+            StreamingResponse(pending_body(), media_type="text/event-stream", status_code=200),
+            max_chunks=10,
+            max_bytes=100,
+        )
+        assert peek.stop_reason == "pending_stream"
+
+        # The upstream ends while no caller awaits the continuation.
+        release.set()
+        await finished.wait()
+        del peek
+        gc.collect()
+        await asyncio.sleep(0)
+
+        assert unretrieved == []
+    finally:
+        loop.set_exception_handler(original_handler)
 
 
 def _minimal_responses_api_payload(*, response_id: str = "resp_1") -> dict[str, Any]:
