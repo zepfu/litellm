@@ -24,6 +24,7 @@ from typing import Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from . import policy
 
@@ -252,7 +253,7 @@ def _parse_schedule_date(value: object) -> date:
 
 def _parse_schedule_dates(value: object) -> tuple[date, ...]:
     if isinstance(value, (str, bytes, date)) or not isinstance(value, Sequence):
-        raise ValueError("daily schedule except_dates must be a list")
+        raise PydanticCustomError("daily_schedule_except_dates", "daily schedule except_dates must be a list")
     dates = tuple(sorted({_parse_schedule_date(item) for item in value}))
     if not dates:
         raise ValueError("daily schedule except_dates must contain at least one date")
