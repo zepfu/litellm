@@ -250,6 +250,15 @@ def _parse_schedule_date(value: object) -> date:
         raise ValueError("daily schedule dates must use YYYY/MM/DD") from exc
 
 
+def _parse_schedule_dates(value: object) -> tuple[date, ...]:
+    if isinstance(value, (str, bytes, date)) or not isinstance(value, Sequence):
+        raise ValueError("daily schedule except_dates must be a list")
+    dates = tuple(sorted({_parse_schedule_date(item) for item in value}))
+    if not dates:
+        raise ValueError("daily schedule except_dates must contain at least one date")
+    return dates
+
+
 def _parse_weekdays(value: object) -> tuple[int, ...]:
     if value is None:
         return None
@@ -276,6 +285,20 @@ def _parse_weekdays(value: object) -> tuple[int, ...]:
     return tuple(sorted(weekdays))
 
 
+class ScheduleClockWindowConfig(BaseModel):
+    """One local clock window inside a daily schedule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_time: time
+    end_time: time
+
+    @field_validator("start_time", "end_time", mode="before")
+    @classmethod
+    def _parse_daily_clock(cls, value: object) -> object:
+        return _parse_local_clock_time(value)
+
+
 class ScheduleWindowConfig(BaseModel):
     """Absolute UTC, whole-day calendar, or daily local-time window."""
 
@@ -291,6 +314,8 @@ class ScheduleWindowConfig(BaseModel):
     timezone: Optional[str] = None
     weekdays: Optional[tuple[int, ...]] = None
     exclude: bool = False
+    except_dates: tuple[date, ...] | None = None
+    windows: tuple[ScheduleClockWindowConfig, ...] | None = None
 
     @field_validator("start", "end")
     @classmethod
@@ -334,6 +359,27 @@ class ScheduleWindowConfig(BaseModel):
             return None
         return _parse_timezone(value)
 
+    @field_validator("except_dates", mode="before")
+    @classmethod
+    def _parse_daily_except_dates(cls, value: object) -> object:
+        if value is None:
+            return None
+        return _parse_schedule_dates(value)
+
+    @field_validator("windows")
+    @classmethod
+    def _require_daily_windows(
+        cls, value: tuple[ScheduleClockWindowConfig, ...] | None
+    ) -> tuple[ScheduleClockWindowConfig, ...] | None:
+        if value is not None and not value:
+            raise ValueError("daily schedule windows must contain at least one clock window")
+        for window in value or ():
+            if window.start_time >= window.end_time:
+                raise ValueError(
+                    "daily schedule windows require same-day clock pairs with start_time before end_time"
+                )
+        return value
+
     @model_validator(mode="after")
     def _require_exclusive_schedule_shape(self) -> "ScheduleWindowConfig":
         has_absolute = self.start is not None or self.end is not None
@@ -345,6 +391,8 @@ class ScheduleWindowConfig(BaseModel):
             or self.utc_offset is not None
             or self.timezone is not None
             or self.weekdays is not None
+            or self.except_dates is not None
+            or self.windows is not None
         )
         if has_absolute and self.exclude:
             raise ValueError("schedule exclusion applies only to daily windows")
@@ -366,9 +414,17 @@ class ScheduleWindowConfig(BaseModel):
             )
         if self.utc_offset is not None and self.timezone is not None:
             raise ValueError("daily schedule windows require either utc_offset or timezone, " "not both")
-        has_clocks = self.start_time is not None or self.end_time is not None
+        if self.windows is not None and (self.start_time is not None or self.end_time is not None):
+            raise ValueError(
+                "daily schedule windows require either start_time and end_time or a windows list, not both"
+            )
+        has_clocks = self.start_time is not None or self.end_time is not None or self.windows is not None
         has_calendar_gate = self.start_date is not None or self.end_date is not None or self.weekdays is not None
-        if has_clocks and (self.start_time is None or self.end_time is None):
+        if (
+            self.windows is None
+            and has_clocks
+            and (self.start_time is None or self.end_time is None)
+        ):
             raise ValueError("daily schedule clock windows require start_time and end_time")
         if has_clocks and (self.utc_offset is None and self.timezone is None):
             raise ValueError(

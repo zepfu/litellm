@@ -774,45 +774,53 @@ def test_cfg041_helper_promotions_use_exact_half_open_utc_plus_8_window() -> Non
     snapshot = compile_directory(DEFAULT_CONFIG_DIR)
     previous = snapshot_select.get_active_routing_snapshot()
     snapshot_select.set_active_routing_snapshot(snapshot)
+    utc8 = dt.timezone(dt.timedelta(hours=8))
     try:
-        window_start = dt.datetime(2026, 8, 18, 14, 0, tzinfo=dt.timezone.utc)
-        window_end = dt.datetime(2026, 8, 19, 0, 0, tzinfo=dt.timezone.utc)
-        promoted_models = {
-            "work-other": (
-                ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
-                ("alibaba_token_plan/deepseek-v4-pro", 2),
+        # Flash 1214 follows the Alibaba off-peak weekday windows (CFG-088):
+        # 12:00 is the exclusive end of the morning peak, 14:00 the inclusive
+        # start of the afternoon peak.
+        flash_open = dt.datetime(2026, 8, 18, 12, 0, tzinfo=utc8)
+        flash_peak = dt.datetime(2026, 8, 18, 14, 0, tzinfo=utc8)
+        # DeepSeek Pro and Qwen keep the 22:00-08:00 UTC+8 window.
+        night_start = dt.datetime(2026, 8, 18, 22, 0, tzinfo=utc8)
+        night_end = dt.datetime(2026, 8, 19, 8, 0, tzinfo=utc8)
+        promoted_models = [
+            ("work-other", "alibaba_token_plan/deepseek-v4.1-flash-1214", 1, flash_open, flash_peak),
+            ("basic-other", "alibaba_token_plan/deepseek-v4.1-flash-1214", 3, flash_open, flash_peak),
+            (
+                "auto-review-other",
+                "alibaba_token_plan/deepseek-v4.1-flash-1214",
+                1,
+                flash_open,
+                flash_peak,
             ),
-            "basic-other": (("alibaba_token_plan/deepseek-v4.1-flash-1214", 3),),
-            "expert-other": (("alibaba_token_plan/qwen3.8-max", 0),),
-            "auto-review-other": (
-                ("alibaba_token_plan/deepseek-v4.1-flash-1214", 1),
-            ),
-        }
+            ("work-other", "alibaba_token_plan/deepseek-v4-pro", 2, night_start, night_end),
+            ("expert-other", "alibaba_token_plan/qwen3.8-max", 0, night_start, night_end),
+        ]
 
-        for alias_name, promoted in promoted_models.items():
+        for alias_name, promoted_model, expected_index, at_open, at_closed in promoted_models:
             at_start = snapshot_select._select_snapshot_candidates(
-                alias_name, ingress="codex", now_utc=window_start
+                alias_name, ingress="codex", now_utc=at_open.astimezone(dt.timezone.utc)
             )
             at_end = snapshot_select._select_snapshot_candidates(
-                alias_name, ingress="codex", now_utc=window_end
+                alias_name, ingress="codex", now_utc=at_closed.astimezone(dt.timezone.utc)
             )
             preserved = snapshot_select._select_snapshot_candidates(
                 alias_name,
                 ingress="codex",
-                now_utc=window_end,
+                now_utc=at_closed.astimezone(dt.timezone.utc),
                 include_out_of_schedule=True,
             )
-            for promoted_model, expected_index in promoted:
-                assert at_start[expected_index]["model"] == promoted_model
-                assert promoted_model not in {
-                    candidate["model"] for candidate in at_end
-                }
-                assert promoted_model in {
-                    candidate["model"] for candidate in preserved
-                }
+            assert at_start[expected_index]["model"] == promoted_model
+            assert promoted_model not in {
+                candidate["model"] for candidate in at_end
+            }
+            assert promoted_model in {
+                candidate["model"] for candidate in preserved
+            }
 
         basic_open = snapshot_select._select_snapshot_candidates(
-            "basic-other", ingress="codex", now_utc=window_start
+            "basic-other", ingress="codex", now_utc=flash_open.astimezone(dt.timezone.utc)
         )
         openrouter, alibaba_flash, zai_flash = basic_open[2:5]
         assert (
@@ -861,6 +869,77 @@ def test_canonical_expert_other_selects_alibaba_cursor_then_native_xai() -> None
         assert [candidate["model"] for candidate in outside] == [
             "xai/grok-4.7",
         ]
+    finally:
+        snapshot_select.set_active_routing_snapshot(previous)
+
+
+def test_canonical_alibaba_flash_1214_uses_off_peak_split_windows_and_holidays() -> None:
+    """CFG-088: Flash 1214 is off-peak on weekdays and all day on holidays."""
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_startup import (
+        DEFAULT_CONFIG_DIR,
+        compile_directory,
+    )
+
+    snapshot = compile_directory(DEFAULT_CONFIG_DIR)
+    previous = snapshot_select.get_active_routing_snapshot()
+    snapshot_select.set_active_routing_snapshot(snapshot)
+    utc8 = dt.timezone(dt.timedelta(hours=8))
+    flash = "alibaba_token_plan/deepseek-v4.1-flash-1214"
+
+    def eligible(alias_name: str, local: dt.datetime) -> bool:
+        selected = snapshot_select._select_snapshot_candidates(
+            alias_name,
+            ingress="codex",
+            now_utc=local.astimezone(dt.timezone.utc),
+        )
+        return any(candidate["model"] == flash for candidate in selected)
+
+    try:
+        for alias_name in ("basic-other", "work-other", "auto-review-other"):
+            boundaries = [
+                (dt.datetime(2026, 12, 23, 8, 59, 59, tzinfo=utc8), True),
+                (dt.datetime(2026, 12, 23, 9, 0, 0, tzinfo=utc8), False),
+                (dt.datetime(2026, 12, 23, 11, 59, 59, tzinfo=utc8), False),
+                (dt.datetime(2026, 12, 23, 12, 0, 0, tzinfo=utc8), True),
+                (dt.datetime(2026, 12, 23, 13, 59, 59, tzinfo=utc8), True),
+                (dt.datetime(2026, 12, 23, 14, 0, 0, tzinfo=utc8), False),
+                (dt.datetime(2026, 12, 23, 17, 59, 59, tzinfo=utc8), False),
+                (dt.datetime(2026, 12, 23, 18, 0, 0, tzinfo=utc8), True),
+            ]
+            for local, expected in boundaries:
+                assert eligible(alias_name, local) is expected, (alias_name, local)
+
+            # Weekends and makeup workdays on a weekend stay eligible all day.
+            assert eligible(alias_name, dt.datetime(2026, 12, 19, 15, 0, tzinfo=utc8))
+            assert eligible(alias_name, dt.datetime(2027, 1, 31, 15, 0, tzinfo=utc8))
+
+            # A weekday holiday is eligible during the otherwise excluded peak.
+            assert eligible(alias_name, dt.datetime(2027, 1, 1, 15, 0, tzinfo=utc8))
+            assert eligible(alias_name, dt.datetime(2027, 6, 9, 15, 0, tzinfo=utc8))
+            # The next ordinary weekday is excluded again.
+            assert not eligible(alias_name, dt.datetime(2027, 1, 8, 15, 0, tzinfo=utc8))
+            assert not eligible(alias_name, dt.datetime(2027, 6, 10, 15, 0, tzinfo=utc8))
+
+        # An excepted date is outside the positive window; without `exclude`
+        # that leaves the candidate ineligible on the holiday.
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing.config_snapshot import (
+            ScheduleClockWindow,
+            ScheduleWindow,
+        )
+
+        positive = ScheduleWindow(
+            kind="daily",
+            utc_offset=dt.timedelta(hours=8),
+            weekdays=(0, 1, 2, 3, 4),
+            except_dates=(dt.date(2027, 1, 1),),
+            windows=(
+                ScheduleClockWindow(start_time=dt.time(9), end_time=dt.time(12)),
+                ScheduleClockWindow(start_time=dt.time(14), end_time=dt.time(18)),
+            ),
+        )
+        holiday = dt.datetime(2027, 1, 1, 10, 0, tzinfo=utc8)
+        assert snapshot_select._is_schedule_window_active(positive, now_utc=holiday) is False
+        assert snapshot_select._is_daily_window_admitted(positive, now_utc=holiday) is False
     finally:
         snapshot_select.set_active_routing_snapshot(previous)
 

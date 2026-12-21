@@ -362,6 +362,67 @@ def test_daily_schedule_requires_offset_and_rejects_mixed_forms() -> None:
     assert excluded.schedule.weekdays == (0, 4)
 
 
+def test_daily_schedule_accepts_split_windows_and_except_dates() -> None:
+    import datetime as dt
+
+    candidate = schema.CandidateConfig.model_validate(
+        _base_candidate(
+            schedule={
+                "utc_offset": "+08:00",
+                "weekdays": ["monday", "friday"],
+                "exclude": True,
+                "windows": [
+                    {"start_time": "09:00:00", "end_time": "12:00:00"},
+                    {"start_time": "14:00:00", "end_time": "18:00:00"},
+                ],
+                "except_dates": ["2027/01/01", "2027/01/02", "2027/01/01"],
+            }
+        )
+    )
+    schedule = candidate.schedule
+    assert schedule is not None
+    assert schedule.kind == "daily"
+    assert schedule.start_time is None and schedule.end_time is None
+    assert [(w.start_time, w.end_time) for w in schedule.windows or ()] == [
+        (dt.time(9, 0), dt.time(12, 0)),
+        (dt.time(14, 0), dt.time(18, 0)),
+    ]
+    # Dates are parsed and deduplicated regardless of YAML order.
+    assert schedule.except_dates == (dt.date(2027, 1, 1), dt.date(2027, 1, 2))
+
+    # A windows list cannot be mixed with the single start_time/end_time form.
+    with pytest.raises(ValidationError, match="not both"):
+        schema.CandidateConfig.model_validate(
+            _base_candidate(
+                schedule={
+                    "start_time": "09:00:00",
+                    "end_time": "12:00:00",
+                    "utc_offset": "+08:00",
+                    "windows": [{"start_time": "14:00:00", "end_time": "18:00:00"}],
+                }
+            )
+        )
+    with pytest.raises(ValidationError, match="at least one clock window"):
+        schema.CandidateConfig.model_validate(
+            _base_candidate(schedule={"utc_offset": "+08:00", "windows": []})
+        )
+    with pytest.raises(ValidationError, match="except_dates must be a list"):
+        schema.CandidateConfig.model_validate(
+            _base_candidate(schedule={"utc_offset": "+08:00", "except_dates": "2027/01/01"})
+        )
+    # Multiwindow pairs stay on one local day; use start_time/end_time to wrap.
+    for start_time, end_time in (("22:00:00", "08:00:00"), ("09:00:00", "09:00:00")):
+        with pytest.raises(ValidationError, match="same-day clock pairs"):
+            schema.CandidateConfig.model_validate(
+                _base_candidate(
+                    schedule={
+                        "utc_offset": "+08:00",
+                        "windows": [{"start_time": start_time, "end_time": end_time}],
+                    }
+                )
+            )
+
+
 def test_alias_reference_accepts_one_schedule_per_provider() -> None:
     reference = schema.AliasReferenceCandidateConfig.model_validate(
         {

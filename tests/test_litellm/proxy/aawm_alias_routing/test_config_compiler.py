@@ -683,9 +683,15 @@ def test_canonical_work_other_compiles_scheduled_deepseek_after_direct_flash() -
     )
     assert flash.schedule is not None
     assert flash.schedule.kind == "daily"
-    assert flash.schedule.start_time.isoformat() == "22:00:00"
-    assert flash.schedule.end_time.isoformat() == "08:00:00"
+    assert flash.schedule.start_time is None and flash.schedule.end_time is None
+    assert [
+        (window.start_time.isoformat(), window.end_time.isoformat())
+        for window in flash.schedule.windows or ()
+    ] == [("09:00:00", "12:00:00"), ("14:00:00", "18:00:00")]
     assert flash.schedule.utc_offset == dt.timedelta(hours=8)
+    assert flash.schedule.weekdays == (0, 1, 2, 3, 4)
+    assert flash.schedule.exclude is True
+    assert dt.date(2027, 1, 1) in (flash.schedule.except_dates or ())
     assert zai.schedule is not None
     assert zai.schedule.kind == "daily"
     assert zai.schedule.start_time.isoformat() == "14:00:00"

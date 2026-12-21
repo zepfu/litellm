@@ -183,26 +183,44 @@ def _schedule_label(schedule: ScheduleWindow) -> str:
         date_parts = [
             f"dates {schedule.start_date.isoformat()} through {schedule.end_date.isoformat()}, inclusive",
         ]
+    if schedule.except_dates is not None:
+        date_parts.append(
+            "except " + ", ".join(value.isoformat() for value in schedule.except_dates)
+        )
 
-    if schedule.start_time is None or schedule.end_time is None:
+    if (
+        schedule.windows is None
+        and (schedule.start_time is None or schedule.end_time is None)
+    ):
         weekday_label = "all days" if schedule.weekdays is None else _weekday_label(schedule.weekdays)
         label = "; ".join([f"daily all day ({timezone_label})", weekday_label, *date_parts])
         if schedule.exclude:
             return f"excluded during {label}"
         return label
 
-    start = schedule.start_time.isoformat()
-    end = schedule.end_time.isoformat()
-    start_seconds = _clock_seconds(schedule.start_time)
-    end_seconds = _clock_seconds(schedule.end_time)
-    if start_seconds == end_seconds:
-        semantics = "inactive (equal start and end)"
-    elif start_seconds > end_seconds:
-        semantics = "start inclusive, end exclusive; wraps across midnight"
-    else:
-        semantics = "start inclusive, end exclusive"
+    clock_labels: list[str] = []
+    clock_windows: tuple[tuple[time, time], ...] = (
+        tuple((window.start_time, window.end_time) for window in schedule.windows)
+        if schedule.windows is not None
+        else ((schedule.start_time, schedule.end_time),)
+    )
+    for window_start, window_end in clock_windows:
+        assert window_start is not None and window_end is not None
+        start = window_start.isoformat()
+        end = window_end.isoformat()
+        start_seconds = _clock_seconds(window_start)
+        end_seconds = _clock_seconds(window_end)
+        if schedule.windows is not None:
+            semantics = "start inclusive, end exclusive"
+        elif start_seconds == end_seconds:
+            semantics = "inactive (equal start and end)"
+        elif start_seconds > end_seconds:
+            semantics = "start inclusive, end exclusive; wraps across midnight"
+        else:
+            semantics = "start inclusive, end exclusive"
+        clock_labels.append(f"daily {start} to {end} ({timezone_label}), {semantics}")
     weekday_label = "all days" if schedule.weekdays is None else _weekday_label(schedule.weekdays)
-    parts = [f"daily {start} to {end} ({timezone_label})", semantics, weekday_label, *date_parts]
+    parts = [*clock_labels, weekday_label, *date_parts]
     label = "; ".join(parts)
     if schedule.exclude:
         return f"excluded during {label}"

@@ -452,12 +452,11 @@ def _is_daily_window_admitted(
         local_timezone = timezone(schedule.utc_offset)
     local_datetime = now_utc.astimezone(local_timezone)
     anchor_date = local_datetime.date()
+    now_seconds = _clock_seconds(local_datetime.timetz().replace(tzinfo=None, microsecond=0))
     has_clock_window = schedule.start_time is not None and schedule.end_time is not None
     if has_clock_window:
         assert schedule.start_time is not None
         assert schedule.end_time is not None
-        local_now = local_datetime.timetz().replace(tzinfo=None, microsecond=0)
-        now_seconds = _clock_seconds(local_now)
         start_seconds = _clock_seconds(schedule.start_time)
         end_seconds = _clock_seconds(schedule.end_time)
         if start_seconds == end_seconds:
@@ -468,11 +467,23 @@ def _is_daily_window_admitted(
             start_seconds=start_seconds,
             end_seconds=end_seconds,
         )
+    if schedule.except_dates is not None and anchor_date in schedule.except_dates:
+        # A listed date is outside the positive window; the caller applies
+        # the schedule's own inversion for `exclude`.
+        return False
     if schedule.weekdays is not None and anchor_date.weekday() not in schedule.weekdays:
         return False
     if schedule.start_date is not None and schedule.end_date is not None:
         if not schedule.start_date <= anchor_date <= schedule.end_date:
             return False
+    if schedule.windows is not None:
+        return any(
+            start_time <= now_seconds < end_time
+            for start_time, end_time in (
+                (_clock_seconds(window.start_time), _clock_seconds(window.end_time))
+                for window in schedule.windows
+            )
+        )
     if has_clock_window:
         assert schedule.start_time is not None
         assert schedule.end_time is not None

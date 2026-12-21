@@ -37,6 +37,7 @@ from .config_snapshot import (
     RoutingAlias,
     RoutingCandidate,
     RoutingSnapshot,
+    ScheduleClockWindow,
     ScheduleWindow,
 )
 from .policy import (
@@ -559,6 +560,13 @@ def _compile_schedule(
         timezone=schedule.timezone,
         weekdays=schedule.weekdays,
         exclude=schedule.exclude,
+        except_dates=schedule.except_dates,
+        windows=tuple(
+            ScheduleClockWindow(start_time=window.start_time, end_time=window.end_time)
+            for window in schedule.windows
+        )
+        if schedule.windows is not None
+        else None,
     )
 
 
@@ -591,6 +599,13 @@ def _canonical_schedule_repr(
         schedule_repr["weekdays"] = list(schedule.weekdays)
     if schedule.exclude:
         schedule_repr["exclude"] = True
+    if schedule.except_dates is not None:
+        schedule_repr["except_dates"] = [value.isoformat() for value in schedule.except_dates]
+    if schedule.windows is not None:
+        schedule_repr["windows"] = [
+            {"start_time": window.start_time.isoformat(), "end_time": window.end_time.isoformat()}
+            for window in schedule.windows
+        ]
     return schedule_repr
 
 

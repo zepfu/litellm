@@ -222,15 +222,30 @@ OpenAI `gpt-6-luna` (priority 0, `reasoning_effort: low`).
 
 `basic-other` orders Cohere (170), Nous Solar Mini 4.5 (160), OpenRouter
 Nemotron (150), Alibaba Token Plan `alibaba_token_plan/deepseek-v4.1-flash-1214`
-(140, `22:00-08:00 UTC+8`), then Z.AI Coding Plan
+(140, off-peak schedule below), then Z.AI Coding Plan
 `zai_coding_plan/glm-5.3-flash` (130, excluded Monday–Friday
 `14:00-18:00 UTC+8` and otherwise eligible all day).
 These candidates have no configured reasoning-effort override.
 
-Alibaba candidates in `basic-other`, `expert-other`, and
-`auto-review-other` are gated
-by `start_time: "22:00:00"`, `end_time: "08:00:00"`,
-`utc_offset: "+08:00"`. The Z.AI Flash candidates in `basic-other` and
+## Alibaba DeepSeek off-peak schedule
+
+Alibaba Token Plan `deepseek-v4.1-flash-1214` in `basic-other`,
+`work-other`, and `auto-review-other` is eligible during Alibaba off-peak
+hours. Monday through Friday exclude `09:00-12:00` and `14:00-18:00`
+UTC+8. All other times are eligible, including the `12:00-14:00` gap.
+Weekends and Chinese public holidays are eligible all day, including
+makeup workdays that fall on a weekend. Each excluded window includes its
+start and excludes its end.
+
+The schedule uses a `windows` list with `exclude: true` and the published
+Chinese public holiday dates in `except_dates`. No 2026 holidays remain;
+the 2027 dates are January 1–3, February 5–13, April 3–5, May 1–5,
+June 9, September 15, and October 1–7. Update `except_dates` from the
+State Council notice when the next year is published. The holiday list
+covers only these three candidates; the other Alibaba schedules, including
+the undated DeepSeek V4 Pro window, are unchanged.
+
+The Z.AI Flash candidates in `basic-other` and
 `auto-review-other` use `start_time: "14:00:00"`, `end_time: "18:00:00"`,
 `utc_offset: "+08:00"`, Monday through Friday, with `exclude: true`.
 `work-other` keeps `alias_reference: sota-zai` at priority 120 with that
@@ -503,8 +518,8 @@ Its candidates are `alias_reference: sota-zai`
 (priority 120, excluded Monday–Friday `14:00-18:00 UTC+8`, with an extra
 `alibaba_token_plan` provider schedule of `23:00-09:00 UTC+8`),
 Alibaba Token Plan `alibaba_token_plan/deepseek-v4.1-flash-1214`
-(priority 115, `reasoning_effort: max`, scheduled for the daily half-open
-window `22:00-08:00 UTC+8`),
+(priority 115, `reasoning_effort: max`, on the Alibaba DeepSeek off-peak
+schedule),
 `alias_reference: sota-deepseek` (priority 110, scheduled for the daily
 half-open window `22:00-08:00 UTC+8`), `alias_reference: sota-moonshot`
 (priority 90), and `alias_reference: sota-xai` (priority 80).
@@ -548,7 +563,7 @@ OpenAI `gpt-6-luna` (priority 90, `reasoning_effort: low`).
 `zai_coding_plan/glm-5.3-flash` (priority 110, excluded Monday–Friday
 `14:00-18:00 UTC+8`), then Alibaba Token Plan
 `alibaba_token_plan/deepseek-v4.1-flash-1214` (priority 100,
-`22:00-08:00 UTC+8`). Both use low reasoning effort.
+on the Alibaba DeepSeek off-peak schedule). Both use low reasoning effort.
 
 ## Maintained `sota-openai` alias behavior
 
@@ -618,7 +633,19 @@ rules at selection time. For example, the Z.AI `03:00-23:00` eligibility
 window blocks `23:00-03:00` at `06:00-10:00 UTC` during PDT and
 `07:00-11:00 UTC` during PST.
 
-Dates use `YYYY/MM/DD`; both bounds are inclusive. A clock window is owned by
+Dates use `YYYY/MM/DD`; both bounds are inclusive. A daily schedule may
+replace `start_time`/`end_time` with a `windows` list of clock pairs that
+share the schedule's zone, weekdays, dates, and exclusion. Each pair must
+start and end on the same local day, with `start_time` earlier than
+`end_time`, and is half-open. The schedule admits the time when any
+window contains it. Wrapping or equal clock pairs need the single
+`start_time`/`end_time` form.
+
+`except_dates` lists `YYYY/MM/DD` dates that bypass the weekday, date-range,
+and clock gates. A listed date is treated as outside the positive window, so
+the candidate is eligible when `exclude: true` and ineligible otherwise.
+
+A clock window is owned by
 the calendar day containing `start_time`, including the after-midnight portion
 of a wrapping window; a whole-day gate uses the schedule zone's local calendar
 day directly, or UTC when neither offset nor timezone is set. In the first

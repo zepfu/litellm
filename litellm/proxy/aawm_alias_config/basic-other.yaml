@@ -23,10 +23,45 @@ aliases:
         model: alibaba_token_plan/deepseek-v4.1-flash-1214
         route_family: codex_alibaba_token_plan_chat_completions_adapter
         priority: 140
+        # Alibaba DeepSeek off-peak: weekdays exclude 09:00-12:00 and
+        # 14:00-18:00 UTC+8; weekends and Chinese public holidays stay eligible.
         schedule:
-          start_time: "22:00:00"
-          end_time: "08:00:00"
           utc_offset: "+08:00"
+          weekdays: ["monday", "tuesday", "wednesday", "thursday", "friday"]
+          exclude: true
+          windows:
+            - { start_time: "09:00:00", end_time: "12:00:00" }
+            - { start_time: "14:00:00", end_time: "18:00:00" }
+          except_dates:
+            - "2027/01/01"
+            - "2027/01/02"
+            - "2027/01/03"
+            - "2027/02/05"
+            - "2027/02/06"
+            - "2027/02/07"
+            - "2027/02/08"
+            - "2027/02/09"
+            - "2027/02/10"
+            - "2027/02/11"
+            - "2027/02/12"
+            - "2027/02/13"
+            - "2027/04/03"
+            - "2027/04/04"
+            - "2027/04/05"
+            - "2027/05/01"
+            - "2027/05/02"
+            - "2027/05/03"
+            - "2027/05/04"
+            - "2027/05/05"
+            - "2027/06/09"
+            - "2027/09/15"
+            - "2027/10/01"
+            - "2027/10/02"
+            - "2027/10/03"
+            - "2027/10/04"
+            - "2027/10/05"
+            - "2027/10/06"
+            - "2027/10/07"
 
       - provider: zai_coding_plan
         model: zai_coding_plan/glm-5.3-flash

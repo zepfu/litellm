@@ -20,6 +20,14 @@ from typing import Literal, Mapping, Optional
 
 
 @dataclass(frozen=True, slots=True)
+class ScheduleClockWindow:
+    """Compiled local clock window inside a daily schedule."""
+
+    start_time: time
+    end_time: time
+
+
+@dataclass(frozen=True, slots=True)
 class ScheduleWindow:
     """Compiled absolute UTC or recurring daily schedule window."""
 
@@ -34,6 +42,8 @@ class ScheduleWindow:
     timezone: Optional[str] = None
     weekdays: Optional[tuple[int, ...]] = None
     exclude: bool = False
+    except_dates: tuple[date, ...] | None = None
+    windows: tuple[ScheduleClockWindow, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
