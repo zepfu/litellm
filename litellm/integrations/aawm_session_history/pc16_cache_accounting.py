@@ -2976,6 +2976,7 @@ def _codex_attempt_specs(metadata: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "litellm_call_id": call_id,
                 "wire_model": entry.get("model"),
                 "native_usage": _sealed_native_usage(entry),
+                "server_sealed": True,
                 "sort": ordinal,
             }
         )
@@ -3225,6 +3226,37 @@ def _match_same_call_sealed(
     return None
 
 
+def _unambiguous_sealed_primary_observation(
+    identity: Mapping[str, Any],
+    specs: list[dict[str, Any]],
+    current_call: str,
+) -> dict[str, Any] | None:
+    """The one server-sealed primary a failed callback observes under a different row id.
+
+    Failure publication keeps the sealed primary's call id while the logging
+    callback can carry a different row id. Only a process-sealed primary with
+    the same model, and no other primary candidate, can be the same dispatch.
+    Caller session labels and invocation-history retries are never enough.
+    """
+
+    if current_call is None or identity.get("dispatch_kind") != "primary" or identity.get("attempt_ordinal") != 1:
+        return None
+    if identity.get("terminal_outcome") != "failed":
+        return None
+    candidates = [
+        spec
+        for spec in specs
+        if spec.get("server_sealed") is True
+        and spec.get("dispatch_kind") == "primary"
+        and spec.get("attempt_ordinal") == 1
+        and spec.get("terminal_outcome") == "failed"
+        and spec.get("litellm_call_id") != current_call
+        and _clean_text(spec.get("wire_model")) is not None
+        and _clean_text(spec.get("wire_model")) == _clean_text(identity.get("wire_model"))
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _mint_retry_ordinal(
     identity: Mapping[str, Any],
     specs: list[dict[str, Any]],
@@ -3274,6 +3306,10 @@ def _retarget_same_call_retry(
         matched = _match_same_call_sealed(identity, specs, current_call)
         if matched is not None:
             return _with_sealed_target(identity, matched, logical)
+        if identity.get("terminal_outcome") == "failed":
+            observed_primary = _unambiguous_sealed_primary_observation(identity, specs, current_call)
+            if observed_primary is not None:
+                return _with_sealed_target(identity, observed_primary, logical)
     prior_failures = _same_call_specs(specs, current_call, frozenset({"failed", "cancelled"}))
     if identity.get("terminal_outcome") == "completed" and prior_failures:
         # The router already classified this send as the fallback. Do not rename it to a retry.

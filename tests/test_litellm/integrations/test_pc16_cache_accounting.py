@@ -1702,6 +1702,7 @@ def _publish_native_failure(
     logical: str,
     call_id: str,
     outcome: str,
+    seal_usage: bool = True,
 ) -> dict:
     from starlette.requests import Request
 
@@ -1717,7 +1718,7 @@ def _publish_native_failure(
             request=request,
             ordinal=1,
             terminal_outcome=outcome,
-            projection=_usage_projection(native, 40, 4, "2026-12-16T00:00:12Z"),
+            projection=_usage_projection(native, 40, 4, "2026-12-16T00:00:12Z") if seal_usage else None,
         )
         is not None
     )
@@ -1808,6 +1809,62 @@ def test_one_native_failure_stays_one_attempt_on_the_server_logical_id(
     assert attempt["dispatch_kind"] == "primary"
     assert attempt["input"]["count"] == 40
     assert attempt["cached_read"]["count"] == 4
+
+
+def test_native_failure_callback_with_a_different_row_id_stays_one_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure row can observe the sealed primary under its own logging id.
+
+    Publication keeps the sealed primary call id, so the accounting path must
+    bind the later failed callback to that seal instead of minting a second
+    primary. Provider refusals carry no usage, so no cost may appear either.
+    """
+
+    from datetime import datetime
+
+    from litellm.integrations import aawm_agent_identity as identity
+
+    logical = "refused-logical"
+    primary_call_id = "refused-primary"
+    callback_call_id = "refused-callback"
+    metadata = _publish_native_failure(
+        monkeypatch,
+        logical=logical,
+        call_id=primary_call_id,
+        outcome="failed",
+        seal_usage=False,
+    )
+    kwargs = {
+        "litellm_call_id": callback_call_id,
+        "call_type": "pass_through_endpoint",
+        "custom_llm_provider": "openai",
+        "model": "gpt-6-luna",
+        "exception": RuntimeError("upstream refused the request"),
+        "litellm_params": {"metadata": metadata},
+        "standard_logging_object": {"metadata": {}, "request_tags": []},
+    }
+    row = identity._pc16_failure_generation_record(
+        kwargs,
+        None,
+        "2026-12-16T00:00:11Z",
+        "2026-12-16T00:00:12Z",
+    )
+    assert row is not None
+    assert row["litellm_call_id"] == callback_call_id
+    evidence = row["metadata"]["pc16_cache_evidence_v1"]
+    assert evidence["logical_call_id"] == logical
+    attempts = evidence["attempts"]
+    assert set(attempts) == {primary_call_id}
+    attempt = attempts[primary_call_id]
+    assert attempt["dispatch_kind"] == "primary"
+    assert attempt["attempt_ordinal"] == 1
+    assert attempt["terminal_outcome"] == "failed"
+    sealed_start = datetime.fromisoformat("2026-12-16T00:00:10Z")
+    assert attempt["started_at"] == sealed_start.timestamp()
+    assert attempt["completed_at"] is None
+    assert row["input_tokens"] in (None, 0)
+    assert row.get("response_cost_usd") in (None, 0, 0.0)
 
 
 @pytest.mark.parametrize("outcome", ["cancelled", "incomplete"])
