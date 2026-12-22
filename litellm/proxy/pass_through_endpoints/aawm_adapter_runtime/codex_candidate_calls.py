@@ -10527,7 +10527,7 @@ async def _handle_codex_kimi_chat_completions_adapter_route(
     prepared_request_body: dict[str, Any],
     adapter_model: str,
     use_alias_candidate_probe: bool = False,
-    validator_request_body: Optional[dict[str, Any]] = None,
+    validator_request_body: dict[str, Any] | None = None,
 ) -> Response:
     _ = endpoint, fastapi_response, user_api_key_dict
     rollup_kwargs: dict[str, Any] = {}
