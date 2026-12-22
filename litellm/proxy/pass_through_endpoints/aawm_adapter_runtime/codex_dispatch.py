@@ -75,7 +75,6 @@ if TYPE_CHECKING:
         user_api_key_dict: UserAPIKeyAuth,
         prepared_request_body: dict[str, Any],
         adapter_model: str,
-        validator_request_body: Optional[dict[str, Any]] = None,
     ) -> Response: ...
     def _resolve_codex_opencode_go_adapter_model(
         request_body: dict[str, Any], *, endpoint: str
@@ -112,6 +111,7 @@ if TYPE_CHECKING:
         user_api_key_dict: UserAPIKeyAuth,
         prepared_request_body: dict[str, Any],
         adapter_model: str,
+        validator_request_body: Optional[dict[str, Any]] = None,
     ) -> Response: ...
     def _resolve_codex_alibaba_token_plan_adapter_model(
         request_body: dict[str, Any], *, endpoint: str

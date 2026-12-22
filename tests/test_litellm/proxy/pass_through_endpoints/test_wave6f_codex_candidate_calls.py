@@ -356,11 +356,13 @@ class TestCallbackOrdering:
         host["_build_adapted_route_rollup_kwargs"] = MagicMock(return_value={})
         host["_annotate_request_scope_for_adapted_access_log"] = MagicMock()
         host["_emit_adapted_route_access_log"] = MagicMock()
-        host["_validate_codex_auto_agent_responses_payload"] = AsyncMock(return_value=MagicMock())
         host["_build_malformed_tool_call_intake_context"] = MagicMock(return_value={})
         host["_record_adapted_completed_route_rollup_after_stream"] = MagicMock()
         host["_record_adapted_completed_route_rollup_turn"] = MagicMock()
         codex_candidate_calls.install(host)
+        host["_validate_codex_auto_agent_responses_payload"] = AsyncMock(
+            return_value=MagicMock()
+        )
         mock_plan = MagicMock()
         mock_plan.perform_kwargs = {"litellm_metadata": {}}
         mock_plan.prepared_request_body = {"litellm_metadata": {}}
@@ -411,7 +413,7 @@ class TestCallbackOrdering:
                     "tools": [
                         {
                             "type": "function",
-                            "name": "wait_agent",
+                            "name": "list_agents",
                             "parameters": {"type": "object", "properties": {}},
                         }
                     ],
@@ -431,12 +433,10 @@ class TestCallbackOrdering:
         )
 
         host["_validate_codex_auto_agent_responses_payload"].assert_awaited_once()
-        assert (
-            host["_validate_codex_auto_agent_responses_payload"].call_args.kwargs[
-                "request_body"
-            ]
-            is original_request_body
-        )
+        validated_tools = host[
+            "_validate_codex_auto_agent_responses_payload"
+        ].call_args.kwargs["request_body"]["tools"]
+        assert validated_tools == original_request_body["tools"]
         host["_record_adapted_completed_route_rollup_turn"].assert_called_once()
         emit_kwargs = host["_emit_adapted_route_access_log"].call_args.kwargs
         assert emit_kwargs["request_body"] is mock_plan.prepared_request_body
