@@ -401,6 +401,23 @@ class TestCallbackOrdering:
         host["_prepare_codex_kimi_chat_completions_adapter_route"] = AsyncMock(
             return_value=mock_plan
         )
+        original_request_body = {
+            "model": "kimi-test",
+            "tools": [
+                {"type": "custom", "name": "apply_patch"},
+                {
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "wait_agent",
+                            "parameters": {"type": "object", "properties": {}},
+                        }
+                    ],
+                },
+            ],
+        }
 
         await host["_handle_codex_kimi_chat_completions_adapter_route"](
             endpoint="/v1/responses",
@@ -408,11 +425,18 @@ class TestCallbackOrdering:
             fastapi_response=MagicMock(),
             user_api_key_dict=MagicMock(),
             prepared_request_body={"model": "kimi-test"},
+            validator_request_body=original_request_body,
             adapter_model="kimi-test",
             use_alias_candidate_probe=False,
         )
 
         host["_validate_codex_auto_agent_responses_payload"].assert_awaited_once()
+        assert (
+            host["_validate_codex_auto_agent_responses_payload"].call_args.kwargs[
+                "request_body"
+            ]
+            is original_request_body
+        )
         host["_record_adapted_completed_route_rollup_turn"].assert_called_once()
         emit_kwargs = host["_emit_adapted_route_access_log"].call_args.kwargs
         assert emit_kwargs["request_body"] is mock_plan.prepared_request_body

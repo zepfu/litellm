@@ -75,6 +75,7 @@ if TYPE_CHECKING:
         user_api_key_dict: UserAPIKeyAuth,
         prepared_request_body: dict[str, Any],
         adapter_model: str,
+        validator_request_body: Optional[dict[str, Any]] = None,
     ) -> Response: ...
     def _resolve_codex_opencode_go_adapter_model(
         request_body: dict[str, Any], *, endpoint: str
@@ -985,6 +986,7 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
                 user_api_key_dict=user_api_key_dict,
                 prepared_request_body=prepared_request_body,
                 adapter_model=kimi_code_adapter_model,
+                validator_request_body=request_body,
             )
         except Exception as _exc:
             await _finalize_nested_session_owner_lease(request, exc=_exc)
