@@ -97,6 +97,10 @@ are ignored. Incoming authorization and forwarded/provider-specific identity
 headers are stripped, and the gateway supplies the managed Kimi credential
 instead of relaying caller authorization.
 
+For direct Kimi Code requests, LiteLLM sends supported Codex tools to Kimi
+as functions. It uses the original Codex declarations to restore custom calls
+such as `apply_patch` and the `collaboration` namespace on the way back.
+
 Codex and Anthropic adapter continuations preserve assistant tool calls and
 their paired tool results. Codex continuations keep tool results in their
 original order. Unnamespaced custom-tool calls and custom-tool results retain
