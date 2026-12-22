@@ -189,6 +189,8 @@ _AAWM_SESSION_HISTORY_METADATA_KEYS = (
     "reasoning_effort_clamped_from",
     "reasoning_effort_clamp_reason",
     "codex_reasoning_effort",
+    "codex_reasoning_level",
+    "codex_daybreak_enabled",
     "openai_reasoning_effort",
     "gemini_reasoning_effort",
     "openrouter_reasoning_effort",

@@ -2738,9 +2738,26 @@ or OpenRouter adapters remain explicit on their own sublines. If LiteLLM cannot
 infer an endpoint default, it suppresses the destination only when every subline
 in the bucket shares the same outgoing target.
 
-The `:<effort-or-none>` value is the request-specific effective effort after
-dynamic overrides, route resolution, clamping, and provider translation. Read
-the final provider-bound request body first, in this precedence order:
+On `litellm-alpha`, OpenAI Responses rollups show `:pro` when Codex selects
+`ultra` in `x-codex-turn-metadata.reasoning_effort` or sends `ultra` as the
+effective effort. A plain `xhigh` request stays `:xhigh`. Astra Persistent
+continues to display as `:persistent`.
+
+When the outgoing request specifies `access_programs.cyber` as
+`daybreak_blue` or `daybreak_red`, the line includes `[Daybreak]` immediately
+after the level, as in `gpt-6.1-sol:pro [Daybreak] - Turns: 2`. Standard
+requests and requests without a program omit the marker. Each combination of
+level and Daybreak state has its own turn count. The marker describes the
+request and does not certify that the provider granted access.
+
+For these routes, `session_history.metadata.codex_reasoning_level` stores
+the display level. `codex_daybreak_enabled` stores a boolean when the outgoing
+body is available. `codex_reasoning_effort` retains the original Codex effort,
+which can be `xhigh` for both Pro and Extra High.
+
+The underlying effort reflects dynamic overrides, route resolution, clamping,
+and provider translation. Read the final provider-bound request body first
+in this precedence order.
 
 1. nested `reasoning.effort`
 2. top-level `reasoning_effort`
@@ -2748,9 +2765,9 @@ the final provider-bound request body first, in this precedence order:
 
 Use same-request `reasoning_effort_native_value` only as a fallback when that
 final body lacks an effort field (or as a same-request cross-check). Absent
-effort and explicit `none` both render as `:none`. A populated request
-effort token is logged as sent (log-safe sanitizing only); it is not
-clamped to a fixed allowlist. Muse TUI `max` is `ultra` on the wire and
+effort and explicit `none` both render as `:none`. Outside the display
+rules above, populated effort tokens receive only log-safe sanitization.
+Muse TUI `max` is `ultra` on the wire and
 renders `:ultra`. Never infer effort from static TOML/YAML alias values,
 configured defaults, model capabilities, product modes, or model-name
 heuristics. Accumulator keys include the request effort token, so the

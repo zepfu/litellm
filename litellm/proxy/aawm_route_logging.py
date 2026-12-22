@@ -1,5 +1,5 @@
-import atexit
 import asyncio
+import atexit
 import concurrent.futures
 import hashlib
 import importlib
@@ -15,9 +15,10 @@ import time
 import types
 import weakref
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Optional, Union
+from typing import Any, NamedTuple, Optional, Union
 from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
 import httpx
@@ -1897,24 +1898,38 @@ def _resolve_aawm_route_rollup_default_destination(
     return None
 
 
+class _RollupSublineKey(NamedTuple):
+    model: str
+    effort: str
+    target: str
+    account: "str | None"
+    daybreak_enabled: bool
+    status: "str | None" = None
+
+
+_RollupSublineFields = tuple[
+    str,
+    str,
+    int,
+    "str | None",
+    str,
+    "str | None",
+    int,
+    tuple[str, ...],
+    int,
+    tuple[str, ...],
+    "str | None",
+    int,
+    float,
+    tuple[str, ...],
+    bool,
+]
+
+
 def _resolve_aawm_route_rollup_redundant_destination(
     *,
     incoming_endpoint: str,
-    sublines: list[
-        tuple[
-            str,
-            str,
-            int,
-            Optional[str],
-            str,
-            Optional[str],
-            int,
-            tuple[str, ...],
-            int,
-            tuple[str, ...],
-            Optional[str],
-        ]
-    ],
+    sublines: list[_RollupSublineFields],
 ) -> Optional[str]:
     default_destination = _resolve_aawm_route_rollup_default_destination(
         incoming_endpoint
@@ -1982,28 +1997,17 @@ def _format_aawm_route_rollup_retry_suffix(
     )
 
 
+def _display_reasoning_level(model_label: str, effort: str) -> str:
+    if effort == "disabled" and _AAWM_ROUTE_ROLLUP_PERSISTENT_EFFORT_MODEL_RE.fullmatch(model_label):
+        return "persistent"
+    return effort
+
+
 def _format_aawm_route_rollup_lines(
     *,
     group_header_label: str,
     incoming_endpoint: str,
-    sublines: list[
-        tuple[
-            str,
-            str,
-            int,
-            Optional[str],
-            str,
-            Optional[str],
-            int,
-            tuple[str, ...],
-            int,
-            tuple[str, ...],
-            Optional[str],
-            int,
-            float,
-            tuple[str, ...],
-        ]
-    ],
+    sublines: list[_RollupSublineFields],
     request_outcome: Optional[str] = None,
     now: Optional[datetime] = None,
     early: bool = False,
@@ -2038,18 +2042,14 @@ def _format_aawm_route_rollup_lines(
         retry_count,
         retry_wait_seconds,
         retry_reasons,
+        daybreak_enabled,
     ) in sublines:
         message_suffix = f" [{message}]" if message else ""
         account_suffix = f" ({account_display})" if account_display else ""
-        # Display-only: grouping keys and history metadata keep ``disabled``.
-        display_effort = (
-            "persistent"
-            if effort == "disabled"
-            and _AAWM_ROUTE_ROLLUP_PERSISTENT_EFFORT_MODEL_RE.fullmatch(model_label)
-            else effort
-        )
+        display_effort = _display_reasoning_level(model_label, effort)
+        daybreak_suffix = " [Daybreak]" if daybreak_enabled else ""
         lines.append(
-            f" - {model_label}{account_suffix}:{display_effort} - Turns: {turns}"
+            f" - {model_label}{account_suffix}:{display_effort}{daybreak_suffix} - Turns: {turns}"
             f"{_format_aawm_route_rollup_retry_suffix(retry_count=retry_count, elapsed_wait_seconds=retry_wait_seconds, reasons=retry_reasons)}"
             f"{message_suffix}"
             f"{_format_aawm_route_rollup_status_tag(status)}"
@@ -2267,14 +2267,8 @@ class _AawmRouteRollupGroup:
     )
     provenance_unknown_origin_event_count: int = 0
     provenance_untracked_origin_events_count: int = 0
-    sublines: dict[
-        tuple[str, str, str, Optional[str]], _AawmRouteRollupSubline
-    ] = field(
-        default_factory=dict
-    )
-    subline_order: list[tuple[str, str, str, Optional[str]]] = field(
-        default_factory=list
-    )
+    sublines: dict[_RollupSublineKey, _AawmRouteRollupSubline] = field(default_factory=dict)
+    subline_order: list[_RollupSublineKey] = field(default_factory=list)
     account_display_by_identity: dict[str, str] = field(default_factory=dict)
     request_terminal_states: dict[str, _AawmRouteRollupRequestTerminalState] = (
         field(default_factory=dict)
@@ -2354,46 +2348,28 @@ class _AawmRouteRollupGroup:
             return max(unresolved, key=lambda state: state.sequence)
         return max(states, key=lambda state: state.sequence)
 
-    def ordered_sublines(
-        self,
-    ) -> list[
-        tuple[
-            str,
-            str,
-            int,
-            Optional[str],
-            str,
-            Optional[str],
-            int,
-            tuple[str, ...],
-            int,
-            tuple[str, ...],
-            Optional[str],
-            int,
-            float,
-            tuple[str, ...],
-        ]
-    ]:
+    def ordered_sublines(self) -> list[_RollupSublineFields]:
         account_display_map = _get_aawm_route_rollup_account_display_map()
         return [
             (
-                subline_key[0],
-                subline_key[1],
+                subline_key.model,
+                subline_key.effort,
                 self.sublines[subline_key].turns,
                 self.sublines[subline_key].status,
-                subline_key[2],
+                subline_key.target,
                 self.sublines[subline_key].message,
                 self.sublines[subline_key].approved_reviews,
                 tuple(self.sublines[subline_key].approved_rationales),
                 self.sublines[subline_key].denied_reviews,
                 tuple(self.sublines[subline_key].denied_rationales),
-                account_display_map.get(subline_key[3])
-                or self.account_display_by_identity.get(subline_key[3])
-                if subline_key[3] is not None
+                account_display_map.get(subline_key.account)
+                or self.account_display_by_identity.get(subline_key.account)
+                if subline_key.account is not None
                 else None,
                 self.sublines[subline_key].retry_logical_count,
                 self.sublines[subline_key].retry_elapsed_wait_seconds,
                 tuple(self.sublines[subline_key].retry_reasons),
+                subline_key.daybreak_enabled,
             )
             for subline_key in self.subline_order
             if subline_key in self.sublines
@@ -2437,6 +2413,7 @@ class AawmRouteRollupAccumulator:
         outgoing_target: str,
         model_label: str,
         effort: str = "none",
+        daybreak_enabled: bool = False,
         turns: int = 1,
         status: Optional[str] = None,
         message: Optional[str] = None,
@@ -2574,11 +2551,12 @@ class AawmRouteRollupAccumulator:
             != account_display
         ):
             group.account_display_by_identity[account_identity] = account_display
-        subline_key = (
+        subline_key = _RollupSublineKey(
             cleaned_model_label,
             cleaned_effort,
             cleaned_outgoing_target,
             account_identity,
+            daybreak_enabled,
         )
         subline = group.sublines.get(subline_key)
         subline_already_existed = subline is not None
@@ -2627,13 +2605,7 @@ class AawmRouteRollupAccumulator:
             # Keep completed Turns unstained. Later Ineligible/Cooling Down
             # inventory must not overwrite a successful sibling on the same
             # model/effort/target key (live Nous contract_incompatible).
-            subline_key = (
-                cleaned_model_label,
-                cleaned_effort,
-                cleaned_outgoing_target,
-                account_identity,
-                normalized_status,
-            )
+            subline_key = subline_key._replace(status=normalized_status)
             subline = group.sublines.get(subline_key)
             subline_already_existed = subline is not None
         elif (
@@ -2648,13 +2620,7 @@ class AawmRouteRollupAccumulator:
             # Live 00:43:38 order: Ineligible first, then completed Turns on
             # the same key. Move the tagged zero-turn aside so success does
             # not emit Turns: N [Ineligible]. Incomplete still recovers.
-            tagged_key = (
-                cleaned_model_label,
-                cleaned_effort,
-                cleaned_outgoing_target,
-                account_identity,
-                subline.status,
-            )
+            tagged_key = subline_key._replace(status=subline.status)
             if tagged_key not in group.sublines:
                 group.sublines[tagged_key] = subline
                 try:
@@ -3301,6 +3267,37 @@ def _resolve_aawm_route_rollup_reasoning_effort(
     if metadata_effort is None:
         metadata_effort = metadata.get("reasoning_effort_config_value")
     return _normalize_aawm_route_log_reasoning_effort(metadata_effort)
+
+
+def _openai_reasoning_log_fields(
+    *,
+    outgoing_target: str,
+    model_label: str,
+    effort: str,
+    turn_metadata: dict[str, str],
+    provider_bound_body: "dict[str, Any] | None",
+) -> dict[str, Any]:
+    """Describe the selected Codex preset separately from the effort sent upstream."""
+    if os.getenv("AAWM_LITELLM_ENVIRONMENT", "").strip() != "litellm-alpha":
+        return {}
+    if outgoing_target not in (
+        "chatgpt.com/backend-api/codex/responses",
+        "api.openai.com/v1/responses",
+    ):
+        return {}
+
+    # Stock Codex resolves Ultra to the model's multi-agent effort before egress.
+    ultra = turn_metadata.get("reasoning_effort") == "ultra" or (
+        effort == "ultra" and _extract_aawm_route_log_provider_bound_reasoning_effort(provider_bound_body)[0]
+    )
+    fields: dict[str, Any] = {
+        "codex_reasoning_level": "pro" if ultra else _display_reasoning_level(model_label, effort),
+    }
+    if isinstance(provider_bound_body, dict):
+        programs = provider_bound_body.get("access_programs")
+        cyber = programs.get("cyber") if isinstance(programs, dict) else None
+        fields["codex_daybreak_enabled"] = cyber in ("daybreak_blue", "daybreak_red")
+    return fields
 
 
 def _get_aawm_route_rollup_model_label(
@@ -4047,6 +4044,10 @@ def build_aawm_route_rollup_context(
         _AAWM_ROUTE_ROLLUP_THREAD_ID_HEADER_KEYS,
         normalizer=_normalize_aawm_route_rollup_identity,
     )
+    effort = _resolve_aawm_route_rollup_reasoning_effort(
+        metadata=metadata,
+        provider_bound_body=provider_bound_body,
+    )
     return {
         "group_header_label": group_header_label,
         "aawm_agent_name_source": agent_name_source,
@@ -4055,8 +4056,12 @@ def build_aawm_route_rollup_context(
         "incoming_endpoint": incoming_endpoint,
         "outgoing_target": outgoing_target,
         "model_label": model_label,
-        "reasoning_effort": _resolve_aawm_route_rollup_reasoning_effort(
-            metadata=metadata,
+        "reasoning_effort": effort,
+        **_openai_reasoning_log_fields(
+            outgoing_target=outgoing_target,
+            model_label=model_label,
+            effort=effort,
+            turn_metadata=codex_turn_metadata,
             provider_bound_body=provider_bound_body,
         ),
         "route_type": log_type,
@@ -4126,6 +4131,9 @@ def attach_aawm_route_rollup_context(
     metadata = _set_aawm_route_rollup_metadata(kwargs)
     if metadata is not None:
         metadata[_AAWM_ROUTE_ROLLUP_CONTEXT_METADATA_KEY] = context
+        for key in ("codex_reasoning_level", "codex_daybreak_enabled"):
+            if key in context:
+                metadata[key] = context[key]
         request_state = getattr(request, "state", None)
         if request_state is not None:
             setattr(request_state, "_aawm_route_rollup_context", context)
@@ -4163,12 +4171,14 @@ def record_aawm_route_rollup(
         observation_scope_enabled = bool(
             _get_aawm_route_rollup_observation_scope()
         )
+        context = observation_context or {}
         lines = accumulator.record(
             group_header_label=group_header_label,
             incoming_endpoint=incoming_endpoint,
             outgoing_target=outgoing_target,
             model_label=model_label,
-            effort=effort,
+            effort="pro" if context.get("codex_reasoning_level") == "pro" else effort,
+            daybreak_enabled=context.get("codex_daybreak_enabled") is True,
             turns=turns,
             status=status,
             message=message,
@@ -4783,6 +4793,8 @@ def _decode_aawm_route_log_codex_turn_metadata(
         return {}
 
     sanitized: dict[str, str] = {}
+    if parsed_value.get("reasoning_effort") == "ultra":
+        sanitized["reasoning_effort"] = "ultra"
     project_path = _clean_aawm_route_log_field(parsed_value.get("project_path"))
     if project_path:
         sanitized["project_path"] = project_path

@@ -3762,6 +3762,106 @@ class TestAawmRouteRollup:
             " - gpt-5.5:high - Turns: 2",
         ]
 
+    def test_alpha_openai_pro_and_daybreak_rollups_and_history(self, monkeypatch):
+        from litellm.integrations.aawm_agent_identity import _build_session_history_record
+
+        monkeypatch.setenv("AAWM_LITELLM_ENVIRONMENT", "litellm-alpha")
+        monkeypatch.setenv("AAWM_ROUTE_ROLLUP_INTERVAL_SECONDS", "60")
+        clear_aawm_route_rollups()
+        try:
+            for selected, cyber, level, daybreak in (
+                ("xhigh", "standard", "xhigh", False),
+                ("ultra", None, "pro", False),
+                ("ultra", "daybreak_blue", "pro", True),
+                ("ultra", "daybreak_red", "pro", True),
+                ("xhigh", "daybreak_blue", "xhigh", True),
+            ):
+                turn = json.dumps({"reasoning_effort": selected})
+                body = {"model": "gpt-6.1-sol", "reasoning": {"effort": "xhigh"}}
+                headers = {"user-agent": "codex-cli/0.179.0"}
+                if cyber:
+                    body["access_programs"] = {"cyber": cyber}
+                    body["client_metadata"] = {"x-codex-turn-metadata": turn}
+                else:
+                    headers["x-codex-turn-metadata"] = turn
+                kwargs = {
+                    "model": body["model"],
+                    "custom_llm_provider": "openai",
+                    "call_type": "pass_through_endpoint",
+                    "litellm_call_id": f"call-{selected}-{cyber}",
+                    "litellm_params": {
+                        "metadata": {"session_id": "session-pro", "codex_reasoning_effort": "xhigh"}
+                    },
+                }
+                emit_aawm_route_access_log(
+                    request=_build_aawm_route_log_request(
+                        url="http://localhost/openai_passthrough/responses",
+                        headers=headers,
+                    ),
+                    target="https://chatgpt.com/backend-api/codex/responses",
+                    request_body=body,
+                    provider_bound_body=body,
+                    kwargs=kwargs,
+                    completed=True,
+                )
+                record = _build_session_history_record(
+                    kwargs=kwargs,
+                    result={"id": "resp-pro", "usage": {"input_tokens": 5, "output_tokens": 2}},
+                    start_time="2026-12-22T15:00:00Z",
+                    end_time="2026-12-22T15:00:01Z",
+                )
+                assert record is not None
+                metadata = record["metadata"]
+                assert metadata["codex_reasoning_level"] == level
+                assert metadata["codex_daybreak_enabled"] is daybreak
+                assert metadata["codex_reasoning_effort"] == "xhigh"
+            assert flush_aawm_route_rollups(force=True)[1:] == [
+                " - gpt-6.1-sol:xhigh - Turns: 1",
+                " - gpt-6.1-sol:pro - Turns: 1",
+                " - gpt-6.1-sol:pro [Daybreak] - Turns: 2",
+                " - gpt-6.1-sol:xhigh [Daybreak] - Turns: 1",
+            ]
+        finally:
+            clear_aawm_route_rollups()
+
+    @pytest.mark.parametrize(
+        ("environment", "target", "effort", "expected"),
+        [
+            ("litellm-alpha", "https://api.openai.com/v1/responses", "xhigh", "pro [Daybreak]"),
+            ("litellm-dev", "https://chatgpt.com/backend-api/codex/responses", "xhigh", "xhigh"),
+            ("litellm-alpha", "https://example.org/v1/responses", "ultra", "ultra"),
+        ],
+    )
+    def test_pro_and_daybreak_failure_labels_follow_openai_egress_on_alpha(
+        self, monkeypatch, environment, target, effort, expected
+    ):
+        monkeypatch.setenv("AAWM_LITELLM_ENVIRONMENT", environment)
+        monkeypatch.setenv("AAWM_ROUTE_ROLLUP_INTERVAL_SECONDS", "60")
+        clear_aawm_route_rollups()
+        try:
+            kwargs = {"litellm_params": {"metadata": {}}}
+            emit_aawm_route_access_log(
+                request=_build_aawm_route_log_request(
+                    url="http://localhost/openai_passthrough/responses",
+                    headers={
+                        "user-agent": "codex-cli/0.179.0",
+                        "x-codex-turn-metadata": '{"reasoning_effort":"ultra"}',
+                    },
+                ),
+                target=target,
+                request_body={"model": "gpt-6.1-sol"},
+                provider_bound_body={
+                    "reasoning": {"effort": effort},
+                    "access_programs": {"cyber": "daybreak_blue"},
+                },
+                kwargs=kwargs,
+            )
+            aawm_route_logging.record_aawm_route_rollup_failure(kwargs, message="stream interrupted")
+            lines = flush_aawm_route_rollups(force=True)
+            assert any(f"gpt-6.1-sol:{expected} - Turns: 0" in line for line in lines)
+        finally:
+            clear_aawm_route_rollups()
+
     def test_route_rollup_astra_disabled_effort_renders_persistent(self):
         from datetime import datetime
 
