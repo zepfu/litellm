@@ -826,6 +826,111 @@ def _parse_langfuse_timestamp(value: str | None) -> dt.datetime | None:
         return None
 
 
+def _langfuse_value(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            pass
+    return value
+
+
+def _v4_evidence(row: dict[str, Any], *, trace: bool) -> dict[str, Any]:
+    # The direct OTLP worker flattens nested metadata. The standalone harness
+    # cannot import the LiteLLM checkout or assume it is installed.
+    values = row.get("metadata") or {}
+    if "aawm_original_trace_id" in values:
+        attrs = {
+            k: v if k.endswith("_id") else _langfuse_value(v)
+            for k, v in values.items() if "." not in k
+        }
+        for key, value in values.items():
+            if "." not in key:
+                continue
+            *parents, leaf = key.split(".")
+            target = attrs
+            for part in parents:
+                if not isinstance(target.setdefault(part, {}), dict):
+                    attrs[key] = _langfuse_value(value)
+                    break
+                target = target[part]
+            else:
+                target[leaf] = _langfuse_value(value)
+        row["metadata"] = attrs
+    if trace:
+        row.update(id=row["traceId"], timestamp=row["startTime"], name=row.get("traceName") or row["name"])
+    else:
+        for field in ("input", "output"):
+            if field in row:
+                row[field] = _langfuse_value(row[field])
+        row["model"] = row.get("model") or row.get("providedModelName")
+    return row
+
+
+def _langfuse_rows(
+    query_url: str,
+    public_key: str,
+    secret_key: str,
+    params: dict[str, str],
+    *,
+    deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    """Read trace summaries, generations or diagnostic spans for both harnesses."""
+    base = query_url.rstrip("/") + "/api/public/"
+    kind = params.get("type")
+    if os.getenv("LANGFUSE_V4_READS", "").lower() not in {"true", "1"}:
+        if kind == "GENERATION":
+            url = base + "traces/" + urllib.parse.quote(params["traceId"], safe="")
+            return _http_get_json(url, public_key, secret_key, deadline=deadline).get("observations", [])
+        path = "observations" if kind else "traces"
+        url = base + path + "?" + urllib.parse.urlencode(params)
+        return _http_get_json(url, public_key, secret_key, deadline=deadline).get("data", [])
+
+    limit = int(params["limit"])
+    query = {k: params[k] for k in ("sessionId", "userId", "traceId", "type") if k in params}
+    query["fields"] = "core,basic,trace_context,metadata"
+    if kind is None:
+        query.update(isRootObservation="true", fromStartTime=params["fromTimestamp"])
+        # On Langfuse 4.10 a filter replaces the simple parameters. Include
+        # every bound so a named lookup only reads this user's recent roots.
+        if params.get("name"):
+            filters = [
+                {"column": "isRootObservation", "type": "boolean", "operator": "=", "value": True},
+                {"column": "startTime", "type": "datetime", "operator": ">=", "value": params["fromTimestamp"]},
+                {"column": "traceName", "type": "string", "operator": "=", "value": params["name"]},
+            ]
+            if params.get("userId"):
+                filters.append({"column": "userId", "type": "string", "operator": "=", "value": params["userId"]})
+            query["filter"] = json.dumps(filters)
+    elif kind == "GENERATION":
+        query["fields"] += ",time,io,model,usage"
+    query["limit"] = str(min(limit, 100))
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    while len(results) < limit:
+        url = base + "v2/observations?" + urllib.parse.urlencode(query)
+        page = _http_get_json(url, public_key, secret_key, deadline=deadline)
+        for row in page["data"]:
+            if any(row.get(key) != params[key] for key in ("sessionId", "userId", "traceId", "type") if key in params):
+                raise ValueError("Langfuse returned an observation outside the requested scope")
+            if kind is None:
+                if row.get("parentObservationId") or row["traceId"] in seen:
+                    continue
+                if params.get("name") and (row.get("traceName") or row["name"]) != params["name"]:
+                    continue
+                seen.add(row["traceId"])
+            results.append(_v4_evidence(row, trace=kind is None))
+            if len(results) == limit:
+                return results
+        cursor = page["meta"].get("cursor")
+        if not cursor:
+            break
+        if cursor == query.get("cursor"):
+            raise ValueError("Langfuse repeated the observation cursor")
+        query["cursor"] = cursor
+    return results
+
+
 def _recent_langfuse_traces(
     *,
     query_url: str,
@@ -846,9 +951,7 @@ def _recent_langfuse_traces(
         params["name"] = name
     if user_id:
         params["userId"] = user_id
-    url = f"{query_url.rstrip('/')}/api/public/traces?{urllib.parse.urlencode(params)}"
-    payload = _http_get_json(url, public_key, secret_key)
-    traces = payload.get("data", [])
+    traces = _langfuse_rows(query_url, public_key, secret_key, params)
     recent: list[dict[str, Any]] = []
     floor = start_time - dt.timedelta(seconds=5)
     for trace in traces:
@@ -882,14 +985,7 @@ def _recent_langfuse_all_traces(
         params["userId"] = user_id
     if session_id:
         params["sessionId"] = session_id
-    url = f"{query_url.rstrip('/')}/api/public/traces?{urllib.parse.urlencode(params)}"
-    payload = _http_get_json(
-        url,
-        public_key,
-        secret_key,
-        deadline=deadline,
-    )
-    traces = payload.get("data", [])
+    traces = _langfuse_rows(query_url, public_key, secret_key, params, deadline=deadline)
     recent: list[dict[str, Any]] = []
     floor = start_time - dt.timedelta(seconds=5)
     for trace in traces:
@@ -958,14 +1054,13 @@ def _recent_langfuse_generation_observations_for_trace_ids(
     observations: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for trace_id in trace_ids:
-        url = f"{query_url.rstrip('/')}/api/public/traces/{urllib.parse.quote(trace_id, safe='')}"
-        payload = _http_get_json(
-            url,
+        trace_observations = _langfuse_rows(
+            query_url,
             public_key,
             secret_key,
+            {"traceId": trace_id, "type": "GENERATION", "limit": str(limit_per_trace)},
             deadline=deadline,
         )
-        trace_observations = payload.get("observations", [])
         if not isinstance(trace_observations, list):
             continue
         generation_observations = [
@@ -1019,9 +1114,7 @@ def _recent_langfuse_span_observations_for_trace_ids(
             "orderBy": "startTime.desc",
             "fields": "core",
         }
-        url = f"{query_url.rstrip('/')}/api/public/observations?{urllib.parse.urlencode(params)}"
-        payload = _http_get_json(url, public_key, secret_key)
-        for observation in payload.get("data", []):
+        for observation in _langfuse_rows(query_url, public_key, secret_key, params):
             observation_id = observation.get("id")
             if isinstance(observation_id, str) and observation_id in seen_ids:
                 continue
@@ -2093,15 +2186,8 @@ def _recent_langfuse_required_name_traces(
         }
         if user_id:
             params["userId"] = user_id
-        url = f"{query_url.rstrip('/')}/api/public/traces?{urllib.parse.urlencode(params)}"
         try:
-            payload = _http_get_json(
-                url,
-                public_key,
-                secret_key,
-                deadline=deadline,
-            )
-            traces = payload.get("data", [])
+            traces = _langfuse_rows(query_url, public_key, secret_key, params, deadline=deadline)
         except (urllib.error.HTTPError, urllib.error.URLError, http.client.RemoteDisconnected):
             traces = _recent_langfuse_all_traces(
                 query_url=query_url,

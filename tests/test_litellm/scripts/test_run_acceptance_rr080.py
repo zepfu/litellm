@@ -1395,3 +1395,49 @@ def test_main_artifact_uses_resolved_profile_and_omits_credentials(
     assert artifact["results"]["codex"]["stdout"] == "codex routed"
     assert "pk-container-secret" not in serialized
     assert "sk-container-secret" not in serialized
+
+
+def test_v4_harness_follows_trace_cursors_and_preserves_generation_evidence(ra, monkeypatch):
+    monkeypatch.setenv("LANGFUSE_V4_READS", "true")
+    start = ra.dt.datetime.fromisoformat("2026-12-23T17:00:00+00:00")
+    context = {"query_url": "https://example.test", "public_key": "p", "secret_key": "s", "start_time": start}
+    root = {
+        "type": "GENERATION",
+        "traceName": "probe",
+        "sessionId": "run",
+        "userId": "owner",
+        "startTime": start.isoformat(),
+    }
+    generation = dict(
+        root,
+        id="g2",
+        traceId="t2",
+        input='{"messages":[]}',
+        output='"ok"',
+        providedModelName="example",
+        usageDetails={"total": 21},
+        totalCost=0.25,
+        metadata={"aawm_original_trace_id": "t2", "request.body.stream": "true"},
+    )
+
+    def read(url, *args, **kwargs):
+        parsed = ra.urllib.parse.urlsplit(url)
+        assert parsed.path == "/api/public/v2/observations"
+        query = ra.urllib.parse.parse_qs(parsed.query)
+        if "traceId" in query:
+            assert query["traceId"] == ["t2"] and query["type"] == ["GENERATION"]
+            return {"data": [generation], "meta": {}}
+        assert query["sessionId"] == ["run"] and query["userId"] == ["owner"]
+        if "cursor" not in query:
+            return {"data": [dict(root, id="g1", traceId="t1")], "meta": {"cursor": "next"}}
+        assert query["cursor"] == ["next"]
+        return {"data": [dict(root, id="g2", traceId="t2")], "meta": {}}
+
+    monkeypatch.setattr(ra, "_http_get_json", read)
+    traces = ra._recent_langfuse_all_traces(**context, session_id="run", user_id="owner")
+    assert [(row["id"], row["name"]) for row in traces] == [("t1", "probe"), ("t2", "probe")]
+    (obs,) = ra._recent_langfuse_generation_observations_for_trace_ids(**context, trace_ids=["t2"])
+    assert obs["id"] == "g2" and obs["model"] == "example"
+    assert obs["input"] == {"messages": []} and obs["output"] == "ok"
+    assert obs["usageDetails"]["total"] == 21 and obs["totalCost"] == 0.25
+    assert obs["metadata"]["request"]["body"]["stream"] is True

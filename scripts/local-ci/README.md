@@ -48,6 +48,11 @@ lifecycle or provider CLI work. The default checked-in `:4000` URL selects
 
 Optional harness environment:
 
+- `LANGFUSE_V4_READS=true` selects the v2 observations API for trace,
+  generation and span evidence in this harness and the Anthropic adapter
+  harness. Set it on Thoth before retiring classic reads. Unset it to use
+  classic endpoints during rollback. Both modes use the selected target's
+  project credentials.
 - `LANGFUSE_QUERY_URL`
 - `LITELLM_BASE_URL`
 - `ACCEPTANCE_TARGET`
