@@ -489,6 +489,7 @@ def test_observation_insert_param_order_matches_temp_table_columns() -> None:
     cur = MagicMock()
     item = mod.ObservationIdentity(
         observation_id="obs-1",
+        call_id="original-call",
         trace_id="tr-1",
         litellm_environment="dev",
         litellm_version="1.0",
@@ -505,8 +506,7 @@ def test_observation_insert_param_order_matches_temp_table_columns() -> None:
     assert cur.executemany.call_count == 1
     sql, rows = cur.executemany.call_args.args
     assert "tmp_session_history_runtime_identity_obs" in sql
-    # 11 placeholders for 11 columns
-    assert sql.count("%s") == 11
+    assert sql.count("%s") == len(rows[0])
     assert rows == [
         (
             "obs-1",
@@ -520,6 +520,7 @@ def test_observation_insert_param_order_matches_temp_table_columns() -> None:
             "ua",
             "dev",
             "127.0.0.1:4001",
+            "original-call",
         )
     ]
 

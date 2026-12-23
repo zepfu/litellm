@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.error import HTTPError
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 import psycopg
@@ -56,6 +57,7 @@ from litellm.integrations.aawm_agent_quality_rules import (  # noqa: E402
     AgentQualityCommand,
     score_agent_quality_context,
 )
+from litellm.integrations.langfuse import aawm_v4 as v4
 
 
 def _load_repo_dotenv() -> None:
@@ -1071,6 +1073,104 @@ def _body_from_langfuse_blob_payload(blob_payload: Any) -> Optional[Dict[str, An
     return None
 
 
+def _matched_generation(candidate: SessionCandidate, rows: list[dict]) -> dict | None:
+    matches = []
+    for row in rows:
+        attrs = row["metadata"]
+        if candidate.trace_id:
+            if candidate.trace_id not in {row["trace_id"], v4.original_trace(row["trace_id"], attrs)}:
+                continue
+        elif not candidate.session_id or candidate.session_id != row["session_id"]:
+            continue
+        call = attrs.get("litellm_call_id")
+        if call and candidate.litellm_call_id:
+            if call == candidate.litellm_call_id:
+                matches.append(row)
+        elif candidate.source_observation_id and candidate.source_observation_id in {
+            row["id"],
+            v4.original_span(row["trace_id"], row["id"], attrs),
+        }:
+            matches.append(row)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _v4_score_payloads(
+    args: argparse.Namespace,
+    client: ClickHouseClient,
+    candidates: Sequence[SessionCandidate],
+) -> dict[str, ObservationPayload]:
+    """Read only candidate generations. A continued trace can have many different calls."""
+    result: dict[str, ObservationPayload] = {}
+    store = None
+    bucket = os.getenv("LANGFUSE_S3_EVENT_UPLOAD_BUCKET") or "langfuse"
+    for offset in range(0, len(candidates), 50):
+        group = candidates[offset : offset + 50]
+        traces = sorted({key for c in group if c.trace_id for key in (c.trace_id, v4.otlp_trace_id(c.trace_id))})
+        calls = sorted({key for c in group for key in (c.litellm_call_id, c.source_observation_id) if key})
+        if not calls:
+            continue
+        values = _quote_clickhouse_string_array(calls)
+        scope = []
+        if traces:
+            scope.append(f"o.trace_id IN {_quote_clickhouse_string_array(traces)}")
+        # Failure checkpoints sometimes have a call and session but no trace.
+        sessions = sorted({c.session_id for c in group if not c.trace_id and c.session_id})
+        if sessions:
+            scope.append(f"o.session_id IN {_quote_clickhouse_string_array(sessions)}")
+        if not scope:
+            continue
+        rows = client.request_rows(f"""
+            SELECT o.id, o.trace_id, o.session_id, o.start_time, o.end_time, o.name, o.metadata,
+                   o.input, o.output, o.provided_model_name, o.environment, o.blob_storage_file_path
+            FROM {v4.observations_sql()} AS o
+            WHERE o.type = 'GENERATION' AND o.is_deleted = 0 AND ({" OR ".join(scope)})
+              AND (o.metadata['litellm_call_id'] IN {values} OR o.id IN {values}
+                   OR o.metadata['aawm_original_generation_id'] IN {values})
+            ORDER BY o.start_time DESC{v4.newest()}
+            FORMAT JSONEachRow
+        """)
+        cached_path = None
+        raw = None
+        for candidate in group:
+            row = _matched_generation(candidate, rows)
+            if row is None:
+                continue
+            span, trace = row["id"], row["trace_id"]
+            body = {
+                "id": span,
+                "traceId": trace,
+                "startTime": row["start_time"],
+                "endTime": row["end_time"],
+                "name": row["name"],
+                "metadata": v4.metadata(row["metadata"]),
+                "input": row["input"],
+                "output": row["output"],
+                "model": row["provided_model_name"],
+                "environment": row["environment"],
+            }
+            source = "clickhouse" if args.source_mode == "clickhouse" else "clickhouse_fallback"
+            locator = span
+            path = row.get("blob_storage_file_path")
+            if args.source_mode != "clickhouse" and path:
+                try:
+                    if store is None:
+                        store = _resolve_minio_client(args)
+                    if path != cached_path:
+                        raw = store.read_event_blob(bucket, path)
+                        cached_path = path
+                    bodies = list(v4.matching_generations(raw, trace, span))
+                    if len(bodies) == 1:
+                        body = bodies[0]
+                        source, locator = "minio", path
+                except Exception:
+                    if args.source_mode == "minio":
+                        raise
+            if args.source_mode == "minio" and source != "minio":
+                raise RuntimeError("No unique Garage generation for the requested score subject")
+            result[f"row:{candidate.row_id}"] = ObservationPayload(span, trace, body, source, locator)
+    return result
+
+
 def _resolve_observation_payloads(  # noqa: PLR0915
     args: argparse.Namespace,
     candidates: Sequence[SessionCandidate],
@@ -1078,6 +1178,8 @@ def _resolve_observation_payloads(  # noqa: PLR0915
     if not candidates:
         return {}
     clickhouse_client = _resolve_clickhouse_client(args)
+    if v4.enabled():
+        return _v4_score_payloads(args, clickhouse_client, candidates)
     if args.source_mode == "clickhouse":
         return _fetch_clickhouse_observations(clickhouse_client, candidates)
 
@@ -2901,6 +3003,8 @@ def _payload_for_candidate(
     payloads: Dict[str, ObservationPayload],
     candidate: SessionCandidate,
 ) -> Optional[ObservationPayload]:
+    if v4.enabled() and candidate.row_id >= 0:
+        return payloads.get(f"row:{candidate.row_id}")
     for key in (
         candidate.source_observation_id,
         candidate.litellm_call_id,
@@ -3438,7 +3542,7 @@ def score_candidate(  # noqa: PLR0915
     )
     return TraceScoreEvidence(
         row_id=candidate.row_id,
-        trace_id=candidate.trace_id,
+        trace_id=payload.trace_id if v4.enabled() and payload is not None else candidate.trace_id,
         session_id=candidate.session_id,
         observation_id=(
             payload.observation_id if payload is not None else candidate.source_observation_id
@@ -3785,12 +3889,93 @@ class LangfuseScoreClient:
         try:
             with urlopen(request, timeout=self.timeout_seconds) as response:
                 payload = response.read().decode("utf-8")
+                data = json.loads(payload) if payload.strip() else {}
+                if (
+                    response.status == 207
+                    or not isinstance(data, dict)
+                    or data.get("errors")
+                    or data.get("error")
+                    or data.get("id") != score.payload()["id"]
+                ):
+                    raise RuntimeError("Langfuse did not confirm the requested score ID")
+                return data
         except HTTPError as exc:
-            error_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"Langfuse score write failed with HTTP {exc.code}: {error_body}"
-            ) from exc
-        return json.loads(payload) if payload.strip() else {}
+            raise RuntimeError(f"Langfuse score write failed with HTTP {exc.code}") from exc
+
+    def _read_page(self, path: str, params: dict) -> dict:
+        request = Request(
+            url=f"{self.host}/api/public/{path}?{urlencode(params)}",
+            headers={"Authorization": self._auth_header},
+        )
+        with urlopen(request, timeout=self.timeout_seconds) as response:
+            return json.load(response)
+
+    def check_subjects(self, scores: Sequence[LangfuseScore]) -> None:
+        """Confirm the API project owns each physical subject before writing."""
+        expected = {(item.trace_id, item.observation_id) for item in scores}
+        ids = sorted({trace for trace, _ in expected if trace})
+        for start in range(0, len(ids), 50):
+            condition = {
+                "column": "traceId",
+                "type": "stringOptions",
+                "operator": "any of",
+                "value": ids[start : start + 50],
+            }
+            params = {"fields": "core", "filter": json.dumps([condition]), "limit": 500}
+            seen = set()
+            while True:
+                page = self._read_page("v2/observations", params)
+                for row in page["data"]:
+                    if row["projectId"] != v4.project_id():
+                        raise RuntimeError("Langfuse score project mismatch")
+                    expected.discard((row["traceId"], row["id"]))
+                    expected.discard((row["traceId"], None))
+                cursor = page["meta"].get("cursor")
+                if not cursor:
+                    break
+                if cursor in seen:
+                    raise RuntimeError("Langfuse repeated the subject cursor")
+                seen.add(cursor)
+                params["cursor"] = cursor
+        if expected:
+            raise RuntimeError("Unverified Langfuse score targets. Check processing lag, project and original IDs")
+
+    def verify_scores(self, scores: Sequence[LangfuseScore]) -> None:
+        """A POST receipt confirms enqueue only. Check every stored subject and value."""
+        expected = {score.payload()["id"]: score for score in scores}
+        for delay in (1, 2, 4, 8, 15):
+            if not expected:
+                return
+            time.sleep(delay)
+            ids = list(expected)
+            for start in range(0, len(ids), 50):
+                params = {"fields": "core,subject,details", "id": ",".join(ids[start : start + 50]), "limit": 100}
+                seen = set()
+                while True:
+                    page = self._read_page("v3/scores", params)
+                    for row in page["data"]:
+                        item = expected.get(row["id"])
+                        if item is None:
+                            continue
+                        if item.trace_id and item.observation_id:
+                            target = {"kind": "observation", "id": item.observation_id, "traceId": item.trace_id}
+                        elif item.trace_id:
+                            target = {"kind": "trace", "id": item.trace_id}
+                        else:
+                            target = {"kind": "session", "id": item.session_id}
+                        if row["projectId"] != v4.project_id() or row["subject"] != target or row["name"] != item.name:
+                            raise RuntimeError("Langfuse score subject mismatch")
+                        if row["dataType"] == item.data_type and row["value"] == item.value:
+                            del expected[row["id"]]
+                    cursor = page["meta"].get("cursor")
+                    if not cursor:
+                        break
+                    if cursor in seen:
+                        raise RuntimeError("Langfuse repeated the score cursor")
+                    seen.add(cursor)
+                    params["cursor"] = cursor
+        if expected:
+            raise RuntimeError(f"{len(expected)} Langfuse scores unconfirmed after processing delay")
 
 
 # Score columns are owned by session_history schema management in
@@ -4727,9 +4912,18 @@ def _run(args: argparse.Namespace) -> Dict[str, Any]:
     score_results: List[Dict[str, Any]] = []
     if args.apply and evidences:
         score_client = _resolve_langfuse_score_client(args)
+        pending = []
         for evidence in evidences:
-            for score in build_langfuse_scores(evidence):
-                score_results.append(score_client.create_score(score))
+            items = build_langfuse_scores(evidence)
+            if v4.enabled() and items and evidence.source == "missing":
+                raise RuntimeError("No verified Langfuse score target. Check processing lag and original IDs. ")
+            pending.extend(items)
+        if v4.enabled():
+            score_client.check_subjects(pending)
+        for score in pending:
+            score_results.append(score_client.create_score(score))
+        if v4.enabled():
+            score_client.verify_scores(pending)
 
     session_history_update_count = 0
     if args.update_session_history_scores and evidences:

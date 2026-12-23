@@ -2980,6 +2980,42 @@ failure callback list in the target configuration. Verify a new classic
 generation and keep OTLP history readable. Restore dual writes on both
 Langfuse services before reverting an exporter after cutover.
 
+### Recovery, trace tags and scores
+
+Set `LANGFUSE_V4_READS=true` in the recovery process and set
+`LANGFUSE_PROJECT_ID` to the project that owns its API keys (Thoth defaults
+to `aawm-thoth`). Use preview during dual writes. Unset the read switch for
+classic or archived PostgreSQL history while the classic routes are available.
+The switch is independent of the live proxy exporter.
+
+- `backfill_session_history.py --source-mode langfuse` uses v2 observation
+  cursors. Keep the same filters on resume. A 404 means that the endpoint
+  is unavailable. An empty result can mean ingestion lag. Check the queues
+  and repeat the same bounded lookup before classifying a trace as missing.
+- ClickHouse recovery, runtime identity, rate limits and quality scoring use
+  project-scoped generations in `default.events_full`. Garage recovery uses
+  the path in `default.events_core` and matches both trace and span within
+  the upload. Set `LANGFUSE_S3_EVENT_UPLOAD_BUCKET` if it differs from
+  `langfuse`. A serialized xAI OAuth header cannot prove a request-bound
+  managed account and does not produce an attributed quota.
+- With `--apply --patch-langfuse-tags`, including `--tags-only`, Langfuse
+  4.10 receives a zero-duration child event named `aawm.trace.tags` at the
+  generation start. Its tags include the existing set. This preserves every
+  original span and its I/O, session and cost. One additional event is visible
+  per distinct addition. Langfuse uses the latest nonempty tags for the trace.
+  Stop concurrent edits to that trace during repair. The script verifies the
+  stored child, parent, session and tags. Repeating a confirmed addition
+  does nothing. Check an unconfirmed result before rerunning.
+  While dual writes are active, run the repair with classic reads first to
+  carry over tags that exist only in the classic store. It uses the same OTLP
+  writer whenever preview is available. Only a classic server with preview
+  unavailable uses the old SDK. The script verifies that update as well.
+- `score_agent_trace_quality.py --apply` resolves each call independently
+  and checks stored v3 score subjects and values after posting. Resolve
+  ambiguous or missing generations before scoring. A local transcript's
+  synthetic ID alone cannot establish a Langfuse subject. Local analysis
+  remains available without `--apply`.
+
 ## Langfuse Event Size Fitting
 
 Before enqueueing a Langfuse generation, LiteLLM estimates the serialized event
@@ -3117,7 +3153,7 @@ session-history ingestion or by older Langfuse rows that still carried the
 inline `aawm_tool_definition_snapshot` value.
 
 `scripts/backfill_session_history.py` in `--source-mode langfuse_clickhouse` reads
-Langfuse ClickHouse `observations` in batches. By default it does **not** select
+classic `observations` or v4 `default.events_full` in batches. By default it omits
 `o.input` or `o.output` (the query uses `NULL AS observation_input` /
 `observation_output`) to avoid scanning large payload blobs across broad time
 windows. Reconstruction still uses trace fields, observation metadata, usage/cost
@@ -3145,7 +3181,8 @@ Operator controls shared by historical backfill source modes (`spendlogs`,
 - JSON results include a `resume_cursor` object when the run advanced a source
   cursor. Pass it back with `--resume-cursor '<json>'` after an interruption
   instead of restarting from page 1 / skip 0 / empty keyset. Supported keys:
-  `skip` (spendlogs), `page` / `trace_page` (langfuse API; trace-core prefetch
+  `skip` (spendlogs), `observation_cursor` (v4 API), `page` / `trace_page`
+  (classic Langfuse API, where trace-core prefetch
   only runs when `--session-id` is set without `--trace-id`), and
   `cursor_start_time` + `cursor_id` (`langfuse_db` / `langfuse_clickhouse`).
 - ClickHouse SQL uses HTTP `{name:Type}` parameters (`param_*` query string)

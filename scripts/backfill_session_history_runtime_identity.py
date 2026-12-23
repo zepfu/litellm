@@ -96,6 +96,7 @@ def _load_repo_dotenv() -> None:
 
 _load_repo_dotenv()
 
+from litellm.integrations.langfuse import aawm_v4 as v4
 from litellm.integrations.aawm_agent_identity import (  # noqa: E402
     _build_session_runtime_identity,
 )
@@ -125,6 +126,7 @@ class ObservationIdentity:
     client_user_agent: Optional[str]
     port_environment: Optional[str]
     port_host: Optional[str]
+    call_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -453,17 +455,23 @@ def _build_observation_identity_page_query(
         predicates.append(f"o.id > {_sql_string_literal(cursor_id)}")
 
     where_sql = " AND ".join(predicates)
+    join = "LEFT JOIN traces AS t ON t.id = o.trace_id AND t.is_deleted = 0"
+    environment = "t.environment"
+    if v4.enabled():
+        join = ""
+        environment = "o.environment"
+        where_sql = where_sql.replace("t.environment", environment)
     return f"""
 SELECT
   o.id AS observation_id,
   o.trace_id AS trace_id,
   o.metadata AS observation_metadata,
   o.metadata['requester_metadata'] AS requester_metadata,
-  t.environment AS trace_environment
-FROM observations AS o
-LEFT JOIN traces AS t ON t.id = o.trace_id AND t.is_deleted = 0
+  {environment} AS trace_environment
+FROM {v4.observations_sql()} AS o
+{join}
 WHERE {where_sql}
-ORDER BY o.id ASC
+ORDER BY o.id ASC{v4.newest()}
 LIMIT {int(limit)}
 FORMAT JSONEachRow
 """
@@ -484,6 +492,8 @@ def _observation_identity_from_row(
         for key, value in (row.get("observation_metadata") or {}).items()
     }
     trace_environment = _clean(row.get("trace_environment"))
+    if v4.enabled():
+        metadata = v4.metadata(row.get("observation_metadata") or {})
     if trace_environment and not metadata.get("source_trace_environment"):
         metadata["source_trace_environment"] = trace_environment
 
@@ -493,7 +503,7 @@ def _observation_identity_from_row(
         allow_runtime=False,
     )
     port_environment, port_host = _port_environment_from_requester_metadata(
-        row.get("requester_metadata")
+        row.get("requester_metadata") or metadata.get("requester_metadata")
     )
 
     litellm_environment = _clean(identity.get("litellm_environment"))
@@ -505,13 +515,12 @@ def _observation_identity_from_row(
 
     item = ObservationIdentity(
         observation_id=observation_id,
-        trace_id=_clean(row.get("trace_id")),
+        call_id=_clean(metadata.get("litellm_call_id")) if v4.enabled() else None,
+        trace_id=_clean(v4.original_trace(row.get("trace_id"), metadata) if v4.enabled() else row.get("trace_id")),
         litellm_environment=litellm_environment,
         litellm_version=_clean(identity.get("litellm_version")),
         litellm_fork_version=_clean(identity.get("litellm_fork_version")),
-        litellm_wheel_versions=_coerce_json_object(
-            identity.get("litellm_wheel_versions")
-        ),
+        litellm_wheel_versions=_coerce_json_object(identity.get("litellm_wheel_versions")),
         client_name=_clean(identity.get("client_name")),
         client_version=_clean(identity.get("client_version")),
         client_user_agent=_clean(identity.get("client_user_agent")),
@@ -664,7 +673,8 @@ CREATE TEMPORARY TABLE tmp_session_history_runtime_identity_obs (
     client_version text,
     client_user_agent text,
     port_environment text,
-    port_host text
+    port_host text,
+    call_id text
 ) ON COMMIT DROP
 """
     )
@@ -695,7 +705,7 @@ def _insert_observation_identity_rows(
         return
     obs_sql = """
 INSERT INTO tmp_session_history_runtime_identity_obs VALUES
-(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
     for batch in _iter_batches(observations, insert_batch_size):
         cur.executemany(
@@ -713,6 +723,7 @@ INSERT INTO tmp_session_history_runtime_identity_obs VALUES
                     item.client_user_agent,
                     item.port_environment,
                     item.port_host,
+                    item.call_id,
                 )
                 for item in batch
             ],
@@ -943,8 +954,11 @@ WITH matched AS (
   FROM public.session_history sh
   LEFT JOIN tmp_session_history_runtime_identity_obs src
     ON src.observation_id = sh.metadata->>'source_observation_id'
-  LEFT JOIN tmp_session_history_runtime_identity_obs callsrc
-    ON callsrc.observation_id = sh.litellm_call_id
+  LEFT JOIN (
+    SELECT *, count(*) OVER (PARTITION BY coalesce(call_id, observation_id)) AS matches
+    FROM tmp_session_history_runtime_identity_obs
+  ) callsrc ON coalesce(callsrc.call_id, callsrc.observation_id) = sh.litellm_call_id
+         AND callsrc.matches = 1
   LEFT JOIN tmp_session_history_runtime_identity_trace tracesrc
     ON tracesrc.trace_id = sh.trace_id
   WHERE src.observation_id IS NOT NULL

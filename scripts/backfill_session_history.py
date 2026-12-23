@@ -23,7 +23,7 @@ from http.client import RemoteDisconnected
 from pathlib import Path
 import time
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -64,6 +64,7 @@ _load_repo_dotenv()
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 from litellm.caching import DualCache
+from litellm.integrations.langfuse import aawm_v4 as v4
 from litellm.integrations.aawm_agent_identity import (
     _build_aawm_dsn,
     _build_session_history_record_from_langfuse_trace_observation,
@@ -150,9 +151,11 @@ class ClickHouseQuery(str):
 
 
 def _clickhouse_param_datetime64_value(value: datetime) -> str:
-    """ClickHouse HTTP param value for DateTime64(3) comparisons."""
+    """Match the precision of the selected observation table."""
     if value.tzinfo is not None:
         value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    if v4.enabled():
+        return value.strftime("%Y-%m-%d %H:%M:%S.%f")
     # ClickHouse HTTP query params accept ISO-like datetime strings.
     return value.strftime("%Y-%m-%d %H:%M:%S.") + f"{int(value.microsecond / 1000):03d}"
 
@@ -172,6 +175,8 @@ def _parse_resume_cursor(raw: Optional[str]) -> Dict[str, Any]:
         raise ValueError("--resume-cursor must be a JSON object")
 
     cursor: Dict[str, Any] = {}
+    if payload.get("observation_cursor"):
+        cursor["observation_cursor"] = str(payload["observation_cursor"])
     if "skip" in payload and payload["skip"] is not None:
         cursor["skip"] = int(payload["skip"])
     if "page" in payload and payload["page"] is not None:
@@ -212,7 +217,7 @@ def _serialize_resume_cursor(
     if not cursor:
         return None
     out: Dict[str, Any] = {}
-    for key in ("skip", "page", "trace_page", "cursor_id"):
+    for key in ("skip", "page", "trace_page", "cursor_id", "observation_cursor"):
         if key in cursor and cursor[key] is not None:
             out[key] = cursor[key]
     if cursor.get("cursor_start_time") is not None:
@@ -678,8 +683,6 @@ async def _align_session_history_created_at_to_event_time(
 
 class LangfuseTraceTagBackfiller:
     def __init__(self, *, host: str, public_key: str, secret_key: str) -> None:
-        from langfuse import Langfuse  # type: ignore[import-untyped]
-
         normalized_host = _normalize_langfuse_host(host)
 
         self.host = normalized_host
@@ -688,15 +691,12 @@ class LangfuseTraceTagBackfiller:
         self._auth_header = "Basic " + base64.b64encode(
             f"{public_key}:{secret_key}".encode("utf-8")
         ).decode("ascii")
-        self._client = Langfuse(
-            public_key=public_key,
-            secret_key=secret_key,
-            host=normalized_host,
-        )
+        self._reader = LangfuseTraceSource(host=host, public_key=public_key, secret_key=secret_key)
+        self._client = None
 
     def _fetch_trace(self, trace_id: str) -> Optional[Dict[str, Any]]:
         request = Request(
-            url=f"{self.host}/api/public/traces/{trace_id}",
+            url=f"{self.host}/api/public/traces/{quote(trace_id, safe='')}?fields=core",
             headers={"Authorization": self._auth_header},
             method="GET",
         )
@@ -728,10 +728,35 @@ class LangfuseTraceTagBackfiller:
             return payload
         return None
 
+    def _post_event(self, data: dict) -> None:
+        request = Request(
+            url=f"{self.host}/api/public/otel/v1/traces",
+            data=json.dumps(data).encode(),
+            headers={
+                "Authorization": self._auth_header,
+                "Content-Type": "application/json",
+                "x-langfuse-ingestion-version": "4",
+            },
+        )
+        with urlopen(request, timeout=20) as response:
+            result = json.loads(response.read() or b"{}")
+            partial = result.get("partialSuccess") or result.get("partial_success") or {}
+            if (
+                response.status != 200
+                or result.get("errors")
+                or result.get("error")
+                or int(partial.get("rejectedSpans", partial.get("rejected_spans", 0)))
+                or partial.get("errorMessage")
+                or partial.get("error_message")
+            ):
+                raise RuntimeError("Langfuse rejected the trace tag event")
+
     def patch_tags(self, trace_id: str, tags: Sequence[str]) -> Dict[str, Any]:
+        if v4.enabled():
+            return v4.patch_tags(self._reader._request_json, self._post_event, trace_id, list(tags))
         existing_trace = self._fetch_trace(trace_id)
         if existing_trace is None:
-            return {"status": "missing_trace", "added": 0}
+            return v4.patch_tags(self._reader._request_json, self._post_event, trace_id, list(tags))
 
         existing_tags = existing_trace.get("tags") or []
         if not isinstance(existing_tags, list):
@@ -744,6 +769,13 @@ class LangfuseTraceTagBackfiller:
                 if isinstance(tag, str) and tag.strip()
             }
         )
+        # The classic SDK can update traces without updating v4 events even
+        # under dual_write. Carry retained classic tags across on the same event.
+        try:
+            return v4.patch_tags(self._reader._request_json, self._post_event, trace_id, merged_tags)
+        except v4.PreviewUnavailable:
+            # Only use legacy ingestion if preview was unavailable before POST.
+            pass
         existing_tag_set = {
             str(tag) for tag in existing_tags if isinstance(tag, str) and tag.strip()
         }
@@ -760,11 +792,26 @@ class LangfuseTraceTagBackfiller:
         if isinstance(session_id, str) and session_id.strip():
             trace_kwargs["session_id"] = session_id
 
+        if self._client is None:
+            from langfuse import Langfuse  # type: ignore[import-untyped]
+
+            self._client = Langfuse(public_key=self.public_key, secret_key=self.secret_key, host=self.host)
         self._client.trace(**trace_kwargs)
-        return {"status": "patched", "added": added_count}
+        self._client.flush()
+        for delay in (1, 2, 4, 8, 15):
+            time.sleep(delay)
+            stored = self._fetch_trace(trace_id)
+            if (
+                stored
+                and set(merged_tags) <= set(stored.get("tags") or [])
+                and (not session_id or stored.get("sessionId") == session_id)
+            ):
+                return {"status": "patched", "added": added_count}
+        raise RuntimeError("Langfuse did not confirm the classic tag update")
 
     def flush(self) -> None:
-        self._client.flush()
+        if self._client is not None:
+            self._client.flush()
 
 
 class LangfuseTraceSource:
@@ -797,6 +844,10 @@ class LangfuseTraceSource:
                 with urlopen(request, timeout=20) as response:
                     payload = json.loads(response.read().decode("utf-8"))
                 break
+            except HTTPError as exc:
+                if exc.code == 404 and path == "/api/public/v2/observations":
+                    raise v4.PreviewUnavailable("Langfuse v4 observation API unavailable. Verify preview and read mode") from exc
+                raise
             except (
                 URLError,
                 TimeoutError,
@@ -985,45 +1036,6 @@ class LangfuseDatabaseSource:
         async with self._pool.acquire() as connection:
             return await connection.fetch(query, *params)
 
-    async def patch_tags(self, trace_id: str, tags: Sequence[str]) -> Dict[str, Any]:
-        if self._pool is None:
-            raise RuntimeError("Langfuse database pool is not connected")
-
-        normalized_new_tags = sorted(
-            {str(tag) for tag in tags if isinstance(tag, str) and tag.strip()}
-        )
-        if not normalized_new_tags:
-            return {"status": "unchanged", "added": 0}
-
-        async with self._pool.acquire() as connection:
-            row = await connection.fetchrow(
-                "SELECT tags FROM traces WHERE id = $1",
-                trace_id,
-            )
-            if row is None:
-                return {"status": "missing_trace", "added": 0}
-
-            existing_tags = [
-                str(tag)
-                for tag in (row["tags"] or [])
-                if isinstance(tag, str) and tag.strip()
-            ]
-            merged_tags = sorted(set(existing_tags) | set(normalized_new_tags))
-            added_count = len(set(merged_tags) - set(existing_tags))
-            if added_count == 0:
-                return {"status": "unchanged", "added": 0}
-
-            await connection.execute(
-                """
-                UPDATE traces
-                SET tags = $2::text[], updated_at = CURRENT_TIMESTAMP
-                WHERE id = $1
-                """,
-                trace_id,
-                merged_tags,
-            )
-            return {"status": "patched", "added": added_count}
-
 
 def _build_langfuse_trace_from_db_row(row: asyncpg.Record) -> Dict[str, Any]:
     return {
@@ -1119,11 +1131,19 @@ def build_langfuse_clickhouse_generation_batch_query(
 
     predicates = ["o.type = 'GENERATION'", "o.is_deleted = 0"]
     params: Dict[str, str] = {}
+    precision = 6 if v4.enabled() else 3
 
     if trace_id:
-        predicates.append("o.trace_id = {trace_id:String}")
+        if v4.enabled():
+            predicates.append("o.trace_id IN ({trace_id:String}, {mapped_trace_id:String})")
+            params["mapped_trace_id"] = v4.otlp_trace_id(str(trace_id))
+        else:
+            predicates.append("o.trace_id = {trace_id:String}")
         params["trace_id"] = str(trace_id)
-    if session_id:
+    if session_id and v4.enabled():
+        predicates.append("o.session_id = {session_id:String}")
+        params["session_id"] = str(session_id)
+    elif session_id:
         predicates.append(
             "o.trace_id IN ("
             "SELECT id FROM traces "
@@ -1135,10 +1155,10 @@ def build_langfuse_clickhouse_generation_batch_query(
     from_dt = _parse_optional_datetime(from_start_time)
     to_dt = _parse_optional_datetime(to_start_time)
     if from_dt is not None:
-        predicates.append("o.start_time >= toDateTime64({from_start_time:String}, 3)")
+        predicates.append(f"o.start_time >= toDateTime64({{from_start_time:String}}, {precision})")
         params["from_start_time"] = _clickhouse_param_datetime64_value(from_dt)
     if to_dt is not None:
-        predicates.append("o.start_time <= toDateTime64({to_start_time:String}, 3)")
+        predicates.append(f"o.start_time <= toDateTime64({{to_start_time:String}}, {precision})")
         params["to_start_time"] = _clickhouse_param_datetime64_value(to_dt)
 
     if model and model.strip():
@@ -1168,8 +1188,8 @@ def build_langfuse_clickhouse_generation_batch_query(
     if cursor_start_time is not None and cursor_id is not None:
         predicates.append(
             "("
-            "o.start_time < toDateTime64({cursor_start_time:String}, 3)"
-            " OR (o.start_time = toDateTime64({cursor_start_time:String}, 3)"
+            f"o.start_time < toDateTime64({{cursor_start_time:String}}, {precision})"
+            f" OR (o.start_time = toDateTime64({{cursor_start_time:String}}, {precision})"
             " AND o.id < {cursor_id:String}))"
         )
         params["cursor_start_time"] = _clickhouse_param_datetime64_value(
@@ -1181,8 +1201,15 @@ def build_langfuse_clickhouse_generation_batch_query(
         include_payloads=include_payloads
     )
 
+    context = ""
+    if v4.enabled():
+        context = """o.trace_name AS trace_name, o.session_id AS trace_session_id,
+                o.user_id AS trace_user_id, o.tags AS trace_tags,
+                o.public AS trace_public, o.bookmarked AS trace_bookmarked,
+                o.release AS trace_release,"""
     query = f"""
             SELECT
+                {context}
                 o.id AS observation_id,
                 o.trace_id AS observation_trace_id,
                 o.start_time AS observation_start_time,
@@ -1213,9 +1240,9 @@ def build_langfuse_clickhouse_generation_batch_query(
                 o.environment AS observation_environment,
                 o.tool_calls AS observation_tool_calls,
                 o.tool_call_names AS observation_tool_call_names
-            FROM observations AS o
+            FROM {v4.observations_sql()} AS o
             WHERE {' AND '.join(predicates)}
-            ORDER BY o.start_time DESC, o.id DESC
+            ORDER BY o.start_time DESC, o.id DESC{v4.newest()}
             LIMIT {int(limit)}
             FORMAT JSONEachRow
         """
@@ -1293,6 +1320,14 @@ class LangfuseClickHouseSource:
         )
         if not observation_rows:
             return []
+
+        if v4.enabled():
+            for row in observation_rows:
+                row["trace_id"] = row["observation_trace_id"]
+                row["trace_timestamp"] = row["observation_start_time"]
+                for key in ("version", "project_id", "environment", "created_at", "updated_at"):
+                    row["trace_" + key] = row.get("observation_" + key)
+            return observation_rows
 
         trace_ids = sorted(
             {
@@ -1547,7 +1582,11 @@ def _resolve_langfuse_credentials(args: argparse.Namespace) -> Dict[str, str]:
 def _record_matches_filters(record: Dict[str, Any], args: argparse.Namespace) -> bool:
     if args.request_id and record.get("litellm_call_id") != args.request_id:
         return False
-    if args.trace_id and record.get("trace_id") != args.trace_id:
+    if (
+        args.trace_id
+        and record.get("trace_id") != args.trace_id
+        and (not v4.enabled() or not record.get("trace_id") or v4.otlp_trace_id(record["trace_id"]) != args.trace_id)
+    ):
         return False
     if args.session_id and record.get("session_id") != args.session_id:
         return False
@@ -1736,11 +1775,18 @@ async def _run_langfuse_trace_backfill(  # noqa: PLR0915
     resume = _resume_cursor_from_args(args)
     processed_records = 0
 
-    if args.trace_id:
+    use_events = v4.enabled()
+    cursor = resume.get("observation_cursor")
+    if not use_events and cursor:
+        raise ValueError("V4 observation cursors require LANGFUSE_V4_READS")
+    seen_cursors = set()
+    if use_events and (resume.get("page") or resume.get("trace_page")):
+        raise ValueError("Use a v4 observation cursor for v4 recovery")
+    if args.trace_id and not use_events:
         trace_core_lookup[args.trace_id] = await langfuse_source.fetch_trace_by_id(
             args.trace_id
         )
-    elif args.session_id:
+    elif args.session_id and not use_events:
         trace_page = max(1, int(resume.get("trace_page") or 1))
         total_trace_pages: Optional[int] = None
         trace_page_size = max(50, min(args.batch_size * 4, 200))
@@ -1779,14 +1825,27 @@ async def _run_langfuse_trace_backfill(  # noqa: PLR0915
     page = max(1, int(resume.get("page") or 1))
     total_pages: Optional[int] = None
     observation_page_size = max(25, min(args.batch_size * 5, 100))
-    resume_cursor: Dict[str, Any] = {"page": page}
+    resume_cursor: Dict[str, Any] = {} if use_events else {"page": page}
     while True:
-        response = await langfuse_source.fetch_observation_page(
-            page=page,
-            limit=observation_page_size,
-            observation_type="GENERATION",
-            **({"trace_id": args.trace_id} if args.trace_id else {}),
-        )
+        if use_events:
+            remaining = observation_page_size if args.limit is None else args.limit - processed_records
+            response = await asyncio.to_thread(
+                v4.api_page,
+                langfuse_source._request_json,
+                trace_id=args.trace_id,
+                session_id=args.session_id,
+                cursor=cursor,
+                limit=min(observation_page_size, remaining),
+                start=args.from_start_time,
+                end=args.to_start_time,
+            )
+        else:
+            response = await langfuse_source.fetch_observation_page(
+                page=page,
+                limit=observation_page_size,
+                observation_type="GENERATION",
+                **({"trace_id": args.trace_id} if args.trace_id else {}),
+            )
         observations = response.get("data")
         meta = response.get("meta") or {}
         if not isinstance(observations, list) or not observations:
@@ -1805,10 +1864,13 @@ async def _run_langfuse_trace_backfill(  # noqa: PLR0915
             if not isinstance(trace_id, str) or not trace_id.strip():
                 stats.skipped_rows += 1
                 continue
-            if args.trace_id and trace_id != args.trace_id:
+            if not use_events and args.trace_id and trace_id != args.trace_id:
                 continue
 
-            trace = trace_core_lookup.get(trace_id)
+            if use_events:
+                trace, observation = v4.history_pair(observation)
+            else:
+                trace = trace_core_lookup.get(trace_id)
             if trace is None:
                 try:
                     trace = await langfuse_source.fetch_trace_by_id(trace_id)
@@ -1891,6 +1953,15 @@ async def _run_langfuse_trace_backfill(  # noqa: PLR0915
                     continue
                 _record_trace_tag_patch_result(stats, result)
 
+        if use_events:
+            cursor = meta.get("cursor")
+            if cursor and cursor in seen_cursors:
+                raise ValueError("Langfuse repeated the observation cursor")
+            seen_cursors.add(cursor)
+            resume_cursor = {"observation_cursor": cursor} if cursor else {}
+            if not cursor or (args.limit is not None and processed_records >= args.limit):
+                break
+            continue
         resume_cursor = {"page": page}
         if args.limit is not None and processed_records >= args.limit:
             break
@@ -1944,6 +2015,7 @@ async def _run_langfuse_db_backfill(  # noqa: PLR0915
     args: argparse.Namespace,
     *,
     langfuse_database_url: str,
+    langfuse_backfiller: LangfuseTraceTagBackfiller | None = None,
     run_id: str,
 ) -> Dict[str, Any]:
     target_dsn = _build_aawm_admin_dsn()
@@ -2060,14 +2132,12 @@ async def _run_langfuse_db_backfill(  # noqa: PLR0915
                 stats.updated_rows += len(existing_records)
 
             stats.trace_tag_candidates += len(trace_tag_map)
-            if args.apply and args.patch_langfuse_tags:
+            if args.apply and langfuse_backfiller is not None:
                 for trace_id, tag_set in trace_tag_map.items():
                     if not tag_set:
                         continue
                     try:
-                        result = await langfuse_source.patch_tags(
-                            trace_id, sorted(tag_set)
-                        )
+                        result = await asyncio.to_thread(langfuse_backfiller.patch_tags, trace_id, sorted(tag_set))
                     except Exception:
                         stats.trace_write_errors += 1
                         continue
@@ -2194,6 +2264,17 @@ async def _run_langfuse_clickhouse_backfill(  # noqa: PLR0915
             last_scanned_row = row if isinstance(row, dict) else dict(row)
             trace = _build_langfuse_trace_from_clickhouse_row(row)
             observation = _build_langfuse_observation_from_clickhouse_row(row)
+            if v4.enabled():
+                observation.update(
+                    traceName=trace["name"],
+                    sessionId=trace["sessionId"],
+                    userId=trace["userId"],
+                    tags=trace["tags"],
+                    release=trace["release"],
+                    totalCost=observation["calculatedTotalCost"],
+                    metadata=row["observation_metadata"],
+                )
+                trace, observation = v4.history_pair(observation)
 
             record = _build_session_history_record_from_langfuse_trace_observation(
                 trace,
@@ -2866,31 +2947,6 @@ async def _run_backfill(args: argparse.Namespace) -> Dict[str, Any]:
     )
     clickhouse_config = _resolve_clickhouse_config(args)
 
-    langfuse_backfiller: Optional[LangfuseTraceTagBackfiller] = None
-    langfuse_creds: Optional[Dict[str, str]] = None
-    needs_langfuse_writeback = args.patch_langfuse_tags and (
-        args.source_mode in {"auto", "langfuse", "langfuse_clickhouse", "langfuse_db"}
-        or (args.source_mode == "spendlogs")
-    )
-    use_langfuse_http = (
-        bool(args.source_mode == "langfuse")
-        or (
-            args.source_mode == "auto"
-            and not source_database_url
-            and not langfuse_database_url
-        )
-        or needs_langfuse_writeback
-    )
-
-    if use_langfuse_http:
-        langfuse_creds = _resolve_langfuse_credentials(args)
-        if args.patch_langfuse_tags:
-            langfuse_backfiller = LangfuseTraceTagBackfiller(
-                host=langfuse_creds["host"],
-                public_key=langfuse_creds["public_key"],
-                secret_key=langfuse_creds["secret_key"],
-            )
-
     run_id = datetime.now(timezone.utc).strftime("backfill-%Y%m%dT%H%M%SZ")
     source_mode = args.source_mode
     if source_mode == "auto":
@@ -2898,10 +2954,17 @@ async def _run_backfill(args: argparse.Namespace) -> Dict[str, Any]:
             source_mode = "spendlogs"
         elif clickhouse_config.get("url"):
             source_mode = "langfuse_clickhouse"
-        elif langfuse_database_url:
+        elif langfuse_database_url and not v4.enabled():
             source_mode = "langfuse_db"
         else:
             source_mode = "langfuse"
+
+    langfuse_creds = None
+    langfuse_backfiller = None
+    if source_mode == "langfuse" or args.patch_langfuse_tags:
+        langfuse_creds = _resolve_langfuse_credentials(args)
+        if args.patch_langfuse_tags:
+            langfuse_backfiller = LangfuseTraceTagBackfiller(**langfuse_creds)
 
     if args.tags_only:
         result = await _run_trace_tag_writeback_from_session_history(
@@ -2918,11 +2981,14 @@ async def _run_backfill(args: argparse.Namespace) -> Dict[str, Any]:
             run_id=run_id,
         )
     elif source_mode == "langfuse_db":
+        if v4.enabled():
+            raise ValueError("langfuse_db is historical PostgreSQL only. Use langfuse or langfuse_clickhouse in v4 mode")
         if not langfuse_database_url:
             raise RuntimeError("Langfuse database URL is missing")
         result = await _run_langfuse_db_backfill(
             args,
             langfuse_database_url=langfuse_database_url,
+            langfuse_backfiller=langfuse_backfiller,
             run_id=run_id,
         )
     elif source_mode == "langfuse_clickhouse":
@@ -3074,7 +3140,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--resume-cursor",
         help=(
             "JSON resume cursor from a previous run's resume_cursor field. "
-            "Supported keys: skip (spendlogs), page/trace_page (langfuse API), "
+            "Supported keys: skip (spendlogs), page/trace_page (classic API), observation_cursor (v4), "
             "cursor_start_time + cursor_id (langfuse_db / langfuse_clickhouse)."
         ),
     )
@@ -3090,6 +3156,9 @@ def main() -> None:
         parser.error(str(exc))
     result = asyncio.run(_run_backfill(args))
     sys.stdout.write(json.dumps(result, indent=2, default=str) + "\n")
+    stats = result.get("stats", {})
+    if args.apply and (stats.get("trace_write_errors") or stats.get("traces_missing")):
+        raise SystemExit("Trace tags were not fully confirmed. Check missing traces and processing lag")
 
 
 if __name__ == "__main__":

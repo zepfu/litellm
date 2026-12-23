@@ -338,7 +338,7 @@ def test_should_skip_anthropic_7d_oi_when_reset_header_stale() -> None:
         )
 
 
-def test_should_extract_xai_oauth_quota_from_structured_metadata() -> None:
+def test_historical_xai_headers_cannot_establish_managed_account_provenance(monkeypatch) -> None:
     row = {
         "observation_id": "obs-xai-oauth",
         "observation_trace_id": "trace-xai-oauth",
@@ -368,6 +368,43 @@ def test_should_extract_xai_oauth_quota_from_structured_metadata() -> None:
         "observation_environment": "dev",
     }
 
+    # Both backends deserialize data only. Only the live producer can validate
+    # the request-bound server account used to attribute these headers.
+    for mode in ("false", "true"):
+        monkeypatch.setenv("LANGFUSE_V4_READS", mode)
+        assert quota_backfill.build_record_from_clickhouse_row(row) is None
+
+
+def test_should_extract_xai_grok_oidc_quota_from_structured_metadata() -> None:
+    row = {
+        "observation_id": "obs-grok",
+        "observation_trace_id": "trace-grok",
+        "observation_start_time": "2026-06-02T06:00:00Z",
+        "observation_end_time": "2026-06-02T06:00:01Z",
+        "observation_name": "litellm-pass_through_endpoint",
+        "observation_metadata": {
+            "credential_family": "xai_grok_oidc",
+            "passthrough_route_family": "grok_cli_chat_proxy",
+            "grok_native_oauth_managed": True,
+            "grok_model_override": "oa_xai/grok-4.3",
+            "xai_grok_oidc_upstream_model": "xai/grok-4.3",
+            "xai_grok_oidc_response_headers": {
+                "source": "xai_grok_oidc_response_headers",
+                "x-ratelimit-limit-requests": "100",
+                "x-ratelimit-remaining-requests": "97",
+                "x-ratelimit-limit-tokens": "15000000",
+                "x-ratelimit-remaining-tokens": "14925000",
+                "config": {
+                    "billingPeriodEnd": "2026-07-01T00:00:00+00:00",
+                },
+            },
+        },
+        "observation_input": None,
+        "observation_output": None,
+        "observation_model": "xai/grok-4.3",
+        "observation_environment": "dev",
+    }
+
     record = quota_backfill.build_record_from_clickhouse_row(row)
 
     assert record is not None
@@ -375,7 +412,7 @@ def test_should_extract_xai_oauth_quota_from_structured_metadata() -> None:
     assert len(observations) == 2
     by_scope = {observation["limit_scope"]: observation for observation in observations}
     assert by_scope["requests"]["provider"] == "xai"
-    assert by_scope["requests"]["client_family"] == "xai_oauth"
+    assert by_scope["requests"]["client_family"] == "grok-build"
     assert by_scope["requests"]["model"] == "oa_xai/grok-4.3"
     assert by_scope["requests"]["remaining_pct"] == 97.0
     assert by_scope["requests"]["provider_resets_at"] == datetime(

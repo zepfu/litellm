@@ -56,6 +56,7 @@ def _load_repo_dotenv() -> None:
 
 _load_repo_dotenv()
 
+from litellm.integrations.langfuse import aawm_v4 as v4
 from litellm.integrations.aawm_agent_identity import (  # noqa: E402
     _build_aawm_dsn,
     _build_rate_limit_observations,
@@ -356,20 +357,24 @@ class ClickHouseClient:
         marker_predicates = _build_rate_limit_marker_predicates(include_input)
         predicates.append("(" + " OR ".join(marker_predicates) + ")")
 
-        if trace_id:
+        if trace_id and v4.enabled():
+            ids = {_quote_clickhouse_string(t) for t in (trace_id, v4.otlp_trace_id(trace_id))}
+            predicates.append(f"o.trace_id IN ({', '.join(sorted(ids))})")
+        elif trace_id:
             predicates.append(f"o.trace_id = {_quote_clickhouse_string(trace_id)}")
 
+        precision = 6 if v4.enabled() else 3
         from_dt = _parse_optional_datetime(from_start_time)
         to_dt = _parse_optional_datetime(to_start_time)
         if from_dt is not None:
             predicates.append(
                 "o.start_time >= "
-                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(from_dt))}, 3)"
+                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(from_dt))}, {precision})"
             )
         if to_dt is not None:
             predicates.append(
                 "o.start_time <= "
-                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(to_dt))}, 3)"
+                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(to_dt))}, {precision})"
             )
         if cursor_start_time is not None and cursor_id is not None:
             cursor_value = _quote_clickhouse_string(
@@ -377,8 +382,8 @@ class ClickHouseClient:
             )
             predicates.append(
                 "("
-                f"o.start_time < toDateTime64({cursor_value}, 3)"
-                f" OR (o.start_time = toDateTime64({cursor_value}, 3)"
+                f"o.start_time < toDateTime64({cursor_value}, {precision})"
+                f" OR (o.start_time = toDateTime64({cursor_value}, {precision})"
                 f" AND o.id < {_quote_clickhouse_string(cursor_id)}))"
             )
 
@@ -387,8 +392,12 @@ class ClickHouseClient:
             if include_input
             else "NULL AS observation_input,"
         )
+        session = ""
+        if v4.enabled():
+            session = "o.session_id AS observation_session_id,"
         query = f"""
             SELECT
+                {session}
                 o.id AS observation_id,
                 o.trace_id AS observation_trace_id,
                 o.start_time AS observation_start_time,
@@ -399,9 +408,9 @@ class ClickHouseClient:
                 o.output AS observation_output,
                 o.provided_model_name AS observation_model,
                 o.environment AS observation_environment
-            FROM observations AS o
+            FROM {v4.observations_sql()} AS o
             WHERE {' AND '.join(predicates)}
-            ORDER BY o.start_time DESC, o.id DESC
+            ORDER BY o.start_time DESC, o.id DESC{v4.newest()}
             LIMIT {int(limit)}
             FORMAT JSONEachRow
         """
@@ -416,22 +425,24 @@ class ClickHouseClient:
         from_created_at: Optional[str],
         to_created_at: Optional[str],
         entity_type: str,
+        trace_id: str | None = None,
     ) -> List[Dict[str, Any]]:
         predicates = [
             "is_deleted = 0",
             f"entity_type = {_quote_clickhouse_string(entity_type)}",
         ]
+        precision = 6 if v4.enabled() else 3
         from_dt = _parse_optional_datetime(from_created_at)
         to_dt = _parse_optional_datetime(to_created_at)
         if from_dt is not None:
             predicates.append(
                 "created_at >= "
-                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(from_dt))}, 3)"
+                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(from_dt))}, {precision})"
             )
         if to_dt is not None:
             predicates.append(
                 "created_at <= "
-                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(to_dt))}, 3)"
+                f"toDateTime64({_quote_clickhouse_string(_format_clickhouse_datetime(to_dt))}, {precision})"
             )
         if cursor_created_at is not None and cursor_id is not None:
             cursor_value = _quote_clickhouse_string(
@@ -439,10 +450,26 @@ class ClickHouseClient:
             )
             predicates.append(
                 "("
-                f"created_at < toDateTime64({cursor_value}, 3)"
-                f" OR (created_at = toDateTime64({cursor_value}, 3)"
+                f"created_at < toDateTime64({cursor_value}, {precision})"
+                f" OR (created_at = toDateTime64({cursor_value}, {precision})"
                 f" AND id < {_quote_clickhouse_string(cursor_id)}))"
             )
+        source = "blob_storage_file_log"
+        if v4.enabled() and entity_type == "observation":
+            if trace_id:
+                ids = sorted({_quote_clickhouse_string(t) for t in (trace_id, v4.otlp_trace_id(trace_id))})
+                predicates.append(f"event_id IN ({', '.join(ids)})")
+            bucket = _quote_clickhouse_string(os.getenv("LANGFUSE_S3_EVENT_UPLOAD_BUCKET") or "langfuse")
+            source = f"""(
+                SELECT span_id AS id, 'observation' AS entity_type, span_id AS entity_id,
+                       trace_id AS event_id, {bucket} AS bucket_name, blob_storage_file_path AS bucket_path,
+                       created_at, updated_at, event_ts, is_deleted
+                FROM default.events_core
+                WHERE project_id = '{v4.project_id()}' AND type = 'GENERATION'
+                  AND notEmpty(blob_storage_file_path)
+            )"""
+        elif v4.enabled():
+            predicates.append(f"project_id = '{v4.project_id()}'")
         query = f"""
             SELECT
                 id,
@@ -454,7 +481,7 @@ class ClickHouseClient:
                 created_at,
                 updated_at,
                 event_ts
-            FROM blob_storage_file_log
+            FROM {source}
             WHERE {' AND '.join(predicates)}
             ORDER BY created_at DESC, id DESC
             LIMIT {int(limit)}
@@ -589,6 +616,15 @@ def _build_record_from_langfuse_body(
     # Work on a private metadata copy so rate_limit_backfill_* tags never mutate
     # the caller's event/body metadata (safe metadata updates).
     metadata = dict(_parse_clickhouse_map(body.get("metadata")))
+    if v4.enabled():
+        metadata = v4.metadata(body.get("metadata") or {})
+        if body.get("sessionId"):
+            metadata["session_id"] = body["sessionId"]
+        body = {
+            **body,
+            "id": metadata.get("litellm_call_id") or body.get("id"),
+            "traceId": v4.original_trace(body.get("traceId"), metadata),
+        }
     if body.get("environment") is not None:
         metadata.setdefault("litellm_environment", body.get("environment"))
     if body.get("name") is not None:
@@ -658,11 +694,14 @@ def _build_body_from_clickhouse_row(
     row: Dict[str, Any], *, include_input: bool
 ) -> Dict[str, Any]:
     metadata = _parse_clickhouse_map(row.get("observation_metadata"))
+    if v4.enabled():
+        metadata = dict(row.get("observation_metadata") or {})
     if row.get("observation_environment") is not None:
         metadata.setdefault("litellm_environment", row.get("observation_environment"))
     return {
         "id": row.get("observation_id"),
         "traceId": row.get("observation_trace_id"),
+        "sessionId": row.get("observation_session_id"),
         "name": row.get("observation_name"),
         "startTime": row.get("observation_start_time"),
         "endTime": row.get("observation_end_time"),
@@ -696,7 +735,11 @@ def iter_langfuse_events(blob_payload: Any) -> Iterator[Dict[str, Any]]:
         return
     for event in payload:
         if isinstance(event, dict):
-            yield event
+            if v4.enabled() and "scopeSpans" in event:
+                for generation in v4.blob_generations(event):
+                    yield {"type": "generation-create", "body": generation}
+            else:
+                yield event
 
 
 def build_record_from_langfuse_event(
@@ -1109,6 +1152,8 @@ async def _run_minio_backfill(
     target_conn: Any = None,
 ) -> BackfillStats:
     stats = BackfillStats()
+    cached_path = None
+    blob_payload = None
     cursor_created_at: Optional[datetime] = None
     cursor_id: Optional[str] = None
     processed = 0
@@ -1120,6 +1165,7 @@ async def _run_minio_backfill(
             from_created_at=args.from_start_time,
             to_created_at=args.to_start_time,
             entity_type=args.minio_entity_type,
+            **({"trace_id": args.trace_id} if v4.enabled() else {}),
         )
         if not rows:
             break
@@ -1128,15 +1174,22 @@ async def _run_minio_backfill(
             stats.scanned_rows += 1
             processed += 1
             try:
-                blob_payload = await asyncio.to_thread(
-                    blob_client.read_event_blob,
-                    str(row["bucket_name"]),
-                    str(row["bucket_path"]),
-                )
+                locator = (str(row["bucket_name"]), str(row["bucket_path"]))
+                if locator != cached_path:
+                    blob_payload = await asyncio.to_thread(blob_client.read_event_blob, *locator)
+                    cached_path = locator
             except Exception:
                 stats.source_errors += 1
                 continue
-            for event in iter_langfuse_events(blob_payload):
+            if v4.enabled() and args.minio_entity_type == "observation":
+                bodies = list(v4.matching_generations(blob_payload, row["event_id"], row["entity_id"]))
+                if len(bodies) != 1:
+                    stats.source_errors += 1
+                    continue
+                events = [{"type": "generation-create", "body": bodies[0]}]
+            else:
+                events = list(iter_langfuse_events(blob_payload))
+            for event in events:
                 stats.scanned_events += 1
                 record = build_record_from_langfuse_event(
                     event,
