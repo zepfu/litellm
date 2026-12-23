@@ -24,6 +24,7 @@ from litellm.llms.zai_coding_plan import (
         ),
         (1211, ZAICodingPlanFailureKind.MODEL_UNAVAILABLE, "unknown_model"),
         (1302, ZAICodingPlanFailureKind.RATE, "request_rate_limit"),
+        (1305, ZAICodingPlanFailureKind.CAPACITY, "provider_overloaded"),
         (1308, ZAICodingPlanFailureKind.QUOTA, "time_window_exhausted"),
         (1309, ZAICodingPlanFailureKind.QUOTA, "subscription_expired"),
         (1310, ZAICodingPlanFailureKind.QUOTA, "plan_window_exhausted"),

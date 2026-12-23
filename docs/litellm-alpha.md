@@ -217,6 +217,25 @@ The import path must resolve under `/app/litellm`, with `/app` mounted from
 may point to an implementation worktree. After a reload, rebuild or restart,
 wait for both health endpoints before testing.
 
+## Z.AI Coding Plan admission
+
+Alpha uses the operator-reported limits of 30 simultaneous GLM-5.4 calls
+and 50 GLM-5.3-Flash calls as separate ceilings for fresh alias assignments.
+The Coding Max status API reports credit usage and reset times. It does
+not confirm those concurrency figures. A 429 alone cannot identify the
+limit that fired.
+
+The admission lease counts each call once per model across aliases, including
+pinned work, alongside the existing weighted account budget. Full lanes
+allow eligible new sessions to try another candidate before dispatch.
+Continuations retain the existing ownership and replay checks. Streaming
+calls hold their slots through wire finalization, subject to lease expiry.
+
+Compare `admission_model_inflight` and `admission_model_limit` in attempt
+metadata with `zai_business_code`, `zai_throttle_kind` and
+`zai_reset_after_seconds` when available. Calls outside this admission
+path are absent from the count.
+
 ## Current Alpha Routing
 
 The current alpha alias YAML exposes these test paths:

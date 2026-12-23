@@ -11029,8 +11029,27 @@ def _mark_zai_coding_plan_provider_response(
                 ):
                     setattr(exc, "_aawm_provider_returned", True)
                     setattr(exc, "attempted_provider_call", True)
+                    if response_status == 429 and isinstance(response, httpx.Response):
+                        from litellm.llms.zai_coding_plan.failure_classification import (
+                            _extract_openai_compatible_error,
+                        )
+                        from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+                            error_signals,
+                        )
+
+                        headers = dict(response.headers)
+                        wait = error_signals._parse_retry_after_seconds_from_headers(headers)
+                        if wait is None:
+                            wait = error_signals._parse_rate_limit_reset_wait_seconds_from_headers(headers)
+                        if wait is not None and 0 <= wait <= 604800:
+                            exc._aawm_zai_reset_after_seconds = wait  # type: ignore[attr-defined]
+                        if response.is_stream_consumed:
+                            raw_code, _ = _extract_openai_compatible_error(response)
+                            code = error_signals._safe_zai_coding_plan_business_code(raw_code)
+                            if code is not None and 1000 <= code <= 9999:
+                                exc._aawm_zai_business_code = code  # type: ignore[attr-defined]
                     return
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, httpx.ResponseNotRead):
                 pass
         current = current.__cause__ or current.__context__
 

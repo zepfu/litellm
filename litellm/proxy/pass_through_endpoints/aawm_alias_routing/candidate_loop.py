@@ -1514,6 +1514,29 @@ _ZAI_CODING_PLAN_KIND_TO_ERROR_CLASS = {
 }
 
 
+def _record_coding_plan_throttle(
+    exc: Exception, attempt: dict[str, Any], candidate: dict[str, Any]
+) -> None:
+    """Keep bounded provider evidence before a continuation veto ends the attempt."""
+    if _error_signals._extract_adapter_exception_status_code(exc) != 429:
+        return
+    raw_code = getattr(exc, "_aawm_zai_business_code", None)
+    if raw_code is None:
+        _, raw_code = _error_signals._extract_codex_auto_agent_error_type_and_code(exc)
+    code = _error_signals._safe_zai_coding_plan_business_code(raw_code)
+    failure = classify_zai_coding_plan_failure(status_code=429, error_code=code)
+    if code is not None and 1000 <= code <= 9999:
+        attempt["zai_business_code"] = code
+    attempt["zai_throttle_kind"] = failure.kind.value
+    wait = getattr(exc, "_aawm_zai_reset_after_seconds", None)
+    if wait is None:
+        wait = _error_signals._parse_codex_auto_agent_header_wait_seconds(
+            exc, candidate=candidate
+        )
+    if isinstance(wait, (int, float)) and 0 <= wait <= 604800:
+        attempt["zai_reset_after_seconds"] = wait
+
+
 def _classify_codex_zai_coding_plan_candidate_failure(
     exc: Exception,
     *,
@@ -3957,6 +3980,17 @@ async def handle_alias_route(  # noqa: PLR0915
         # attempt-start / probe lock / provider I/O. Separate from cooldown and
         # session ownership. Fail-fast only: never queue/sleep/background-retry.
         admission = _admission_mod()
+        if candidate.get("provider") == _CODEX_ZAI_CODING_PLAN_PROVIDER:
+            selection["zai_fresh_dispatch"] = _fresh_preflight_reselect_eligible(
+                detected=True,
+                attempted_provider_call=False,
+                selection_provider_egress_reached=False,
+                wire_replay_prohibited=is_openai_wire_replay_prohibited(
+                    get_request_openai_wire_commitment(request),
+                    ledger=get_request_provider_call_ledger(request),
+                ),
+                selection=selection,
+            )
         admission_decision = await admission.admit_selected_candidate(
             candidate=candidate,
             selection=selection,
@@ -4007,7 +4041,17 @@ async def handle_alias_route(  # noqa: PLR0915
                     or account_failover_planned
                 )
             )
-            if independent_lane_fallback:
+            # The snapshot may lack lane keys for unselected providers.
+            # Let the selector apply schedules, exclusions and cooldowns.
+            reselect_coding_plan = (
+                candidate.get("provider") == _CODEX_ZAI_CODING_PLAN_PROVIDER
+                and selection.get("zai_fresh_dispatch") is True
+                and admission_decision.reason == "capacity_unavailable"
+                and cooldown_key not in deterministically_ineligible_candidate_keys
+            )
+            if reselect_coding_plan:
+                deterministically_ineligible_candidate_keys.add(cooldown_key)
+            if independent_lane_fallback or reselect_coding_plan:
                 _carry_native_openai_responses_owner_snapshot(
                     durable_source_snapshot
                 )
@@ -5681,20 +5725,29 @@ async def handle_alias_route(  # noqa: PLR0915
                             )
                         break
                     if probe_failure_exc is None:
-                        if deferred_session_owner_stream:
-                            # Release single-flight coordination as soon as
-                            # provider response acceptance succeeds. Ownership
-                            # promotion and authoritative success callbacks
-                            # remain deferred until the stream finalizer has
-                            # validated the complete response.
-                            if intent is not None:
-                                intent.complete()
-                                alias_routing_state.publication_intents.remove(intent)
-                            return response
-                        else:
+                        if not deferred_session_owner_stream:
                             await _commit_candidate_success()
+                        if (
+                            candidate.get("provider") == _CODEX_ZAI_CODING_PLAN_PROVIDER
+                            and admission_lease is not None
+                            and admission.defer_coding_plan_stream_release(
+                                response, admission_lease
+                            )
+                        ):
+                            admission_lease = None
+                        if deferred_session_owner_stream and intent is not None:
+                            # Only single-flight coordination ends here. The
+                            # wire finalizer still owns the admission lease.
+                            intent.complete()
+                            alias_routing_state.publication_intents.remove(intent)
                         return response
 
+                    if (
+                        candidate.get("provider") == _CODEX_ZAI_CODING_PLAN_PROVIDER
+                        and attempted_provider_call
+                        and getattr(probe_failure_exc, "_aawm_provider_returned", False) is True
+                    ):
+                        _record_coding_plan_throttle(probe_failure_exc, attempt_record, candidate)
                     early_pre_commit_error_class = (
                         _classify_kimi_code_auto_agent_probe_failure(
                             _get_safe_kimi_code_probe_failure_metadata(

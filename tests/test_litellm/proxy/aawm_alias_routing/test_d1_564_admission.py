@@ -230,6 +230,61 @@ async def test_confirmed_exhaustion_returns_exact_reset_structured_429() -> None
 
 
 @pytest.mark.asyncio
+async def test_coding_plan_slots_count_pins_separately_from_token_weight(monkeypatch):
+    import litellm
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_responses_wire import (
+        OpenAIResponsesWireDisposition,
+        OpenAIResponsesWireTrace,
+    )
+
+    primary = {"provider": "zai_coding_plan", "model": "zai_coding_plan/glm-5.4"}
+    flash = {**primary, "model": "zai_coding_plan/glm-5.3-flash"}
+    monkeypatch.setitem(litellm.model_cost[primary["model"]], "max_parallel_requests", 2)
+    fresh = {"zai_fresh_dispatch": True, "lane_key": "work"}
+    reserve = admission.reserve_provider_lane_admission
+    with patch.object(admission.durable, "get_aawm_alias_routing_dual_cache", return_value=None):
+        first = await reserve(candidate=primary, selection=fresh, units=3)
+        pin = await reserve(candidate=primary, selection={"lane_key": "sota-zai"})
+        assert first.allowed and pin.allowed
+        trace = OpenAIResponsesWireTrace()
+        assert admission.defer_coding_plan_stream_release(SimpleNamespace(wire_trace=trace), first.lease)
+        full = await reserve(candidate=primary, selection=fresh)
+        assert not full.allowed and full.limit_scope == "model_concurrency"
+        assert full.model_inflight == 2
+        assert (await reserve(candidate=flash, selection=fresh)).allowed
+        assert (await reserve(candidate=primary, selection={"in_flight_session": True})).allowed
+        await admission.release_provider_lane_admission(pin.lease)
+        await trace.finalize_prefetch_abort(OpenAIResponsesWireDisposition.CANCELLED)
+        assert (await reserve(candidate=primary, selection=fresh)).allowed
+
+
+def test_coding_plan_429_preserves_bounded_provider_evidence():
+    import httpx
+
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as lpe
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.candidate_loop import (
+        _record_coding_plan_throttle,
+    )
+
+    url = "https://api.z.ai/api/coding/paas/v4/chat/completions"
+    response = httpx.Response(
+        429, request=httpx.Request("POST", url),
+        json={"error": {"code": "1305", "message": "private provider detail"}},
+        headers={"Retry-After": "17"},
+    )
+    wrapped = HTTPException(status_code=429, detail="mapped")
+    wrapped.__cause__ = httpx.HTTPStatusError("rate", request=response.request, response=response)
+    lpe._mark_zai_coding_plan_provider_response(wrapped, target_url=url)
+    attempt = {}
+    _record_coding_plan_throttle(wrapped, attempt, {"provider": "zai_coding_plan"})
+    assert attempt == {
+        "zai_business_code": 1305,
+        "zai_reset_after_seconds": 17,
+        "zai_throttle_kind": "capacity",
+    }
+
+
+@pytest.mark.asyncio
 async def test_redis_unavailable_degrades_open_without_queue() -> None:
     candidate = _candidate()
     selection = _selection(candidate)
@@ -601,6 +656,57 @@ def _make_services(
         raise_redispatch_fn=_raise_redispatch,
     )
     return services, perform_mock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_coding_plan_full_model_only_reselects_fresh_sessions(monkeypatch, pinned):
+    from dataclasses import replace
+
+    import litellm
+
+    primary = {
+        "provider": "zai_coding_plan", "model": "zai_coding_plan/glm-5.4",
+        "route_family": "codex_zai_coding_plan_chat_completions_adapter",
+    }
+    other = {
+        "provider": "alibaba_token_plan", "model": "alibaba_token_plan/glm-5.4",
+        "route_family": "codex_alibaba_token_plan_chat_completions_adapter",
+    }
+    monkeypatch.setitem(litellm.model_cost[primary["model"]], "max_parallel_requests", 1)
+    monkeypatch.setattr(admission.durable, "get_aawm_alias_routing_dual_cache", lambda: None)
+    request = Request({"type": "http", "method": "POST", "headers": [], "path": "/v1/responses"})
+    services, perform = _make_services(selection={})
+    seen = []
+
+    async def select(**kwargs):
+        excluded = kwargs["excluded_candidate_keys"]
+        assert len(seen) < 2
+        candidate = other if primary["model"] in excluded else primary
+        seen.append(candidate["provider"])
+        return _selection(
+            candidate, session_key=None, lane_key=candidate["provider"],
+            cooldown_key=candidate["model"], request_mode="fresh",
+            selection_reason="session_owner_pin" if pinned else "first_available",
+            in_flight_session=pinned,
+        )
+
+    await admission.reserve_provider_lane_admission(candidate=primary)
+    response = await handle_alias_route(
+        replace(services, select_candidate_fn=select),
+        alias_family="codex_auto_agent", alias_model="work", request=request,
+        prepared_request_body={"model": "work", "input": "hi"},
+        max_candidate_attempts=1,
+        get_active_cooldown_state_fn=AsyncMock(return_value=(0.0, "none")),
+        attempts_metadata_key="aawm_alias_attempts",
+        skipped_candidates_metadata_key="aawm_alias_skipped",
+        no_candidate_detail="none", log_label="Codex",
+    )
+    assert response.status_code == 200
+    perform.assert_awaited_once()
+    assert perform.await_args.kwargs["candidate"]["provider"] == (
+        "zai_coding_plan" if pinned else "alibaba_token_plan"
+    )
 
 
 @pytest.mark.asyncio

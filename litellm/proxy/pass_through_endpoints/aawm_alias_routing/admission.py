@@ -23,7 +23,7 @@ import math
 import os
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Mapping, MutableMapping, Optional
 
@@ -125,6 +125,8 @@ class AdmissionDecision:
     exhaustion_kind: Optional[str] = None
     quota_period: Optional[str] = None
     inflight_after: Optional[int] = None
+    model_inflight: int | None = None
+    model_limit: int | None = None
     max_in_flight: Optional[int] = None
     detail_code: str = "aawm_provider_lane_admission_denied"
     input_tokens: int = 0
@@ -956,6 +958,8 @@ if requested_input == nil or requested_output == nil or requested_unified == nil
 end
 
 local all = redis.call('HGETALL', inflight_hash)
+local model_count = 0
+local model_limit = tonumber(requested['model_limit']) or 0
 local current_weighted = 0
 local current_input = 0
 local current_output = 0
@@ -984,6 +988,9 @@ for i = 1, #all, 2 do
       redis.call('HDEL', inflight_hash, existing_lease)
       redis.call('DEL', existing_lease)
     else
+      if requested['counted_model'] and existing['counted_model'] == requested['counted_model'] then
+        model_count = model_count + 1
+      end
       current_weighted = current_weighted + existing_weighted
       current_input = current_input + existing_input
       current_output = current_output + existing_output
@@ -1001,9 +1008,12 @@ local function deny(code)
   else
     redis.call('EXPIRE', inflight_hash, ttl)
   end
-  return {code, current_weighted}
+  return {code, current_weighted, model_count}
 end
 
+if model_limit > 0 and model_count >= model_limit then
+  return deny(-8)
+end
 if (current_weighted + weighted_units) > max_in_flight then
   return deny(0)
 end
@@ -1024,7 +1034,7 @@ end
 redis.call('HSET', inflight_hash, lease_key, payload)
 redis.call('SET', lease_key, payload, 'EX', ttl)
 redis.call('EXPIRE', inflight_hash, ttl)
-return {1, current_weighted + weighted_units}
+return {1, current_weighted + weighted_units, model_count + 1}
 """
 
 
@@ -1151,6 +1161,7 @@ def _local_reserve(
     max_unified_tokens: int,
     max_large_context_in_flight: int,
     reserved_interactive_capacity: int,
+    counted_model: str | None = None,
     now_epoch: Optional[float] = None,
 ) -> AdmissionDecision:
     _reclaim_expired_local_leases(now_epoch=now_epoch)
@@ -1251,6 +1262,7 @@ def _local_reserve(
     }
     now = time.time() if now_epoch is None else float(now_epoch)
     _local_leases[reservation_token] = {
+        "counted_model": counted_model,
         "lane_fingerprint": lane_fingerprint,
         "units": units,
         "reservation_token": reservation_token,
@@ -1431,6 +1443,7 @@ def _decision_from_reserve_code(
         -5: "output",
         -6: "unified",
         -7: "concurrency",
+        -8: "model_concurrency",
     }
     if code in denial_scope_by_code:
         return AdmissionDecision(
@@ -1482,6 +1495,20 @@ def _decision_from_reserve_code(
         reserved_interactive_capacity=reserved_interactive_capacity,
     )
 
+def _coding_plan_model_limit(candidate: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """The Coding Plan adapter resolves one configured credential across aliases."""
+    if candidate.get("provider") != "zai_coding_plan":
+        return None, None
+    import litellm
+
+    model = str(candidate.get("model") or "").removeprefix("zai_coding_plan/").lower()
+    info = litellm.model_cost.get(f"zai_coding_plan/{model}") or {}
+    limit = info.get("max_parallel_requests")
+    if type(limit) is int and limit > 0:
+        return model, limit
+    return None, None
+
+
 async def reserve_provider_lane_admission(  # noqa: PLR0915
     *,
     candidate: Mapping[str, Any],
@@ -1509,10 +1536,14 @@ async def reserve_provider_lane_admission(  # noqa: PLR0915
         lane_key = _clean_str(candidate.get("codex_oauth_lane_key")) or _clean_str(
             candidate.get("lane_key")
         )
+    counted_model, model_limit = _coding_plan_model_limit(candidate)
+    # Count actual calls separately from the existing weighted token budget.
+    # Pinned work occupies a slot but is never displaced by the new-session gate.
+    enforce_limit = model_limit if (selection or {}).get("zai_fresh_dispatch") else None
     lane_fingerprint = build_provider_account_lane_fingerprint(
         provider=provider,
         account_hash=account_hash,
-        lane_key=lane_key,
+        lane_key=None if counted_model else lane_key,
     )
 
     input_tokens, output_tokens, unified_tokens = estimate_provider_lane_tokens(
@@ -1610,7 +1641,27 @@ async def reserve_provider_lane_admission(  # noqa: PLR0915
     if redis_cache is None:
         if allow_local_fallback:
             # Unconfigured Redis (tests / memory mode): local accounting only.
+            if counted_model:
+                _reclaim_expired_local_leases(now_epoch=now_epoch)
+                model_count = sum(
+                    lease.get("counted_model") == counted_model
+                    and lease.get("lane_fingerprint") == lane_fingerprint
+                    for lease in _local_leases.values()
+                )
+                if enforce_limit and model_count >= enforce_limit:
+                    return AdmissionDecision(
+                        allowed=False,
+                        reason=AdmissionDenyReason.CAPACITY_UNAVAILABLE.value,
+                        lane_fingerprint=lane_fingerprint,
+                        provider=provider,
+                        account_hash=account_hash,
+                        limit_scope="model_concurrency",
+                        model_inflight=model_count,
+                        model_limit=model_limit,
+                        detail_code="aawm_provider_lane_capacity_unavailable",
+                    )
             decision = _local_reserve(
+                counted_model=counted_model,
                 lane_fingerprint=lane_fingerprint,
                 units=reserve_units,
                 max_in_flight=cap,
@@ -1638,6 +1689,11 @@ async def reserve_provider_lane_admission(  # noqa: PLR0915
                 selection=selection,
                 now_epoch=now_epoch,
             )
+            if counted_model:
+                decision = replace(
+                    decision, model_limit=model_limit,
+                    model_inflight=model_count + int(decision.allowed),
+                )
             return decision
         return AdmissionDecision(
             allowed=True,
@@ -1708,6 +1764,8 @@ async def reserve_provider_lane_admission(  # noqa: PLR0915
             "capacity_class": capacity_class,
             "large_context": large_context,
             "reserved_interactive": reserved_interactive,
+            **({"counted_model": counted_model, "model_limit": enforce_limit or 0}
+               if counted_model else {}),
             "original_max_in_flight": original_cap,
             "max_in_flight": cap,
             "max_input_tokens": max_input_tokens,
@@ -1789,6 +1847,8 @@ async def reserve_provider_lane_admission(  # noqa: PLR0915
         max_large_context_in_flight=max_large_context_in_flight,
         reserved_interactive_capacity=reserved_interactive_capacity,
     )
+    if counted_model and isinstance(result, (list, tuple)) and len(result) > 2:
+        decision = replace(decision, model_limit=model_limit, model_inflight=int(result[2]))
     record_provider_lane_admission_warning(
         decision=decision,
         candidate=candidate,
@@ -1796,6 +1856,20 @@ async def reserve_provider_lane_admission(  # noqa: PLR0915
         now_epoch=now_epoch,
     )
     return decision
+
+
+def defer_coding_plan_stream_release(response: Any, lease: AdmissionLease) -> bool:
+    """Hold the slot until the shared Responses wire finalizes or disconnects."""
+    trace = getattr(response, "wire_trace", None)
+    register = getattr(trace, "register_post_finalization_callback", None)
+    if not callable(register) or getattr(trace, "finalized", False):
+        return False
+
+    async def release(_snapshot: dict[str, Any]) -> None:
+        await release_provider_lane_admission(lease)
+
+    register(release)
+    return True
 
 
 async def release_provider_lane_admission(
@@ -1948,6 +2022,9 @@ def attach_admission_metadata(
     decision: AdmissionDecision,
 ) -> None:
     """Stamp safe admission fields onto selection/attempt records."""
+    if decision.model_limit is not None:
+        target["admission_model_limit"] = decision.model_limit
+        target["admission_model_inflight"] = decision.model_inflight
     target["admission_decision"] = decision.reason
     target["admission_lane_fingerprint"] = decision.lane_fingerprint
     target["admission_allowed"] = bool(decision.allowed)

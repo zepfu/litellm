@@ -1204,6 +1204,7 @@
         }
     },
     "zai_coding_plan/glm-5.3-flash": {
+        "max_parallel_requests": 50,
         "comment": "Z.AI Coding Plan subscription route; per-request invoice cost is not exposed as public per-token pricing.",
         "custom_tool_function_adapters": [
             "apply_patch"
@@ -1262,6 +1263,7 @@
         "supports_tool_choice": true
     },
     "zai_coding_plan/glm-5.4": {
+        "max_parallel_requests": 30,
         "comment": "Z.AI Coding Plan subscription route; per-request invoice cost is not exposed as public per-token pricing.",
         "custom_tool_function_adapters": [
             "apply_patch"
