@@ -2941,8 +2941,9 @@ failure.
 
 ## Langfuse OTLP delivery
 
-Alpha sets `AAWM_LANGFUSE_OTLP=1` on the existing `langfuse` callback for
-successes and failures. When the same Langfuse logger handles both sync and
+Alpha and the shared dev and production configuration set
+`AAWM_LANGFUSE_OTLP=1` on the existing `langfuse` callback for successes and
+failures. When the same Langfuse logger handles both sync and
 async pass-through success, only the async handler exports the request.
 Each request sends its generation and diagnostic children together to
 `/api/public/otel/v1/traces` with ingestion version 4. Continuations retain
@@ -2975,8 +2976,10 @@ restart, connection failures before transmission get up to 13 attempts with
 about a minute of backoff. Shutdown drains the queue without extending the
 usual three attempts. Failed batches log counts, status and digests only.
 Partial rejection stops retries to avoid duplicating accepted spans. For
-rollback while Langfuse is dual, remove the OTLP switch and restore the prior
-failure callback list in the target configuration. Verify a new classic
+rollback while Langfuse is dual, mount the previous configuration on the
+affected proxy with its previous image. Restore the prior callback list and
+omit the OTLP switch. Keep the other proxy’s config mount unchanged even if
+both usually read `litellm-dev-config.yaml`. Verify a new classic
 generation and keep OTLP history readable. Restore dual writes on both
 Langfuse services before reverting an exporter after cutover.
 
