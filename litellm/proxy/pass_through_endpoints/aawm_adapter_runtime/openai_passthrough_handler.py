@@ -749,12 +749,15 @@ class BaseOpenAIPassThroughHandler:
                 ) = rt.drop_unsupported_codex_request_params_fn(
                     prepared_request_body
                 )
-                (
-                    prepared_request_body,
-                    _codex_unsupported_input_items,
-                ) = rt.drop_unsupported_codex_input_items_fn(
-                    prepared_request_body
-                )
+                # Managed Responses verifies delivered reasoning before its
+                # own provider preparation removes unsupported input items.
+                if not (is_managed_oa_xai_request and is_responses_endpoint):
+                    (
+                        prepared_request_body,
+                        _codex_unsupported_input_items,
+                    ) = rt.drop_unsupported_codex_input_items_fn(
+                        prepared_request_body
+                    )
                 if is_managed_oa_xai_request or is_grok_native_model:
                     (
                         prepared_request_body,

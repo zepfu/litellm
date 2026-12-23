@@ -615,14 +615,21 @@ class TestBaseHandlerDispatch:
     def test_xai_context_overrides_provider(self, codex_client):
         endpoint_func = AsyncMock(return_value="xai-ok")
         create_fn = MagicMock(return_value=endpoint_func)
+        reasoning = {"type": "reasoning", "encrypted_content": "issued"}
+        body = {"model": "oa_xai/grok-4.7", "input": [reasoning]}
+
+        async def prepare_managed(received, **kwargs):
+            assert received["input"] == [reasoning]
+            received["input"] = []
+            return True, "https://api.x.ai", "xai-key"
+
         install_runtime(
             _make_runtime(
-                get_request_body_fn=AsyncMock(return_value={"model": "oa_xai/grok-4.7"}),
+                get_request_body_fn=AsyncMock(return_value=body),
                 is_oa_xai_request_body_fn=lambda body: True,
                 request_uses_codex_native_auth_fn=lambda req: codex_client,
-                prepare_oa_xai_passthrough_request_fn=AsyncMock(
-                    return_value=(True, "https://api.x.ai", "xai-key")
-                ),
+                drop_unsupported_codex_input_items_fn=lambda data: ({**data, "input": []}, []),
+                prepare_oa_xai_passthrough_request_fn=prepare_managed,
                 create_pass_through_route_fn=create_fn,
             )
         )
