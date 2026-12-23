@@ -2665,6 +2665,18 @@ class LangFuseLogger:
                         if key.lower() not in ["authorization", "cookie", "referer"]:
                             clean_headers[key] = value
 
+            # OTLP stores session identity on each observation. An existing
+            # classic trace does not need an update to retain that identity.
+            from litellm.integrations.langfuse.aawm_otel import OtlpLangfuse
+
+            if isinstance(self.Langfuse, OtlpLangfuse) and not trace_params.get("session_id"):
+                if level == "ERROR" and not session_id:
+                    context = clean_metadata.get("aawm_route_rollup_context")
+                    if isinstance(context, dict):
+                        session_id = context.get("session_id")
+                if isinstance(session_id, str) and session_id.strip():
+                    trace_params["session_id"] = session_id
+
             # The two envelopes have independent fit budgets. Measure the
             # same unmasked prompt once without reusing either fitted value.
             shared_input_bytes = None

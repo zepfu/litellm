@@ -71,7 +71,12 @@ def test_logger_preserves_identity_content_cost_and_diagnostic_links(monkeypatch
     try:
         send(logger)
         send(
-            logger, generation_id="next", parent_observation_id="original-generation", mask_input=True, mask_output=True
+            logger,
+            existing_trace_id=TRACE,
+            generation_id="next",
+            parent_observation_id="original-generation",
+            mask_input=True,
+            mask_output=True,
         )
         logger.Langfuse.flush()
     finally:
@@ -98,6 +103,7 @@ def test_logger_preserves_identity_content_cost_and_diagnostic_links(monkeypatch
     assert json.loads(attrs["langfuse.observation.usage_details"]["stringValue"])["total"] == 11
     assert json.loads(attrs["langfuse.observation.cost_details"]["stringValue"])["total"] == 0.02
     masked = {a["key"]: a["value"] for a in continuation["attributes"]}
+    assert masked["session.id"]["stringValue"] == "session"
     for key in ("input", "output"):
         assert masked["langfuse.observation." + key]["stringValue"] == "redacted-by-litellm"
 
@@ -222,7 +228,7 @@ def test_registered_proxy_callback_selects_transport_after_prompt_initialization
                     "model": "test",
                     "call_type": "completion",
                     "litellm_call_id": TRACE,
-                    "litellm_params": {"metadata": {}},
+                    "litellm_params": {"metadata": {"aawm_route_rollup_context": {"session_id": "error-session"}}},
                     "exception": "fixture failure",
                 },
                 None,
@@ -232,7 +238,11 @@ def test_registered_proxy_callback_selects_transport_after_prompt_initialization
         )
         active.Langfuse.flush()
         assert [r.url.path for r in requests] == ["/api/public/otel/v1/traces"]
-        assert b"fixture failure" in gzip.decompress(requests[0].content)
+        raw = gzip.decompress(requests[0].content)
+        assert b"fixture failure" in raw
+        failed = json.loads(raw)["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        attrs = {item["key"]: item["value"] for item in failed["attributes"]}
+        assert attrs["session.id"]["stringValue"] == "error-session"
         monkeypatch.delenv("AAWM_LANGFUSE_OTLP")
         assert callback(*args).Langfuse is original.Langfuse
     finally:

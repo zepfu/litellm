@@ -2944,8 +2944,10 @@ failure.
 Alpha sets `AAWM_LANGFUSE_OTLP=1` on the existing `langfuse` callback for
 successes and failures. When the same Langfuse logger handles both sync and
 async pass-through success, only the async handler exports the request.
-Each request sends its generation and diagnostic
-children together to `/api/public/otel/v1/traces` with ingestion version 4.
+Each request sends its generation and diagnostic children together to
+`/api/public/otel/v1/traces` with ingestion version 4. Continuations retain
+the supplied session ID. Failed calls without an explicit session use the
+session recorded in the route context when available.
 The generation is the root unless the request identifies a parent. Langfuse
 uses the root observation input and output for classic reads when they match
 the trace. Separate values survive independent fitting. Leave the second
