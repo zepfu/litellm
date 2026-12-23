@@ -294,6 +294,45 @@ async def test_issued_reasoning_proof_rejects_non_native_grok_producer() -> None
         )
 
 
+@pytest.mark.asyncio
+async def test_managed_xai_resume_requires_every_delivered_reasoning_item(tmp_path):
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import xai_oauth as xai
+
+    record = xai.XaiOAuthAccountRecord(
+        label="managed", auth_path=tmp_path / "oauth.json", scope="test",
+        priority=1, enabled=True, expected_account_identity="test", declaration_order=0,
+    )
+    account = xai.build_xai_oauth_selected_account(record)
+    owner = {"state": "owned", "attributes": _full_attrs(
+        provider="xai", model="grok-4.7", route_family="xai_oauth",
+        account_label=account.label, account_hash=account.account_hash,
+        account_lane=account.lane_key, account_scope=account.scope_identity,
+    )}
+    item = {"type": "reasoning", "encrypted_content": "delivered"}
+    request = MagicMock()
+    with (
+        _patch_dual(_FakeRedisCache()),
+        patch.object(sa, "resolve_canonical_session_identity", return_value="thread") as identity,
+        patch.object(sa, "get_session_owner_record", AsyncMock(return_value=(owner, "key", None))),
+        patch.object(xai, "select_xai_oauth_account_record", return_value=record),
+    ):
+        observe = xai.managed_reasoning_observer("thread", account)
+        await observe("response.output_item.done", {"item": item})
+        resolve = xai.resolve_xai_oauth_direct_continuation_account
+        assert await resolve(request, {"input": [item]}) == account
+        for body in (
+            {"input": [item, {**item, "encrypted_content": "foreign"}]},
+            {"input": [item], "previous_response_id": "unknown"},
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await resolve(request, body)
+            assert exc.value.status_code == 409
+        identity.return_value = "other-thread"
+        with pytest.raises(HTTPException) as exc:
+            await resolve(request, {"input": [item]})
+        assert exc.value.status_code == 409
+
+
 def _full_attrs(**over: Any) -> dict[str, Any]:
     base = {
         "provider": "openai",

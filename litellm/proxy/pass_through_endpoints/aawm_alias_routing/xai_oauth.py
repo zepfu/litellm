@@ -7,8 +7,9 @@ client metadata, and bearer material are never accepted as an account binding.
 from __future__ import annotations
 
 import os
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Mapping, Optional
+from typing import Any, Optional
 
 from fastapi import HTTPException, Request
 
@@ -615,6 +616,69 @@ def _raise_xai_oauth_direct_continuation_redispatch(
     )
 
 
+def managed_reasoning_observer(
+    identity: str, account: XaiOAuthSelectedAccount
+) -> Callable[[str, dict[str, Any]], Awaitable[None]]:
+    """Remember only a digest of reasoning actually delivered over ASGI."""
+    from . import session_affinity as sa
+    from .lane_keys import _CODEX_AUTO_AGENT_SESSION_AFFINITY_TTL_SECONDS
+
+    async def observe(event: str, payload: dict[str, Any]) -> None:
+        item = payload.get("item")
+        if event != "response.output_item.done" or not isinstance(item, dict):
+            return
+        encrypted = item.get("encrypted_content")
+        if item.get("type") != "reasoning" or not isinstance(encrypted, str) or not encrypted:
+            return
+        cache, error = await sa._get_redis_cache()
+        if cache is not None and not error:
+            await cache.async_set_cache(
+                key=sa._issued_reasoning_cache_key(account.lane_key, identity, encrypted),
+                value={"managed_xai": True},
+                ttl=_CODEX_AUTO_AGENT_SESSION_AFFINITY_TTL_SECONDS,
+                raise_on_error=True,
+            )
+
+    return observe
+
+
+async def _managed_reasoning_matches(
+    body: Mapping[str, Any], identity: str, lane: str
+) -> bool:
+    """Require proof for every reasoning item. Reject other unproven state."""
+    from . import session_affinity as sa
+
+    items = body.get("input")
+    if not isinstance(items, list):
+        return False
+    remaining = []
+    proofs: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "reasoning":
+            remaining.append(item)
+            continue
+        encrypted = item.get("encrypted_content")
+        if not isinstance(encrypted, str) or not encrypted:
+            return False
+        if _xai_oauth_request_has_continuation_state(
+            {k: v for k, v in item.items() if k != "type"}
+        ):
+            return False
+        proofs.add(sa._issued_reasoning_cache_key(lane, identity, encrypted))
+    if not proofs or _xai_oauth_request_has_continuation_state({**body, "input": remaining}):
+        return False
+    cache, error = await sa._get_redis_cache()
+    if cache is None or error:
+        return False
+    try:
+        for key in proofs:
+            if await cache.async_get_cache(key=key) != {"managed_xai": True}:
+                return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
 async def resolve_xai_oauth_direct_continuation_account(
     request: Request,
     request_body: Mapping[str, Any],
@@ -711,10 +775,17 @@ async def resolve_xai_oauth_direct_continuation_account(
             ),
         )
 
-    # Session ownership is keyed by canonical session and currently carries no
-    # exact submitted continuation identifier. It cannot prove that this
-    # provider-owned response belongs to the durable xAI account, so do not
-    # select inventory or load credentials as a fallback.
+    lane = _clean_string(owner_attributes.get("account_lane"))
+    if lane and await _managed_reasoning_matches(request_body, session_identity, lane):
+        selected = _candidate_selected_account({
+            "xai_oauth_account_label": owner_attributes.get("account_label"),
+            "xai_oauth_account_hash": owner_attributes.get("account_hash"),
+            "xai_oauth_scope_identity": owner_attributes.get("account_scope"),
+            "xai_oauth_lane_key": lane,
+        })
+        if selected is not None:
+            return selected
+
     _raise_xai_oauth_direct_continuation_redispatch(
         request=request,
         session_identity=session_identity,

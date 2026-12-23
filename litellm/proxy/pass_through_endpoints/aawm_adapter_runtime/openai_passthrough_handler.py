@@ -1441,6 +1441,27 @@ class BaseOpenAIPassThroughHandler:
                         request_body=xai_validation_body,
                     ),
                 )
+                if (
+                    managed_xai_oauth_request
+                    and isinstance(response, StreamingResponse)
+                    and canonical_session_identity
+                ):
+                    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_candidate_calls import (
+                        _bind_xai_responses_wire_stream,
+                    )
+                    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.xai_oauth import (
+                        get_bound_xai_oauth_selected_account,
+                        managed_reasoning_observer,
+                    )
+
+                    account = get_bound_xai_oauth_selected_account(request)
+                    if account is not None:
+                        response = _bind_xai_responses_wire_stream(
+                            response, request=request, adapter_model=adapter_model
+                        )
+                        response.wire_trace.register_body_delivery_callback(
+                            managed_reasoning_observer(canonical_session_identity, account)
+                        )
                 if grok_native_oauth_request and isinstance(response, StreamingResponse):
                     response = _bind_xai_responses_wire_stream(
                         response, request=request, adapter_model=adapter_model
