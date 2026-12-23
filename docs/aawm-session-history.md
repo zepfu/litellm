@@ -2960,7 +2960,13 @@ trace and observation IDs for score writes. Generation metadata retains
 and, when present, `aawm_original_parent_id`. An attempt without a generation
 ID uses its call ID and start time in nanoseconds.
 
-The queue holds at most 1,024 requests or 32 MiB per exporter. During a web
+The queue holds at most 1,024 requests or 32 MiB per exporter. After one
+batch (4 MiB) accumulates, it compresses new requests in memory and still
+sizes outgoing batches by uncompressed bytes. After an upload read timeout,
+the exporter checks the project’s v2 observations for the exact span IDs.
+It retries only after two complete reads show none of the batch. A partial
+or unconfirmed receipt produces a terminal diagnostic for reconciliation.
+A stalled endpoint can still exhaust the bounded queue. During a web
 restart, connection failures before transmission get up to 13 attempts with
 about a minute of backoff. Shutdown drains the queue without extending the
 usual three attempts. Failed batches log counts, status and digests only.

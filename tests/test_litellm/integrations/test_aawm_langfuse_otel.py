@@ -239,3 +239,67 @@ def test_registered_proxy_callback_selects_transport_after_prompt_initialization
         active.Langfuse.shutdown()
         cache.cache_clear()
         http.close()
+
+
+def test_stalled_upload_drains_compressible_backlog_without_oversizing_batches(monkeypatch):
+    from threading import Event
+
+    from litellm.integrations.langfuse import aawm_otel
+
+    monkeypatch.setattr(aawm_otel, "_MAX_PENDING_BYTES", 32 * 1024)
+    monkeypatch.setattr(aawm_otel, "_MAX_BATCH_BYTES", 8 * 1024)
+    monkeypatch.setenv("LANGFUSE_FLUSH_AT", "4")
+    blocked, release = Event(), Event()
+    received = []
+
+    def receive(request):
+        spans = json.loads(gzip.decompress(request.content))["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        received.append([s["spanId"] for s in spans])
+        if len(received) == 1:
+            blocked.set()
+            assert release.wait(10)
+        return httpx.Response(200, json={})
+
+    client = exporter(receive)
+    try:
+        for index in range(17):
+            client.trace(id=TRACE).generation(name="generation", id=str(index), input="x" * 5000, start_time=START)
+            if index == 1:
+                assert blocked.wait(10)
+    finally:
+        release.set()
+        client.shutdown()
+    assert received == [[otlp_span_id(TRACE, str(index))] for index in range(17)]
+
+
+@pytest.mark.parametrize("receipt,posts", [("complete", 1), ("partial", 1), ("unknown", 1), ("absent", 2)])
+def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt, posts):
+    monkeypatch.setattr("litellm.integrations.langfuse.aawm_otel.time.sleep", lambda _: None)
+    attempts = []
+    reads = []
+    trace = otlp_trace_id(TRACE)
+    rows = [{"traceId": trace, "id": otlp_span_id(trace, value)} for value in ("first", "second")]
+
+    def receive(request):
+        if request.method == "POST":
+            attempts.append(request.content)
+            if len(attempts) == 1:
+                raise httpx.ReadTimeout("sensitive")
+            return httpx.Response(200, json={})
+        reads.append(request.url)
+        assert request.url.path == "/api/public/v2/observations"
+        if receipt == "unknown":
+            return httpx.Response(503)
+        data = {"complete": rows, "partial": rows[:1], "absent": []}[receipt]
+        return httpx.Response(200, json={"data": data, "meta": {}})
+
+    client = exporter(receive)
+    with caplog.at_level(logging.ERROR, logger="langfuse"):
+        for value in ("first", "second"):
+            client.trace(id=TRACE).generation(name="test", id=value, start_time=START)
+        client.flush()
+        client.shutdown()
+    assert len(attempts) == posts and attempts[0] == attempts[-1]
+    assert reads and (receipt != "absent" or len(reads) == 2)
+    assert ("delivery failed" in caplog.text) == (receipt in {"partial", "unknown"})
+    assert "sensitive" not in caplog.text and trace not in caplog.text

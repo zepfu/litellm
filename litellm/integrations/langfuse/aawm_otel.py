@@ -11,9 +11,10 @@ import os
 import re
 import threading
 import time
+import zlib
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -194,16 +195,26 @@ class _Trace:
         return self
 
 
-def _failure(reason: str, batch: list[tuple[str, int, bytes]], status: int = 0) -> None:
+class _Pending(NamedTuple):
+    digest: str
+    spans: int
+    payload: bytes
+    raw_size: int
+
+    def unpack(self) -> bytes:
+        return self.payload if self.raw_size == len(self.payload) else zlib.decompress(self.payload)
+
+
+def _failure(reason: str, batch: list[_Pending], status: int = 0) -> None:
     _log.error(
         "Langfuse OTLP delivery failed (%s, HTTP %d, %d spans)",
         reason,
         status,
-        sum(item[1] for item in batch),
+        sum(item.spans for item in batch),
         extra={
             "langfuse_upload_batch_size": len(batch),
-            "langfuse_upload_batch_id": _digest("".join(item[0] for item in batch)),
-            "langfuse_upload_trace_digests": [item[0] for item in batch],
+            "langfuse_upload_batch_id": _digest("".join(item.digest for item in batch)),
+            "langfuse_upload_trace_digests": [item.digest for item in batch],
             "langfuse_upload_outcome": "terminal_sdk_error",
             "langfuse_upload_exception_type": reason,
             "langfuse_upload_statuses": [status] if status else [],
@@ -230,13 +241,14 @@ class OtlpLangfuse:
         self._sdk = sdk
         self._http = httpx_client
         self._url = host.rstrip("/") + "/api/public/otel/v1/traces"
+        self._observations_url = host.rstrip("/") + "/api/public/v2/observations"
         self._auth = httpx.BasicAuth(public_key, secret_key)
         self._timeout = float(os.environ.get("LANGFUSE_TIMEOUT", "20"))
         self.environment = os.getenv("LITELLM_LANGFUSE_TRACE_ENVIRONMENT") or os.getenv("LANGFUSE_TRACING_ENVIRONMENT")
         self.release = release
         self._interval = flush_interval
         self._limit = max(1, min(int(os.getenv("LANGFUSE_FLUSH_AT", "15")), 100))
-        self._queue: deque[tuple[str, int, bytes]] = deque()
+        self._queue: deque[_Pending] = deque()
         self._pending_bytes = 0
         self._condition = threading.Condition()
         self._closing = self._busy = self._flushing = False
@@ -253,7 +265,15 @@ class OtlpLangfuse:
     def enqueue(self, spans: list[dict]) -> None:
         digest = _digest(spans[0]["traceId"])
         payload = _json(spans).encode()[1:-1]
-        item = (digest, len(spans), payload)
+        raw_size = len(payload)
+        # Keep compression off the normal request path and outside the queue lock.
+        with self._condition:
+            backlog = self._pending_bytes >= _MAX_BATCH_BYTES
+        if backlog:
+            packed = zlib.compress(payload, level=1)
+            if len(packed) < raw_size:
+                payload = packed
+        item = _Pending(digest, len(spans), payload, raw_size)
         with self._condition:
             if self._closing or len(self._queue) >= 1024 or self._pending_bytes + len(payload) > _MAX_PENDING_BYTES:
                 _failure("shutdown" if self._closing else "queue_full", [item])
@@ -280,12 +300,12 @@ class OtlpLangfuse:
                 batch = []
                 size = 0
                 while self._queue and len(batch) < self._limit:
-                    length = len(self._queue[0][2])
+                    length = self._queue[0].raw_size
                     if batch and size + length > _MAX_BATCH_BYTES:
                         break
                     size += length
                     batch.append(self._queue.popleft())
-                self._pending_bytes -= size
+                self._pending_bytes -= sum(len(item.payload) for item in batch)
                 self._busy = True
             try:
                 self._send(batch)
@@ -297,10 +317,46 @@ class OtlpLangfuse:
                     self._busy = False
                     self._condition.notify_all()
 
-    def _send(self, batch: list[tuple[str, int, bytes]]) -> None:
+    def _check_timeout(self, body: bytes) -> str:
+        # A stalled POST can finish after its client times out. Allow for the
+        # worker flush interval, then match the exact span IDs before replay.
+        spans = json.loads(gzip.decompress(body))["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        wanted = {(s["traceId"], s["spanId"]) for s in spans}
+        ids = sorted({trace for trace, _ in wanted})
+        condition = {"type": "stringOptions", "column": "traceId", "operator": "any of", "value": ids}
+        params = {"fields": "core", "limit": 500, "filter": _json([condition])}
+        absent = 0
+        for delay in (3, 5, 8, 8, 8, 8, 8, 8):
+            if self._closing:
+                return "timeout_unconfirmed"
+            time.sleep(delay)
+            try:
+                response = self._http.get(
+                    self._observations_url, auth=self._auth, params=params, timeout=4, follow_redirects=False
+                )
+                response.raise_for_status()
+                page = response.json()
+                seen = {(s["traceId"], s["id"]) for s in page["data"]}
+                if wanted <= seen:
+                    return "delivered"
+                if page["meta"].get("cursor"):
+                    return "timeout_unconfirmed"
+                if wanted & seen:
+                    return "partial_delivery"
+                absent += 1
+                if absent == 2:
+                    return "absent"
+            except (httpx.TimeoutException, httpx.NetworkError):
+                continue
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in {408, 429, 500, 502, 503, 504}:
+                    break
+        return "timeout_unconfirmed"
+
+    def _send(self, batch: list[_Pending]) -> None:
         body = gzip.compress(
             b'{"resourceSpans":[{"scopeSpans":[{"scope":{"name":"litellm.aawm"},"spans":['
-            + b",".join(item[2] for item in batch)
+            + b",".join(item.unpack() for item in batch)
             + b"]}]}]}",
             compresslevel=1,
         )
@@ -321,6 +377,13 @@ class OtlpLangfuse:
                         "x-langfuse-ingestion-version": "4",
                     },
                 )
+            except httpx.ReadTimeout:
+                outcome = self._check_timeout(body)
+                if outcome == "delivered":
+                    return
+                if outcome != "absent" or attempt >= 2:
+                    _failure("ReadTimeout" if outcome == "absent" else outcome, batch)
+                    return
             except httpx.TransportError as exc:
                 if attempt >= 2 and (
                     not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
