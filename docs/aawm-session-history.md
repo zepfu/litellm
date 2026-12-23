@@ -2995,6 +2995,10 @@ The switch is independent of the live proxy exporter.
   cursors. Keep the same filters on resume. A 404 means that the endpoint
   is unavailable. An empty result can mean ingestion lag. Check the queues
   and repeat the same bounded lookup before classifying a trace as missing.
+- Runtime identity recovery scopes each v4 span ID to its trace. Resume
+  `backfill_session_history_runtime_identity.py` with the complete
+  `clickhouse_last_cursor_id` as one quoted `--clickhouse-resume-after-id`
+  argument. Keep the same project and read mode.
 - ClickHouse recovery, runtime identity, rate limits and quality scoring use
   project-scoped generations in `default.events_full`. Garage recovery uses
   the path in `default.events_core` and matches both trace and span within

@@ -19,7 +19,7 @@ Typical local usage:
 
 ClickHouse fetch is keyset-paginated (RR-072). Large histories should use
 `--clickhouse-page-size` (default 1000) and can resume after a partial run with
-`--clickhouse-resume-after-id <last_observation_id>`. Optional
+`--clickhouse-resume-after-id <clickhouse_last_cursor_id>`. Optional
 `--clickhouse-max-pages` (positive integer) caps one invocation. PostgreSQL
 temp-table loads use `--insert-batch-size` (default 1000). Auth is resolved
 once in ``main()`` and threaded through preflight/fetch (not re-derived per
@@ -421,11 +421,7 @@ def _build_observation_identity_page_query(
     limit: int,
     cursor_id: Optional[str] = None,
 ) -> str:
-    """Build one paged GENERATION observation query (ORDER BY id + LIMIT).
-
-    Keyset pagination on ``o.id`` keeps pages stable and resumable without
-    OFFSET scan cost (RR-072).
-    """
+    """Page by observation ID, breaking v4 span ID ties by physical trace."""
     if limit < 1:
         raise ValueError("clickhouse page limit must be >= 1")
 
@@ -451,16 +447,26 @@ def _build_observation_identity_page_query(
         "length(o.metadata['requester_metadata']) > 0"
         ")",
     ]
-    if cursor_id:
+    if cursor_id and v4.enabled() and cursor_id.startswith("v4:"):
+        pair = json.loads(cursor_id[3:])
+        if not isinstance(pair, list) or len(pair) != 2 or not all(
+            isinstance(part, str) and part for part in pair
+        ):
+            raise ValueError("Invalid v4 identity cursor")
+        span, trace = map(_sql_string_literal, pair)
+        predicates.append(f"(o.id, o.trace_id) > ({span}, {trace})")
+    elif cursor_id:
         predicates.append(f"o.id > {_sql_string_literal(cursor_id)}")
 
     where_sql = " AND ".join(predicates)
     join = "LEFT JOIN traces AS t ON t.id = o.trace_id AND t.is_deleted = 0"
     environment = "t.environment"
+    order = "o.id ASC"
     if v4.enabled():
         join = ""
         environment = "o.environment"
         where_sql = where_sql.replace("t.environment", environment)
+        order += ", o.trace_id ASC, o.event_ts DESC LIMIT 1 BY o.trace_id, o.id"
     return f"""
 SELECT
   o.id AS observation_id,
@@ -471,7 +477,7 @@ SELECT
 FROM {v4.observations_sql()} AS o
 {join}
 WHERE {where_sql}
-ORDER BY o.id ASC{v4.newest()}
+ORDER BY {order}
 LIMIT {int(limit)}
 FORMAT JSONEachRow
 """
@@ -538,11 +544,8 @@ def _iter_observation_identity_pages(
 ) -> Iterable[list[ObservationIdentity]]:
     """Yield one page of derived observation identities at a time.
 
-    Uses keyset pagination (``o.id > cursor`` + LIMIT) so large histories do not
-    require one unbounded HTTP response (RR-072). Callers should consume and
-    persist each page before requesting the next so peak Python retention stays
-    O(page size). Cross-page de-duplication relies on the stable ``o.id`` keyset
-    cursor; only page-local de-duplication is retained for malformed responses.
+    Consume each page before requesting the next to bound Python memory.
+    Use the physical trace for pagination before restoring the original ID.
     """
     page_size = int(getattr(args, "clickhouse_page_size", 1000) or 1000)
     if page_size < 1:
@@ -578,11 +581,17 @@ def _iter_observation_identity_pages(
             page_identities: list[ObservationIdentity] = []
             for row in rows:
                 observation_id = _clean(row.get("observation_id"))
-                if observation_id is not None:
-                    page_last_id = observation_id
-                if observation_id is None or observation_id in page_seen:
+                if observation_id is None:
                     continue
-                page_seen.add(observation_id)
+                page_last_id = observation_id
+                if v4.enabled():
+                    trace = _clean(row.get("trace_id"))
+                    if not trace:
+                        raise ValueError("Missing v4 trace ID for runtime identity")
+                    page_last_id = "v4:" + json.dumps([observation_id, trace])
+                if page_last_id in page_seen:
+                    continue
+                page_seen.add(page_last_id)
                 item = _observation_identity_from_row(
                     row,
                     derive_environment_from_port=bool(
@@ -660,10 +669,11 @@ def _iter_batches(items: Sequence[Any], batch_size: int) -> Iterable[Sequence[An
 def _create_temp_identity_tables(
     cur: psycopg.Cursor,
 ) -> None:
+    key = "observation_id, trace_id" if v4.enabled() else "observation_id"
     cur.execute(
-        """
+        f"""
 CREATE TEMPORARY TABLE tmp_session_history_runtime_identity_obs (
-    observation_id text primary key,
+    observation_id text,
     trace_id text,
     litellm_environment text,
     litellm_version text,
@@ -674,7 +684,8 @@ CREATE TEMPORARY TABLE tmp_session_history_runtime_identity_obs (
     client_user_agent text,
     port_environment text,
     port_host text,
-    call_id text
+    call_id text,
+    PRIMARY KEY ({key})
 ) ON COMMIT DROP
 """
     )
@@ -926,6 +937,7 @@ def _insert_temp_rows(
 
 
 def _matched_cte(correct_default_environment_from_port: bool) -> str:
+    trace_scope = "AND src.trace_id = sh.trace_id" if v4.enabled() else ""
     default_env_clause = (
         " OR (coalesce(litellm_environment, '') = 'default' "
         "AND n_port_environment IS NOT NULL)"
@@ -954,6 +966,7 @@ WITH matched AS (
   FROM public.session_history sh
   LEFT JOIN tmp_session_history_runtime_identity_obs src
     ON src.observation_id = sh.metadata->>'source_observation_id'
+    {trace_scope}
   LEFT JOIN (
     SELECT *, count(*) OVER (PARTITION BY coalesce(call_id, observation_id)) AS matches
     FROM tmp_session_history_runtime_identity_obs
@@ -1096,7 +1109,7 @@ def _parse_args() -> argparse.Namespace:
         default=1000,
         help=(
             "ClickHouse page size (LIMIT) for observation identity fetch. "
-            "Pages use keyset pagination on observation id (RR-072)."
+            "V4 pages use both span ID and trace ID."
         ),
     )
     parser.add_argument(
@@ -1112,8 +1125,8 @@ def _parse_args() -> argparse.Namespace:
         "--clickhouse-resume-after-id",
         default=None,
         help=(
-            "Resume ClickHouse keyset pagination after this observation id "
-            "(exclusive). Useful after a partial/timeout run."
+            "Resume after the reported clickhouse_last_cursor_id. "
+            "Use the same read mode and project."
         ),
     )
     parser.add_argument(

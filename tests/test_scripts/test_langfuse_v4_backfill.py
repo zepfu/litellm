@@ -73,6 +73,31 @@ def test_recover_call_and_runtime_identity_without_losing_physical_score_subject
     )
 
 
+def test_runtime_identity_keeps_reused_spans_in_distinct_traces(generation, monkeypatch):
+    traces = [generation["traceId"], v4.otlp_trace_id("another")]
+    rows = [
+        {
+            "observation_id": generation["id"],
+            "trace_id": trace,
+            "trace_environment": environment,
+        }
+        for trace, environment in zip(traces, ("alpha", "dev"))
+    ]
+    args = SimpleNamespace(
+        clickhouse_page_size=2,
+        clickhouse_max_pages=1,
+        clickhouse_timeout_seconds=10,
+        derive_environment_from_port=False,
+        correct_default_environment_from_port=False,
+    )
+    monkeypatch.setattr(identity, "_request_clickhouse_rows", lambda *a, **kw: rows)
+    result = identity._fetch_observation_identities(args, {})
+    assert [(r.trace_id, r.litellm_environment) for r in result] == [
+        (traces[0], "alpha"),
+        (traces[1], "dev"),
+    ]
+
+
 def test_observation_page_scope_cursor_and_disabled_endpoint(generation, monkeypatch):
     def read(path, params):
         assert path == "/api/public/v2/observations"
