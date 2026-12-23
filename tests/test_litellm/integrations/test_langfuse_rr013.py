@@ -279,3 +279,21 @@ def test_rr013_direct_log_helper_accepts_measured_total(
     )
     assert seen["measured_total_size_bytes"] == 123
     assert seen["max_event_size_bytes"] == 999
+
+
+def test_shared_input_preserves_independent_trace_and_generation_limits() -> None:
+    prompt = [{"role": "user", "content": 'λ"界' * 200}]
+    trace = {"id": "trace", "input": prompt}
+    generation = {**_small_generation_params(), "input": prompt, "output": "x" * 800}
+    limit = langfuse_mod._json_size_bytes(trace) + 150
+    for event in (trace, generation):
+        options: dict[str, Any] = {"trace_id": "trace", "call_type": "completion", "max_event_size_bytes": limit}
+        expected = langfuse_mod._fit_and_audit_langfuse_event_params(event, **options)
+        actual = langfuse_mod._fit_and_audit_langfuse_event_params(
+            event, shared_input_bytes=langfuse_mod._json_size_bytes(prompt), **options
+        )
+        assert actual == expected
+        if event is trace:
+            assert actual[0]["input"] == prompt
+        else:
+            assert actual[0]["input"] != prompt

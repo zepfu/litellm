@@ -270,6 +270,10 @@ the first timestamp for equivalent usage and provider-cache spans. A new call,
 a different response or a change in diagnostic metadata gets a separate span.
 Other timing spans retain their individual events.
 
+LiteLLM measures a shared unmasked input once for the initial Langfuse size
+check. The trace and generation still fit their own event limits and retain
+their own input fields for API reads and history recovery.
+
 Live in-flight transfer state is a separate contract from durable
 `session_history` rows. Query
 [`GET /internal/aawm/session-transfer-status`](aawm-session-transfer-status.md)

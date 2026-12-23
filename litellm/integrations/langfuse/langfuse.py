@@ -552,7 +552,7 @@ def _build_langfuse_input_shape_hash_summary(
     return summary
 
 
-def _json_size_bytes(value: Any) -> int:
+def _try_json_size_bytes(value: Any) -> "int | None":
     try:
         serialized_value = json.dumps(
             value,
@@ -561,8 +561,15 @@ def _json_size_bytes(value: Any) -> int:
             separators=(",", ":"),
         )
     except Exception:
-        serialized_value = f"<unserializable:{type(value).__name__}>"
+        return None
     return len(serialized_value.encode("utf-8"))
+
+
+def _json_size_bytes(value: Any) -> int:
+    measured = _try_json_size_bytes(value)
+    if measured is None:
+        return len(f"<unserializable:{type(value).__name__}>".encode())
+    return measured
 
 
 def _stable_langfuse_metadata_hash(value: Any) -> str:
@@ -1787,6 +1794,7 @@ def _fit_and_audit_langfuse_event_params(
     call_type: Optional[str],
     max_event_size_bytes: Optional[int] = None,
     input_shape_hash_only: Optional[bool] = None,
+    shared_input_bytes: "int | None" = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """Fit an event payload and audit size using a single shared measurement.
 
@@ -1796,7 +1804,17 @@ def _fit_and_audit_langfuse_event_params(
     reuse the size for both stages when the payload is under the fit target.
     """
     max_bytes = max_event_size_bytes or _get_langfuse_max_event_size_bytes()
-    measured_size_bytes = _json_size_bytes(event_params)
+    if shared_input_bytes is None:
+        measured_size_bytes = _json_size_bytes(event_params)
+    else:
+        # Compact JSON has no surrounding whitespace. Substitute null for
+        # the shared input and adjust just its four bytes in each envelope.
+        envelope_bytes = _try_json_size_bytes({**event_params, "input": None})
+        measured_size_bytes = (
+            _json_size_bytes(event_params)
+            if envelope_bytes is None
+            else envelope_bytes - 4 + shared_input_bytes
+        )
     fitted_params, fit_summary = _fit_langfuse_generation_params_to_event_size(
         event_params,
         max_event_size_bytes=max_bytes,
@@ -2631,11 +2649,18 @@ class LangFuseLogger:
                         if key.lower() not in ["authorization", "cookie", "referer"]:
                             clean_headers[key] = value
 
+            # The two envelopes have independent fit budgets. Measure the
+            # same unmasked prompt once without reusing either fitted value.
+            shared_input_bytes = None
+            if input is not None and not mask_input and trace_params.get("input") is input:
+                shared_input_bytes = _try_json_size_bytes(input)
+
             (
                 trace_params,
                 trace_fit_summary,
             ) = _fit_and_audit_langfuse_event_params(
                 trace_params,
+                shared_input_bytes=shared_input_bytes,
                 trace_id=trace_id,
                 call_type=f"{kwargs.get('call_type', 'completion')}.trace",
             )
@@ -2836,6 +2861,7 @@ class LangFuseLogger:
                 input_truncation_summary,
             ) = _fit_and_audit_langfuse_event_params(
                 generation_params,
+                shared_input_bytes=shared_input_bytes,
                 trace_id=trace_id,
                 call_type=cast(Optional[str], kwargs.get("call_type")),
             )
