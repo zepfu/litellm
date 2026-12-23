@@ -304,7 +304,10 @@ class OtlpLangfuse:
             + b"]}]}]}",
             compresslevel=1,
         )
-        for attempt in range(3):
+        # A web recreation can leave the endpoint unbound for tens of seconds.
+        # Extend backoff only when no request reached the server.
+        deadline = time.monotonic() + 65
+        for attempt in range(13):
             try:
                 response = self._http.post(
                     self._url,
@@ -318,8 +321,13 @@ class OtlpLangfuse:
                         "x-langfuse-ingestion-version": "4",
                     },
                 )
-            except httpx.TransportError:
-                if attempt == 2:
+            except httpx.TransportError as exc:
+                if attempt >= 2 and (
+                    not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                    or self._closing
+                    or attempt == 12
+                    or time.monotonic() >= deadline
+                ):
                     raise
             else:
                 status = response.status_code
@@ -336,10 +344,10 @@ class OtlpLangfuse:
                     ):
                         _failure("partial_rejection", batch, status)
                     return
-                if status not in {408, 429, 500, 502, 503, 504} or attempt == 2:
+                if status not in {408, 429, 500, 502, 503, 504} or attempt >= 2:
                     _failure("http_failure", batch, status)
                     return
-            time.sleep(0.25 * (2**attempt))
+            time.sleep(min(0.25 * (2**attempt), 8))
 
     def flush(self) -> None:
         with self._condition:

@@ -2960,8 +2960,10 @@ trace and observation IDs for score writes. Generation metadata retains
 and, when present, `aawm_original_parent_id`. An attempt without a generation
 ID uses its call ID and start time in nanoseconds.
 
-The queue holds at most 1,024 requests or 32 MiB per exporter. Shutdown
-drains it. A failed batch records counts, status and digests without payloads.
+The queue holds at most 1,024 requests or 32 MiB per exporter. During a web
+restart, connection failures before transmission get up to 13 attempts with
+about a minute of backoff. Shutdown drains the queue without extending the
+usual three attempts. Failed batches log counts, status and digests only.
 Partial rejection stops retries to avoid duplicating accepted spans. For
 rollback while Langfuse is dual, remove the OTLP switch and restore the prior
 failure callback list in the target configuration. Verify a new classic

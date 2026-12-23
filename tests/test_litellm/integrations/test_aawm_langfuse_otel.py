@@ -138,6 +138,29 @@ def test_shutdown_retries_transient_error_without_replaying_partial_rejection(co
     assert "private response" not in caplog.text and "sensitive input" not in caplog.text and TRACE not in caplog.text
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_web_restart_retries_unconnected_batch_with_a_finite_budget(monkeypatch, caplog, recovers):
+    delays = []
+    attempts = []
+
+    def receive(request):
+        attempts.append(request.content)
+        if recovers and sum(delays) >= 30:
+            return httpx.Response(200, json={})
+        raise httpx.ConnectError("private failure")
+
+    monkeypatch.setattr("litellm.integrations.langfuse.aawm_otel.time.sleep", delays.append)
+    client = exporter(receive)
+    with caplog.at_level(logging.ERROR, logger="langfuse"):
+        client.trace(id=TRACE).generation(name="test", input="sensitive", start_time=START)
+        client.flush()
+        client.shutdown()
+    assert 30 <= sum(delays) <= 65
+    assert len(set(attempts)) == 1
+    assert ("delivery failed" in caplog.text) is not recovers
+    assert "private failure" not in caplog.text and "sensitive" not in caplog.text
+
+
 def test_failure_has_distinct_attempt_identity_and_redacted_status():
     bodies = []
 
