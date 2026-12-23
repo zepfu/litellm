@@ -234,7 +234,11 @@ The current alpha alias YAML exposes these test paths:
   Astra as the last candidate. Codex can also select the
   concrete `gpt-6.1-sol` model through alpha's Responses passthrough.
 - `sota-xai` orders native xAI/OIDC `xai/grok-4.7`, then managed
-  xAI/OAuth `oa_xai/grok-4.7`. Cursor Agent
+  xAI/OAuth `oa_xai/grok-4.7`. Direct Codex Responses requests for
+  `oa_xai/` models use the managed xAI account even when the client sends
+  Codex authentication headers. Continuations retain the bound xAI account.
+  Unavailable managed credentials return a local 503 before provider dispatch.
+  Cursor Agent
   `cursor_agent/cursor-grok-4.7-high` stays on `sota-cursor`.
   `UserMessageAction.requestContext` is official schema field 2. For a fresh
   clean alias dispatch, LiteLLM intentionally sends it as an empty message

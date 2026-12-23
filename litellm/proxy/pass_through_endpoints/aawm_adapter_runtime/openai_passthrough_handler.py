@@ -67,6 +67,21 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
 
 
+def _managed_xai_credential_error() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={
+            "error": {
+                "message": "A managed xAI OAuth credential is unavailable.",
+                "type": "authentication_error",
+                "code": "xai_oauth_credential_unavailable",
+            },
+            "failure_phase": "credential_readiness",
+            "attempted_provider_call": False,
+        },
+    )
+
+
 def _watermark_endpoint_from_path(*parts: Any) -> str:
     combined = " ".join(
         str(part or "") for part in parts if part is not None
@@ -362,24 +377,28 @@ class BaseOpenAIPassThroughHandler:
         request_body: dict[str, Any],
     ) -> Optional[tuple[str, str, dict[str, Any], str]]:
         rt = BaseOpenAIPassThroughHandler._get_runtime()
-        (
-            prepared_oa_xai,
-            oa_xai_api_base,
-            oa_xai_api_key,
-        ) = await rt.prepare_oa_xai_passthrough_request_fn(
-            request_body,
-            request=request,
-            sanitize_responses_request=rt.is_openai_responses_endpoint_fn(
-                endpoint
-            ),
-        )
-        if not prepared_oa_xai:
+        try:
+            prepared, oa_xai_api_base, oa_xai_api_key = (
+                await rt.prepare_oa_xai_passthrough_request_fn(
+                    request_body,
+                    request=request,
+                    sanitize_responses_request=rt.is_openai_responses_endpoint_fn(
+                        endpoint
+                    ),
+                )
+            )
+        except ValueError as exc:
+            from litellm.proxy.pass_through_endpoints.providers.common import (
+                _is_xai_oauth_credential_readiness_failure,
+            )
+
+            if not _is_xai_oauth_credential_readiness_failure(exc):
+                raise
+            raise _managed_xai_credential_error() from None
+        if not prepared:
             return None
         if oa_xai_api_base is None or oa_xai_api_key is None:
-            raise Exception(
-                "OpenAI passthrough requests for xAI OAuth models require "
-                "a managed xAI OAuth credential."
-            )
+            raise _managed_xai_credential_error()
 
         request_body["model"] = rt.to_xai_native_passthrough_model_fn(
             request_body.get("model")
@@ -591,6 +610,9 @@ class BaseOpenAIPassThroughHandler:
                     request=request,
                 )
             )
+            is_managed_oa_xai_request = rt.is_oa_xai_request_body_fn(
+                prepared_request_body
+            )
             is_grok_native_model = rt.is_grok_native_oauth_request_body_fn(
                 prepared_request_body
             )
@@ -599,6 +621,7 @@ class BaseOpenAIPassThroughHandler:
                 and codex_auto_agent_alias_model is None
                 and not direct_nous_request
                 and not direct_zai_coding_plan_request
+                and not is_managed_oa_xai_request
                 and not (is_responses_endpoint and is_grok_native_model)
             ):
                 from litellm.proxy.pass_through_endpoints.aawm_alias_routing.codex_oauth import (
@@ -628,9 +651,6 @@ class BaseOpenAIPassThroughHandler:
                         endpoint=endpoint,
                     )
                 )
-            is_managed_oa_xai_request = rt.is_oa_xai_request_body_fn(
-                prepared_request_body
-            )
             if is_managed_oa_xai_request:
                 canonical_managed_oa_xai_request_body = copy.deepcopy(
                     prepared_request_body

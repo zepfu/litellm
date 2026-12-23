@@ -35,6 +35,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 import litellm
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -436,27 +437,34 @@ class TestPrepareOaXaiContext:
         install_runtime(_make_runtime())
         result = asyncio.run(
             BaseOpenAIPassThroughHandler._prepare_openai_oa_xai_context(
+                request=_fake_request("POST"),
                 endpoint="/v1/responses",
                 request_body={"model": "test"},
             )
         )
         assert result is None
 
-    def test_fail_closed_on_missing_credential(self):
+    @pytest.mark.parametrize("failure", [None, ValueError("xAI OAuth credential file not found")])
+    def test_fail_closed_on_missing_credential(self, failure):
         install_runtime(
             _make_runtime(
                 prepare_oa_xai_passthrough_request_fn=AsyncMock(
-                    return_value=(True, None, None)
+                    return_value=(True, None, None), side_effect=failure
                 )
             )
         )
-        with pytest.raises(Exception, match="managed xAI OAuth credential"):
+        with pytest.raises(HTTPException, match="managed xAI OAuth credential") as caught:
             asyncio.run(
                 BaseOpenAIPassThroughHandler._prepare_openai_oa_xai_context(
+                    request=_fake_request("POST"),
                     endpoint="/v1/responses",
                     request_body={"model": "test"},
                 )
             )
+
+        assert caught.value.status_code == 503
+        assert caught.value.detail["attempted_provider_call"] is False
+        assert caught.value.detail["failure_phase"] == "credential_readiness"
 
     def test_success_returns_tuple(self):
         install_runtime(
@@ -469,6 +477,7 @@ class TestPrepareOaXaiContext:
         )
         result = asyncio.run(
             BaseOpenAIPassThroughHandler._prepare_openai_oa_xai_context(
+                request=_fake_request("POST"),
                 endpoint="/v1/responses",
                 request_body={"model": "grok-3"},
             )
@@ -602,11 +611,15 @@ class TestBaseHandlerDispatch:
         )
         assert result is dispatched
 
-    def test_xai_context_overrides_provider(self):
+    @pytest.mark.parametrize("codex_client", [False, True])
+    def test_xai_context_overrides_provider(self, codex_client):
         endpoint_func = AsyncMock(return_value="xai-ok")
         create_fn = MagicMock(return_value=endpoint_func)
         install_runtime(
             _make_runtime(
+                get_request_body_fn=AsyncMock(return_value={"model": "oa_xai/grok-4.7"}),
+                is_oa_xai_request_body_fn=lambda body: True,
+                request_uses_codex_native_auth_fn=lambda req: codex_client,
                 prepare_oa_xai_passthrough_request_fn=AsyncMock(
                     return_value=(True, "https://api.x.ai", "xai-key")
                 ),
@@ -625,8 +638,8 @@ class TestBaseHandlerDispatch:
             )
         )
         call_kwargs = create_fn.call_args
-        assert call_kwargs.kwargs.get("egress_credential_family") == "xai"
-        assert call_kwargs.kwargs.get("expected_target_family") == "xai"
+        assert call_kwargs.kwargs.get("egress_credential_family") == "xai_oauth"
+        assert call_kwargs.kwargs.get("expected_target_family") == "xai_oauth_api"
         assert call_kwargs.kwargs["_forward_headers"] is False
         assert call_kwargs.kwargs["custom_llm_provider"] == (
             litellm.LlmProviders.XAI.value
@@ -664,8 +677,10 @@ class TestBaseHandlerDispatch:
                             "parameters": {
                                 "type": "object",
                                 "properties": {
-                                    "message": {"type": "string"}
+                                    "message": {"type": "string"},
+                                    "task_name": {"type": "string"},
                                 },
+                                "required": ["task_name", "message"],
                             },
                         }
                     ],
@@ -678,7 +693,10 @@ class TestBaseHandlerDispatch:
                     "call_id": "call_direct_continuation",
                     "namespace": "collaboration",
                     "name": "spawn_agent",
-                    "arguments": '{"message":"continue"}',
+                    "arguments": json.dumps({
+                        "task_name": "review",
+                        "message": json.dumps({"cfg047": 1, "encoding": "text", "text": "continue"}),
+                    }),
                 },
                 {
                     "type": "function_call_output",
@@ -691,6 +709,8 @@ class TestBaseHandlerDispatch:
         canonical_snapshot = deepcopy(request_body)
         response_body = {
             "id": "resp_direct_oa_xai_result",
+            "object": "response",
+            "created_at": 1700000000,
             "status": "completed",
             "model": "xai/grok-4.6",
             "output": [
@@ -699,7 +719,10 @@ class TestBaseHandlerDispatch:
                     "id": item_id,
                     "call_id": call_id,
                     "name": "spawn_agent",
-                    "arguments": '{"message":"inspect"}',
+                    "arguments": json.dumps({
+                        "task_name": "review",
+                        "message": json.dumps({"cfg047": 1, "encoding": "text", "text": "inspect"}),
+                    }),
                 }
             ],
         }
@@ -808,6 +831,7 @@ class TestBaseHandlerDispatch:
         install_runtime(
             _make_runtime(
                 request_uses_codex_native_auth_fn=lambda request: True,
+                is_grok_native_oauth_request_body_fn=lambda body: True,
                 prepare_grok_native_oauth_passthrough_request_fn=AsyncMock(
                     return_value=(
                         True,
@@ -845,7 +869,7 @@ class TestBaseHandlerDispatch:
             litellm.LlmProviders.XAI.value
         )
         assert route_kwargs["custom_headers"] == {"x-grok-auth": "oauth"}
-        assert route_kwargs["egress_credential_family"] == "xai"
+        assert route_kwargs["egress_credential_family"] == "xai_grok_oidc"
         adapt_custom.assert_not_called()
         adapt_namespace.assert_not_called()
         validate_response.assert_not_awaited()
@@ -1259,6 +1283,7 @@ class TestBuildRuntimeFromHost:
 
             result = asyncio.run(
                 BaseOpenAIPassThroughHandler._prepare_openai_oa_xai_context(
+                    request=_fake_request("POST"),
                     endpoint="/v1/responses",
                     request_body={"model": "grok"},
                 )
