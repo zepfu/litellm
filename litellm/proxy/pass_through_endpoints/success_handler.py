@@ -11,6 +11,9 @@ from litellm.integrations.aawm_session_history.pc16_cache_accounting import (
     _PC16_SEND_TOKEN,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.langfuse.langfuse_prompt_management import (
+    LangfusePromptManagement,
+)
 from litellm.litellm_core_utils.redact_messages import (
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
@@ -852,7 +855,17 @@ class PassThroughEndpointLogging:
                         exc,
                     )
 
+        async_callbacks = logging_obj.get_combined_callback_list(
+            dynamic_success_callbacks=logging_obj.dynamic_async_success_callbacks,
+            global_callbacks=litellm._async_success_callback,
+        )
         for callback in sync_callbacks:
+            # The Langfuse sync method forwards to its async method. YAML
+            # registers the same instance in both lists for pass-through.
+            if isinstance(callback, LangfusePromptManagement) and any(
+                callback is other for other in async_callbacks
+            ):
+                continue
             log_success_event = getattr(callback, "log_success_event", None)
             if callable(log_success_event):
                 self._bind_pc16_provider_send_receipt(logging_obj, current_kwargs)
@@ -864,10 +877,6 @@ class PassThroughEndpointLogging:
                     end_time,
                 )
 
-        async_callbacks = logging_obj.get_combined_callback_list(
-            dynamic_success_callbacks=logging_obj.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
         for callback in async_callbacks:
             # Isolate each async callback so one failure cannot abort later
             # callbacks or pass_through_async_success_handler route-rollup work.

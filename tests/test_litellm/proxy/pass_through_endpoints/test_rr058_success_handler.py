@@ -392,3 +392,34 @@ async def test_handle_logging_preserves_redaction_before_callbacks(monkeypatch) 
     assert seen_results == [{"text": "redacted-by-litellm"}]
     # Payload build still happens once from the pre-callback path.
     logging_obj._build_standard_logging_payload.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync,asynchronous", [(True, True), (False, True), (True, False)])
+async def test_langfuse_passthrough_emits_once_per_registered_logger(sync, asynchronous):
+    from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
+
+    logger = MagicMock(spec=LangfusePromptManagement)
+    logger.logging_hook.side_effect = lambda kwargs, result, call_type: (kwargs, result)
+    logger.async_logging_hook.side_effect = lambda **kw: (kw["kwargs"], kw["result"])
+    logger.async_log_success_event = AsyncMock()
+    logging_obj = _base_logging_obj(
+        sync_callbacks=[logger] if sync else [],
+        async_callbacks=[logger] if asynchronous else [],
+    )
+    start = datetime.now()
+    with patch(
+        "litellm.proxy.pass_through_endpoints.success_handler.thread_pool_executor.submit",
+        side_effect=lambda func, *args: func(*args),
+    ):
+        await PassThroughEndpointLogging()._handle_logging(
+            logging_obj=logging_obj,
+            standard_logging_response_object={"ok": True},
+            result="",
+            start_time=start,
+            end_time=start + timedelta(seconds=1),
+            cache_hit=False,
+            model="test",
+            litellm_params={"metadata": {}},
+        )
+    assert logger.async_log_success_event.await_count + logger.log_success_event.call_count == 1
