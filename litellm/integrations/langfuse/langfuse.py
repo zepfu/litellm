@@ -2020,11 +2020,27 @@ class LangFuseLogger:
         self.Langfuse: Langfuse = self.safe_init_langfuse_client(parameters)
 
         if not self.is_mock_mode and Version(self.langfuse_sdk_version).major == 2:
-            from litellm.integrations.langfuse.upload_evidence import (
-                observe_langfuse_uploads,
-            )
+            if os.getenv("AAWM_LANGFUSE_OTLP") == "1":
+                from litellm.integrations.langfuse.aawm_otel import OtlpLangfuse
 
-            observe_langfuse_uploads(self.Langfuse)
+                self.Langfuse = cast(
+                    Langfuse,
+                    OtlpLangfuse(
+                        self.Langfuse,
+                        host=self.langfuse_host,
+                        public_key=self.public_key,
+                        secret_key=self.secret_key,
+                        httpx_client=self.langfuse_client,
+                        flush_interval=self.langfuse_flush_interval,
+                        release=self.langfuse_release,
+                    ),
+                )
+            else:
+                from litellm.integrations.langfuse.upload_evidence import (
+                    observe_langfuse_uploads,
+                )
+
+                observe_langfuse_uploads(self.Langfuse)
 
         # set the current langfuse project id in the environ
         # this is used by Alerting to link to the correct project

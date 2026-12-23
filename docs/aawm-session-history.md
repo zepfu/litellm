@@ -2939,6 +2939,35 @@ request-scoped terminal marker prevents the pre-raise event from producing a
 second sanitized terminal error line if the outer error path observes the same
 failure.
 
+## Langfuse OTLP delivery
+
+Alpha sets `AAWM_LANGFUSE_OTLP=1` on the existing `langfuse` callback for
+successes and failures. Each request sends its generation and diagnostic
+children together to `/api/public/otel/v1/traces` with ingestion version 4.
+The generation is the root unless the request identifies a parent. Langfuse
+uses the root observation input and output for classic reads when they match
+the trace. Separate values survive independent fitting. Leave the second
+`langfuse_otel` callback disabled to avoid duplicate exports.
+
+For recovery, try the original identifier for historical records and use
+`otlp_trace_id` and `otlp_span_id` from `litellm.integrations.langfuse.aawm_otel`
+for OTLP records. The exporter removes UUID separators and normalizes valid
+nonzero hex IDs to lowercase. Other trace IDs use the first 32 hex characters
+of SHA-256 over `litellm-trace:<original>`. Other observation IDs use the first
+16 over `litellm-span:<normalized trace ID>:<original>`. Use the returned
+trace and observation IDs for score writes. Generation metadata retains
+`aawm_original_trace_id`, `aawm_original_generation_id`, `litellm_call_id`
+and, when present, `aawm_original_parent_id`. An attempt without a generation
+ID uses its call ID and start time in nanoseconds.
+
+The queue holds at most 1,024 requests or 32 MiB per exporter. Shutdown
+drains it. A failed batch records counts, status and digests without payloads.
+Partial rejection stops retries to avoid duplicating accepted spans. For
+rollback while Langfuse is dual, remove the OTLP switch and restore the prior
+failure callback list in the target configuration. Verify a new classic
+generation and keep OTLP history readable. Restore dual writes on both
+Langfuse services before reverting an exporter after cutover.
+
 ## Langfuse Event Size Fitting
 
 Before enqueueing a Langfuse generation, LiteLLM estimates the serialized event

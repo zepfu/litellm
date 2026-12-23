@@ -320,7 +320,7 @@ model_list:
 litellm_settings:
   drop_params: true
   success_callback: ["litellm.integrations.aawm_agent_identity.aawm_agent_identity_instance", "langfuse", "litellm.integrations.aawm_payload_capture.aawm_payload_capture_instance"]
-  failure_callback: ["litellm.integrations.aawm_agent_identity.aawm_agent_identity_instance"]
+  failure_callback: ["litellm.integrations.aawm_agent_identity.aawm_agent_identity_instance", "langfuse"]
   model_group_settings:
     forward_client_headers_to_llm_api:
       - "claude-sonnet-4-6"
@@ -354,6 +354,7 @@ general_settings:
       cost_per_request: 0.0
 
 environment_variables:
+  AAWM_LANGFUSE_OTLP: "1"
   LITELLM_KIMI_NATIVE_CONTRACT_PATH: "/run/aawm/kimi-descriptor/native-contract.json"
   LITELLM_KIMI_NATIVE_CONTRACT_REQUIRED: "true"
   AAWM_CAPTURE_RESPONSES_FAILURE_EVIDENCE: "1"

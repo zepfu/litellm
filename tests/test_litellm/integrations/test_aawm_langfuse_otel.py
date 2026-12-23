@@ -1,0 +1,163 @@
+"""Exercise the callback on the OTLP wire without a running proxy or credentials."""
+
+import gzip
+import json
+import logging
+from datetime import datetime, timezone
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from litellm.integrations.langfuse.aawm_otel import OtlpLangfuse, otlp_span_id, otlp_trace_id
+from litellm.integrations.langfuse.langfuse import LangFuseLogger
+
+TRACE = "ee7fe928-5b4a-4711-b234-276bec9ea960"
+START = datetime(2026, 12, 20, 1, 2, 3, 123456, tzinfo=timezone.utc)
+
+
+def exporter(handler):
+    return OtlpLangfuse(
+        Mock(),
+        host="https://langfuse.invalid/",
+        public_key="public",
+        secret_key="private",
+        httpx_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        flush_interval=20,
+    )
+
+
+def send(logger, **extra):
+    logger._log_langfuse_v2(
+        user_id="operator",
+        metadata={
+            "trace_id": TRACE,
+            "generation_id": "original-generation",
+            "tags": ["alpha", "test"],
+            "session_id": "session",
+            "repository": "repo",
+            "langfuse_spans": [{"name": "cache", "metadata": {"cached": 3}}],
+            **extra,
+        },
+        litellm_params={},
+        input={"prompt": "only-once"},
+        output="response",
+        start_time=START,
+        end_time=START,
+        kwargs={
+            "call_type": "responses",
+            "model": "test-model",
+            "response_cost": 0.02,
+            "standard_logging_object": {"metadata": {}, "prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+        },
+        optional_params={},
+        response_obj=None,
+        level="DEFAULT",
+        litellm_call_id="original-call",
+    )
+
+
+def test_logger_preserves_identity_content_cost_and_diagnostic_links(monkeypatch):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={})
+
+    logger = LangFuseLogger.__new__(LangFuseLogger)
+    logger.langfuse_sdk_version = "2.59.7"
+    monkeypatch.setattr(logger, "_supports_prompt", lambda: False)
+    logger.Langfuse = exporter(handler)
+    try:
+        send(logger)
+        send(
+            logger, generation_id="next", parent_observation_id="original-generation", mask_input=True, mask_output=True
+        )
+        logger.Langfuse.flush()
+    finally:
+        logger.Langfuse.shutdown()
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.url.path == "/api/public/otel/v1/traces"
+    assert request.headers["x-langfuse-ingestion-version"] == "4"
+    raw = gzip.decompress(request.content)
+    assert raw.count(b"only-once") == 1
+    root, child, continuation, diagnostic = json.loads(raw)["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert root["traceId"] == TRACE.replace("-", "") == child["traceId"]
+    assert root["spanId"] == otlp_span_id(TRACE, "original-generation")
+    assert root["spanId"] == child["parentSpanId"] == continuation["parentSpanId"]
+    assert diagnostic["parentSpanId"] == continuation["spanId"]
+    assert child["spanId"] != diagnostic["spanId"]
+    assert root["startTimeUnixNano"].endswith("123456000")
+    attrs = {a["key"]: a["value"] for a in root["attributes"]}
+    meta = json.loads(attrs["langfuse.observation.metadata"]["stringValue"])
+    assert meta["aawm_original_trace_id"] == TRACE
+    assert meta["aawm_original_generation_id"] == "original-generation"
+    assert meta["litellm_call_id"] == "original-call"
+    assert attrs["session.id"]["stringValue"] == "session"
+    assert json.loads(attrs["langfuse.observation.usage_details"]["stringValue"])["total"] == 11
+    assert json.loads(attrs["langfuse.observation.cost_details"]["stringValue"])["total"] == 0.02
+    masked = {a["key"]: a["value"] for a in continuation["attributes"]}
+    for key in ("input", "output"):
+        assert masked["langfuse.observation." + key]["stringValue"] == "redacted-by-litellm"
+
+
+def test_arbitrary_ids_are_deterministic_and_trace_scoped():
+    trace = otlp_trace_id("session/turn")
+    assert len(trace) == 32 and int(trace, 16)
+    first = otlp_span_id("session/turn", "attempt")
+    assert len(first) == 16 and int(first, 16)
+    assert otlp_span_id(trace, "attempt") == first == otlp_span_id(trace, first)
+    assert first != otlp_span_id("another", "attempt")
+    assert int(otlp_trace_id("0" * 32), 16) and int(otlp_span_id(trace, "0" * 16), 16)
+
+
+@pytest.mark.parametrize(
+    "code,body",
+    [
+        (200, {"partialSuccess": {"rejectedSpans": "1", "errorMessage": "private response"}}),
+        (207, {"errors": [{"message": "private response"}]}),
+        (200, {"errors": [{"message": "private response"}]}),
+    ],
+)
+def test_shutdown_retries_transient_error_without_replaying_partial_rejection(code, body, caplog):
+    attempts = []
+
+    def handler(request):
+        attempts.append(request.content)
+        if len(attempts) == 1:
+            return httpx.Response(503)
+        return httpx.Response(code, json=body)
+
+    client = exporter(handler)
+    with caplog.at_level(logging.ERROR, logger="langfuse"):
+        client.trace(id=TRACE).generation(name="generation", id="original", input="sensitive input", start_time=START)
+        client.shutdown()
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert "delivery failed" in caplog.text
+    assert "private response" not in caplog.text and "sensitive input" not in caplog.text and TRACE not in caplog.text
+
+
+def test_failure_has_distinct_attempt_identity_and_redacted_status():
+    bodies = []
+
+    def receive(request):
+        bodies.append(gzip.decompress(request.content))
+        return httpx.Response(200, json={})
+
+    client = exporter(receive)
+    for offset in (1, 2):
+        client.trace(id=TRACE).generation(
+            name="failed",
+            level="ERROR",
+            output="upstream 429 Authorization: Bearer private-value",
+            status_message="upstream 429 Authorization: Bearer private-value",
+            start_time=START.replace(second=offset),
+            metadata={"litellm_call_id": "same-call"},
+        )
+    client.shutdown()
+    assert b"private-value" not in bodies[0]
+    attempts = json.loads(bodies[0])["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert attempts[0]["spanId"] != attempts[1]["spanId"]
+    assert all(a["status"]["code"] == 2 for a in attempts)
+    assert b"upstream 429" in bodies[0]
