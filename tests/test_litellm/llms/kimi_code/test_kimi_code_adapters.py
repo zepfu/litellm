@@ -24,6 +24,7 @@ from litellm.llms.kimi_code.chat.transformation import (
     KIMI_CODE_CHAT_COMPLETIONS_URL,
     KIMI_CODE_CREDENTIAL_PATH_ENV,
 )
+from litellm.llms.openai.common_utils import OpenAIError
 from litellm.proxy import proxy_server
 from litellm.proxy.pass_through_endpoints.aawm_alias_routing import adapter_config
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
@@ -1853,6 +1854,41 @@ class _KimiAdapterFailure(RuntimeError):
         self.headers = {"x-trace-id": "trace-safe"}
 
 
+def _quota_failure(failure_shape: str, raw_provider_detail: str) -> Exception:
+    """Build a quota failure in the direct or ``litellm``-mapped shape.
+
+    ``litellm.acompletion`` maps the OpenAI adapter's ``OpenAIError`` to its
+    own ``RateLimitError``, whose response is always a synthetic empty 429.
+    The structured provider body survives only on the immediate
+    ``__context__`` wrapper.
+    """
+
+    if failure_shape == "direct":
+        return _KimiAdapterFailure(
+            status_code=403,
+            message=raw_provider_detail,
+        )
+    provider_failure = OpenAIError(
+        status_code=429,
+        message=raw_provider_detail,
+        headers={"x-trace-id": "trace-safe"},
+        body={
+            "error": {
+                "message": raw_provider_detail,
+                "type": "exceeded_current_quota_error",
+            }
+        },
+    )
+    mapped = litellm.RateLimitError(
+        message=f"RateLimitError: Kimi_codeException - {raw_provider_detail}",
+        llm_provider="kimi_code",
+        model="k3",
+        response=provider_failure.response,
+    )
+    mapped.__context__ = provider_failure
+    return mapped
+
+
 @pytest.mark.asyncio
 async def test_should_return_one_bounded_400_for_direct_invalid_kimi_request_shape():
     raw_provider_detail = "text content is empty: raw-provider-detail"
@@ -2045,12 +2081,20 @@ async def test_should_preserve_alias_probe_auth_metadata_and_original_failure(
 
 
 @pytest.mark.asyncio
-async def test_should_return_bounded_429_for_direct_managed_quota_failure():
-    raw_provider_detail = "billing cycle usage limit reached: raw-provider-detail"
-    upstream_failure = _KimiAdapterFailure(
-        status_code=403,
-        message=raw_provider_detail,
-    )
+@pytest.mark.parametrize("failure_shape", ["direct", "mapped_rate_limit"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_should_return_bounded_429_for_direct_managed_quota_failure(
+    failure_shape,
+    stream,
+):
+    """Both the direct and the mapped ``litellm`` quota shapes stay bounded."""
+
+    raw_provider_detail = (
+        "billing cycle usage limit reached"
+        if failure_shape == "direct"
+        else "You've reached your 5-hour usage limit."
+    ) + ": raw-provider-detail"
+    upstream_failure = _quota_failure(failure_shape, raw_provider_detail)
 
     with (
         patch(
@@ -2067,7 +2111,7 @@ async def test_should_return_bounded_429_for_direct_managed_quota_failure():
             prepared_request_body={
                 "model": "kimi_code/k3-high",
                 "input": "hello",
-                "stream": False,
+                "stream": stream,
             },
             adapter_model="kimi_code/k3-high",
         )
@@ -2085,18 +2129,23 @@ async def test_should_return_bounded_429_for_direct_managed_quota_failure():
 
 
 @pytest.mark.asyncio
-async def test_should_preserve_alias_probe_quota_metadata_and_original_failure():
-    upstream_failure = _KimiAdapterFailure(
-        status_code=403,
-        message="billing cycle usage limit reached: raw-provider-detail",
-    )
+@pytest.mark.parametrize("failure_shape", ["direct", "mapped_rate_limit"])
+async def test_should_preserve_alias_probe_quota_metadata_and_original_failure(
+    failure_shape,
+):
+    raw_provider_detail = (
+        "billing cycle usage limit reached"
+        if failure_shape == "direct"
+        else "You've reached your 5-hour usage limit."
+    ) + ": raw-provider-detail"
+    upstream_failure = _quota_failure(failure_shape, raw_provider_detail)
 
     with (
         patch(
             "litellm.acompletion",
             new=AsyncMock(side_effect=upstream_failure),
         ),
-        pytest.raises(_KimiAdapterFailure) as caught,
+        pytest.raises(type(upstream_failure)) as caught,
     ):
         await _handle_codex_kimi_chat_completions_adapter_route(
             endpoint="/v1/responses",
@@ -2118,7 +2167,7 @@ async def test_should_preserve_alias_probe_quota_metadata_and_original_failure()
         "scope": "managed_account",
         "upstream_id": "k3",
         "metadata_gate": "none",
-        "status_code": 403,
+        "status_code": 403 if failure_shape == "direct" else 429,
         "trace_id": "trace-safe",
         "reset_reason": "quota_exhausted",
     }

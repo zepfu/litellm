@@ -223,10 +223,25 @@ def classify_kimi_code_exception(
 ) -> KimiCodeFailureMetadata:
     """Classify a structured exception without retaining its body or response.
 
-    An attached HTTP response is preferred. Otherwise status, nested error
-    code/message/type, and a safe trace header are normalized locally. Raw
-    bodies, response objects, and non-allowlisted headers are discarded.
+    An attached provider HTTP response is preferred. A mapped ``litellm``
+    429 replaces that response with a synthetic empty one, so the structured
+    provider error kept on its immediate wrapper is classified instead.
+    Otherwise status, nested error code/message/type, and a safe trace header
+    are normalized locally. Raw bodies, response objects, and non-allowlisted
+    headers are discarded.
     """
+
+    mapped_error = _mapped_rate_limit_provider_error(exc)
+    if mapped_error is not None:
+        error_code, message, headers = mapped_error
+        return classify_kimi_code_failure(
+            status_code=429,
+            error_code=error_code,
+            message=message,
+            upstream_id=upstream_id,
+            endpoint=endpoint,
+            headers=headers,
+        )
 
     response = _attached_response(exc)
     if response is not None:
@@ -471,6 +486,43 @@ def _attached_response(exc: BaseException) -> Optional[Any]:
     if not callable(getattr(response, "json", None)) and not hasattr(response, "text"):
         return None
     return response
+
+
+def _mapped_rate_limit_provider_error(
+    exc: BaseException,
+) -> Optional[tuple[object, object, Optional[Mapping[str, object]]]]:
+    """Read the structured provider error behind a mapped ``litellm`` 429.
+
+    ``litellm.RateLimitError`` always replaces the provider response with a
+    synthetic empty 429 that keeps only the headers, so the normal response
+    preference cannot classify it. The OpenAI adapter keeps the provider body
+    on the immediate ``OpenAIError`` wrapper. Only that mapped shape is
+    handled; every other exception keeps the existing response, status, and
+    text classification.
+    """
+
+    from litellm.exceptions import RateLimitError
+    from litellm.llms.openai.common_utils import OpenAIError
+
+    if not isinstance(exc, RateLimitError):
+        return None
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 429:
+        return None
+    source = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if not isinstance(source, OpenAIError):
+        return None
+    if getattr(source, "status_code", None) != 429:
+        return None
+    body = getattr(source, "body", None)
+    if body is None:
+        return None
+    if isinstance(body, str):
+        body = _parse_json_body(body)
+    error_code, message = _error_fields_from_payload(body)
+    if error_code == "malformed_response":
+        return None
+    return error_code, message, _exception_headers(source)
 
 
 def _first_present(*values: object) -> object:

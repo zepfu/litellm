@@ -3,13 +3,16 @@
 import json
 
 import httpx
+import pytest
 
+import litellm
 from litellm.llms.kimi_code.failure_classification import (
     KimiCodeFailureKind,
     KimiCodeFailureScope,
     classify_kimi_code_exception,
     classify_kimi_code_http_failure,
 )
+from litellm.llms.openai.common_utils import OpenAIError
 
 _SECRET = "sentinel-secret-ms043-body"
 
@@ -243,6 +246,46 @@ def test_should_prefer_attached_httpx_response_over_exception_message():
     assert failure.kind == KimiCodeFailureKind.QUOTA
     assert failure.status_code == 429
     assert failure.trace_id == "req_from_response"
+    _assert_secret_absent(failure)
+
+
+@pytest.mark.parametrize("source_status_code", [429, 503])
+def test_should_classify_mapped_rate_limit_only_from_a_429_provider_wrapper(
+    source_status_code,
+):
+    provider_body = {
+        "error": {
+            "message": f"You've reached your usage limit {_SECRET}",
+            "type": "exceeded_current_quota_error",
+        }
+    }
+    wrapper = OpenAIError(
+        status_code=source_status_code,
+        message=f"mapped provider wrapper {_SECRET}",
+        body=provider_body,
+        headers={"x-trace-id": "trace-from-provider"},
+    )
+    mapped = litellm.RateLimitError(
+        message="RateLimitError: Kimi_codeException - mapped wrapper",
+        llm_provider="kimi_code",
+        model="k3",
+    )
+    mapped.__context__ = wrapper
+
+    failure = classify_kimi_code_exception(mapped, upstream_id="k3")
+
+    if source_status_code != 429:
+        # A non-429 wrapper cannot explain a mapped 429, so the structured
+        # body stays unread and the empty synthetic response stays malformed.
+        assert failure.kind == KimiCodeFailureKind.MALFORMED
+        assert failure.trace_id is None
+        _assert_secret_absent(failure)
+        return
+    assert failure.kind == KimiCodeFailureKind.QUOTA
+    assert failure.scope == KimiCodeFailureScope.MANAGED_ACCOUNT
+    assert failure.status_code == 429
+    assert failure.reset_reason == "quota_exhausted"
+    assert failure.trace_id == "trace-from-provider"
     _assert_secret_absent(failure)
 
 
