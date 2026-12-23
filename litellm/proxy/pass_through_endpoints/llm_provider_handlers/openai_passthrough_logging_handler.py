@@ -3540,6 +3540,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         request_body: Optional[dict] = None,
         litellm_params: Optional[dict] = None,
         responses_event_pipeline: Optional[Any] = None,
+        confirmed_disconnect: bool = False,
     ) -> Optional[Union[ModelResponse, TextCompletionResponse]]:
         """
         Builds complete response from raw chunks for OpenAI streaming responses.
@@ -3551,6 +3552,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         try:
             if self.is_openai_responses_route(url_route):
                 return self._build_complete_streaming_responses_api_response(
+                    confirmed_disconnect=confirmed_disconnect,
                     all_chunks=all_chunks,
                     litellm_logging_obj=litellm_logging_obj,
                     model=model,
@@ -3620,6 +3622,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         request_body: dict,
         litellm_params: dict,
         responses_event_pipeline: Optional[Any] = None,
+        confirmed_disconnect: bool = False,
     ) -> Optional[ModelResponse]:
         """
         Rebuild a complete response from Responses API streaming events.
@@ -3667,9 +3670,10 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                 )
                 if no_terminal_incomplete_response is not None:
                     return no_terminal_incomplete_response
-                verbose_proxy_logger.warning(
-                    "No recognized Responses terminal event found in OpenAI responses stream"
-                )
+                if not confirmed_disconnect:
+                    verbose_proxy_logger.warning(
+                        "No recognized Responses terminal event found in OpenAI responses stream"
+                    )
                 return None
 
             if terminal_event_type in {
@@ -3800,6 +3804,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
         end_time: datetime,
         kwargs: Optional[dict] = None,
         responses_event_pipeline: Optional[Any] = None,
+        confirmed_disconnect: bool = False,
     ) -> PassThroughEndpointLoggingTypedDict:
         """
         Handle logging for collected OpenAI streaming chunks with cost tracking.
@@ -3833,6 +3838,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
                     responses_event_pipeline=responses_event_pipeline,
                 )
             complete_response = handler._build_complete_streaming_response(
+                confirmed_disconnect=confirmed_disconnect,
                 all_chunks=all_chunks,
                 litellm_logging_obj=litellm_logging_obj,
                 model=model,
@@ -3843,9 +3849,10 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             )
 
             if complete_response is None:
-                verbose_proxy_logger.warning(
-                    "Failed to build complete response from OpenAI streaming chunks"
-                )
+                if not confirmed_disconnect:
+                    verbose_proxy_logger.warning(
+                        "Failed to build complete response from OpenAI streaming chunks"
+                    )
                 return {
                     "result": None,
                     "kwargs": logging_kwargs,

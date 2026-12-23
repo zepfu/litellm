@@ -377,7 +377,7 @@ def _emit_aawm_terminal_error(
     *,
     marker: Any = None,
 ) -> bool:
-    """Emit one bounded operator ERROR and optionally mark its response state."""
+    """Emit one correlated terminal event and mark its response state."""
     if _terminal_error_marker_is_set(marker):
         return False
 
@@ -387,12 +387,24 @@ def _emit_aawm_terminal_error(
         for key, value in fields.items()
     )
     try:
-        verbose_proxy_logger.error(
-            "AAWM_TERMINAL_ERROR: %s",
-            message_fields or "event_type=<missing>",
-            extra={"aawm_terminal_error": True, **fields},
-            exc_info=False,
-        )
+        if (
+            context.get("failure_origin") == "client_disconnect"
+            and context.get("cancellation_origin") == "client_disconnect"
+            and context.get("failure_class") == "client_disconnected"
+            and context.get("failure_phase") == "responses_stream_failed"
+        ):
+            verbose_proxy_logger.info(
+                "AAWM_CLIENT_DISCONNECTED: %s",
+                message_fields,
+                extra={"aawm_client_disconnected": True, **fields},
+            )
+        else:
+            verbose_proxy_logger.error(
+                "AAWM_TERMINAL_ERROR: %s",
+                message_fields or "event_type=<missing>",
+                extra={"aawm_terminal_error": True, **fields},
+                exc_info=False,
+            )
     except Exception:
         # Terminal observability must never change the client-facing outcome.
         return False

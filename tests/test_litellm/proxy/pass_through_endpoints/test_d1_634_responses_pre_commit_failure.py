@@ -7075,6 +7075,74 @@ async def test_generated_collaboration_rejection_keeps_reason_in_operator_intake
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "origin", "upstream_error"),
+    [
+        ("openai", "client_disconnect", False),
+        ("xai", "client_disconnect", False),
+        ("openai", "client_disconnect", True),
+        ("openai", None, False),
+    ],
+)
+async def test_responses_disconnect_logging_keeps_provider_evidence(
+    provider, origin, upstream_error, caplog
+):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="LiteLLM Proxy")
+    request = SimpleNamespace(state=SimpleNamespace(
+        _aawm_openai_responses_delivered_snapshot={
+            "finalized": True, "asgi_delivery_complete": True,
+            "disposition": "cancelled", "cancellation_origin": origin,
+        }
+    ))
+    logging_obj = MagicMock()
+    logging_obj.model_call_details = {}
+    logging_obj.litellm_call_id = "disconnect-probe"
+    logging_obj.async_failure_handler = AsyncMock()
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj._should_run_sync_callbacks_for_async_calls.return_value = False
+    chunks = [_sse("response.created", {"type": "response.created", "response": {}})]
+    if upstream_error:
+        chunks.append(_sse("error", {
+            "type": "error", "error": {"code": "server_overloaded", "type": "server_error"}
+        }))
+    route = "api.x.ai" if provider == "xai" else "api.openai.com"
+    with patch("litellm.proxy.aawm_route_logging.record_aawm_route_rollup_failure"):
+        await PassThroughStreamingHandler._route_streaming_logging_to_handler(
+            litellm_logging_obj=logging_obj,
+            passthrough_success_handler_obj=MagicMock(spec=PassThroughEndpointLogging),
+            url_route=f"https://{route}/v1/responses",
+            request_body={"model": "grok-4.7" if provider == "xai" else "gpt-5.4"},
+            endpoint_type=EndpointType.OPENAI, start_time=datetime.now(),
+            raw_bytes=chunks, end_time=datetime.now(), custom_llm_provider=provider,
+            success_handler_kwargs={}, operational_request=request,
+        )
+    events = [r for r in caplog.records if getattr(r, "aawm_client_disconnected", False)]
+    if origin == "client_disconnect" and not upstream_error:
+        assert len(events) == 1
+        assert events[0].levelno == logging.INFO
+        assert events[0].correlation_id.startswith("sha256:")
+        assert "No recognized Responses terminal" not in caplog.text
+        assert "Failed to build complete response" not in caplog.text
+        assert "AAWM_TERMINAL_ERROR" not in caplog.text
+    else:
+        assert not events
+        assert "AAWM_TERMINAL_ERROR" in caplog.text
+        assert ("server_overloaded" if upstream_error else "stream_cancelled") in caplog.text
+    if provider == "openai":
+        logging_obj.async_failure_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_responses_lifecycle_only_eof_keeps_missing_terminal_code():
+    stream = _FakeUpstreamStream(_failed_lifecycle_stream()[:1])
+    _, failure = await PassThroughStreamingHandler.peek_responses_pre_commit_stream(stream)
+    assert failure.error_code == "openai_responses_stream_missing_terminal"
+    assert failure.failure_origin == "local_missing_terminal"
+
+
+@pytest.mark.asyncio
 async def test_cancelled_without_terminal_keeps_reconciled_capacity_error():
     metadata: dict[str, Any] = {}
     kwargs = {"litellm_params": {"metadata": metadata}}

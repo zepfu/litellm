@@ -110,6 +110,13 @@ for open connections to close before its three-second task grace period and
 60-second lifespan shutdown timeout begin. A long request can therefore
 consume the entire Watchfiles deadline before the proxy starts cleanup.
 
+### Responses disconnect logs
+
+A finalized client disconnect without a provider or policy failure emits
+one correlated `AAWM_CLIENT_DISCONNECTED` event at INFO. The stream still
+goes through accounting. An absent terminal alone cannot establish a
+disconnect. Upstream failures and unexplained truncation retain diagnostics.
+
 ## Langfuse delivery
 
 Alpha sets `LANGFUSE_THREADS=2` and `LANGFUSE_TIMEOUT=45` in

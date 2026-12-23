@@ -6076,6 +6076,7 @@ class PassThroughStreamingHandler:
         kwargs: Dict[str, Any],
         handler_branch_state: List[str],
         responses_event_pipeline: Optional[ResponsesEventPipeline] = None,
+        confirmed_disconnect: bool = False,
     ) -> tuple[
         Optional[PassThroughEndpointLoggingResultValues],
         Dict[str, Any],
@@ -6112,6 +6113,7 @@ class PassThroughStreamingHandler:
             try:
                 openai_passthrough_logging_handler_result = (
                     OpenAIPassthroughLoggingHandler._handle_logging_openai_collected_chunks(
+                        confirmed_disconnect=confirmed_disconnect,
                         litellm_logging_obj=litellm_logging_obj,
                         passthrough_success_handler_obj=passthrough_success_handler_obj,
                         url_route=url_route,
@@ -6949,6 +6951,63 @@ class PassThroughStreamingHandler:
         metadata["aawm_stream_terminal_emitted"] = True
 
     @staticmethod
+    def _check_responses_disconnect(
+        *,
+        delivered: "dict[str, Any] | None",
+        native: bool,
+        kwargs: dict[str, Any],
+        all_chunks: list[str],
+        pipeline: "ResponsesEventPipeline | None",
+        request_body: dict,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> bool:
+        """Check finalized delivery and provider evidence before reconstruction."""
+        if (
+            not delivered
+            or delivered.get("cancellation_origin") != "client_disconnect"
+            or delivered.get("delivered_disposition") not in {"cancelled", "disconnected"}
+            or any(delivered.get(key) for key in (
+                "policy_failure_kind", "policy_failure_code", "policy_failure_class"
+            ))
+        ):
+            return False
+        metadata = PassThroughStreamingHandler._ensure_streaming_metadata(kwargs)
+        tracker = metadata.get("aawm_stream_tracker_state")
+        terminal, payload = OpenAIPassthroughLoggingHandler._extract_terminal_response_payload_from_stream(
+            all_chunks, responses_event_pipeline=pipeline
+        )
+        if terminal is None and isinstance(tracker, dict):
+            terminal = tracker.get("provider_terminal_event_type") or None
+        if terminal not in {None, "response.completed"}:
+            return False
+        if PassThroughStreamingHandler._reconcile_responses_stream_error_payload(
+            all_chunks=all_chunks,
+            terminal_payload=payload,
+            terminal_event_type=terminal,
+            responses_event_pipeline=pipeline,
+        ) is not None:
+            return False
+        # Native OpenAI emits from its failure finalizer. xAI shares
+        # the wire coordinator but keeps its own accounting path.
+        if not native:
+            _emit_aawm_terminal_error(
+                {
+                    "event_type": "client_disconnect",
+                    "failure_origin": "client_disconnect",
+                    "cancellation_origin": "client_disconnect",
+                    "failure_class": "client_disconnected",
+                    "failure_phase": "responses_stream_failed",
+                    "selected_provider": "xai",
+                    "selected_model": request_body.get("model"),
+                    "correlation_id": metadata.get("litellm_call_id")
+                    or kwargs.get("litellm_call_id")
+                    or getattr(logging_obj, "litellm_call_id", None),
+                },
+                marker=metadata,
+            )
+        return True
+
+    @staticmethod
     async def _route_streaming_logging_to_handler(
         litellm_logging_obj: LiteLLMLoggingObj,
         passthrough_success_handler_obj: PassThroughEndpointLogging,
@@ -7000,12 +7059,41 @@ class PassThroughStreamingHandler:
                 )
             except Exception:
                 pass
+            is_native_openai_responses_stream = (
+                PassThroughStreamingHandler._is_openai_responses_stream(
+                    endpoint_type=endpoint_type,
+                    url_route=url_route,
+                    custom_llm_provider=custom_llm_provider,
+                )
+            )
+            delivered_wire_disposition = (
+                get_delivered_wire_disposition(
+                    kwargs,
+                    request=operational_request,
+                )
+                if is_native_openai_responses_stream or PassThroughStreamingHandler._is_xai_responses_route(
+                    endpoint_type=endpoint_type,
+                    url_route=url_route,
+                    custom_llm_provider=custom_llm_provider,
+                )
+                else None
+            )
+            confirmed_disconnect = PassThroughStreamingHandler._check_responses_disconnect(
+                delivered=delivered_wire_disposition,
+                native=is_native_openai_responses_stream,
+                kwargs=kwargs,
+                all_chunks=all_chunks,
+                pipeline=responses_event_pipeline,
+                request_body=request_body,
+                logging_obj=litellm_logging_obj,
+            )
             (
                 standard_logging_response_object,
                 kwargs,
                 handler_branch,
                 early_exit,
             ) = PassThroughStreamingHandler._collect_streaming_logging_result(
+                confirmed_disconnect=confirmed_disconnect,
                 litellm_logging_obj=litellm_logging_obj,
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
                 response=response,
@@ -7025,21 +7113,6 @@ class PassThroughStreamingHandler:
             )
             if early_exit:
                 return
-            is_native_openai_responses_stream = (
-                PassThroughStreamingHandler._is_openai_responses_stream(
-                    endpoint_type=endpoint_type,
-                    url_route=url_route,
-                    custom_llm_provider=custom_llm_provider,
-                )
-            )
-            delivered_wire_disposition = (
-                get_delivered_wire_disposition(
-                    kwargs,
-                    request=operational_request,
-                )
-                if is_native_openai_responses_stream
-                else None
-            )
             skip_success_without_delivery = (
                 is_native_openai_responses_stream
                 and delivered_wire_disposition is None
