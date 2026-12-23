@@ -490,7 +490,7 @@ def _attached_response(exc: BaseException) -> Optional[Any]:
 
 def _mapped_rate_limit_provider_error(
     exc: BaseException,
-) -> Optional[tuple[object, object, Optional[Mapping[str, object]]]]:
+) -> tuple[object, object, Mapping[str, object] | None] | None:
     """Read the structured provider error behind a mapped ``litellm`` 429.
 
     ``litellm.RateLimitError`` always replaces the provider response with a

@@ -11,7 +11,6 @@ from fastapi import HTTPException
 from starlette.responses import Response, StreamingResponse
 
 import litellm
-
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.kimi_code.adapters.adapter import (
     KIMI_CODE_MANAGED_CREDENTIAL_SENTINEL,
@@ -38,7 +37,6 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.utils import _invalidate_model_cost_lowercase_map, get_model_info
-
 
 _RETAINED_COMPATIBILITY_MAPPINGS = {
     "kimi_code/k3-low": "low",
