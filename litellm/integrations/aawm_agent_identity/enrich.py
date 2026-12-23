@@ -119,6 +119,7 @@ if TYPE_CHECKING:
         output_data: Any = None,
         start_time: Optional[datetime] = None,
         end_time: Optional[datetime] = None,
+        diagnostic_call: "tuple[dict[str, Any], Any] | None" = None,
     ) -> None: ...
 
     def _promote_codex_repository_trace_user_id(
@@ -599,6 +600,7 @@ def _enrich_usage_breakout_metadata(kwargs: Dict[str, Any], result: Any) -> None
     _append_langfuse_span(
         metadata,
         name=f"{provider_prefix}.usage_breakout",
+        diagnostic_call=(kwargs, result),
         span_metadata={
             "reported_reasoning_tokens": reported_reasoning_tokens,
             "reported_reasoning_tokens_source": reasoning_tokens_source,

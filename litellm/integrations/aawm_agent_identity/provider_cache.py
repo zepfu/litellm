@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         span_metadata: Dict[str, Any],
         start_time: datetime,
         end_time: datetime,
+        diagnostic_call: tuple[dict[str, Any], Any] | None = None,
     ) -> None: ...
 
     def _ensure_mutable_metadata(kwargs: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -1273,6 +1274,7 @@ def _enrich_provider_cache_metadata(kwargs: Dict[str, Any], result: Any) -> None
         _append_langfuse_span(
             metadata,
             name=f"{provider_family}.provider_cache",
+            diagnostic_call=(kwargs, result),
             span_metadata={
                 "attempted": cache_state.attempted,
                 "status": cache_state.status,

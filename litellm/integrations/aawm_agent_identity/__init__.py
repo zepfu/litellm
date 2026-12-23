@@ -1800,10 +1800,25 @@ def _append_langfuse_span(
     output_data: Any = None,
     start_time: Optional[datetime] = None,
     end_time: Optional[datetime] = None,
+    diagnostic_call: "tuple[dict[str, Any], Any] | None" = None,
 ) -> None:
     existing_spans = metadata.get("langfuse_spans") or []
     if not isinstance(existing_spans, list):
         existing_spans = []
+
+    # Sync and async hooks may enrich the same response. Keep the first
+    # timestamp only for an unchanged usage/cache diagnostic on that call.
+    if diagnostic_call is not None:
+        kwargs, result = diagnostic_call
+        call_id, response_id = kwargs.get("litellm_call_id"), _maybe_get(result, "id")
+        if call_id or response_id:
+            diagnostics = kwargs.setdefault("_aawm_diagnostic_spans", {})
+            previous = diagnostics.get(name)
+            if previous and previous[:2] == (call_id, response_id) and previous[2] < len(existing_spans):
+                span = existing_spans[previous[2]]
+                if isinstance(span, dict) and span.get("name") == name and span.get("metadata") == span_metadata:
+                    return
+            diagnostics[name] = (call_id, response_id, len(existing_spans))
 
     span_descriptor: Dict[str, Any] = {"name": name}
     if input_data is not None:

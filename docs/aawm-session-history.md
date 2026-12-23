@@ -265,6 +265,11 @@ smoke scripts that send only `x-litellm-session-id` still get session grouping;
 they receive an internally generated trace id rather than reusing the session
 id as the Langfuse/standard-logging trace id.
 
+When both logging hooks process the same identified response, LiteLLM keeps
+the first timestamp for equivalent usage and provider-cache spans. A new call,
+a different response or a change in diagnostic metadata gets a separate span.
+Other timing spans retain their individual events.
+
 Live in-flight transfer state is a separate contract from durable
 `session_history` rows. Query
 [`GET /internal/aawm/session-transfer-status`](aawm-session-transfer-status.md)

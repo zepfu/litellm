@@ -7239,6 +7239,45 @@ def test_build_session_history_record_uses_adapter_target_over_anthropic_ingress
 
 
 
+@pytest.mark.asyncio
+async def test_repeated_hooks_preserve_distinct_usage_and_cache_diagnostics() -> None:
+    logger = AawmAgentIdentity()
+    kwargs = _base_kwargs(trace_name="codex")
+    kwargs.update(model="gpt-5.2-codex", custom_llm_provider="openai", litellm_call_id="call-one")
+    metadata = kwargs["litellm_params"]["metadata"]
+    metadata["passthrough_route_family"] = "codex_responses"
+    result: dict[str, Any] = {
+        "id": "resp-one",
+        "usage": {"input_tokens": 80, "output_tokens": 24, "input_tokens_details": {"cached_tokens": 31}},
+        "choices": [],
+    }
+    logger.logging_hook(kwargs, result, "pass_through_endpoint")
+    first = list(metadata["langfuse_spans"])
+    assert {span["name"] for span in first} == {"codex.usage_breakout", "openai.provider_cache"}
+    await logger.async_logging_hook(kwargs, result, "pass_through_endpoint")
+    assert metadata["langfuse_spans"] == first
+
+    result["id"] = "resp-two"
+    logger.logging_hook(kwargs, result, "pass_through_endpoint")
+    assert len(metadata["langfuse_spans"]) == 4
+    result["usage"]["cache_read_input_tokens"] = 40
+    await logger.async_logging_hook(kwargs, result, "pass_through_endpoint")
+    assert [
+        span["metadata"]["cache_read_input_tokens"]
+        for span in metadata["langfuse_spans"]
+        if span["name"] == "codex.usage_breakout"
+    ] == [31, 31, 40]
+    assert [
+        span["metadata"]["status"]
+        for span in metadata["langfuse_spans"]
+        if span["name"] == "openai.provider_cache"
+    ] == ["hit", "hit"]
+
+    kwargs["litellm_call_id"] = "call-two"
+    logger.logging_hook(kwargs, result, "pass_through_endpoint")
+    assert len(metadata["langfuse_spans"]) == 7
+
+
 def test_aawm_agent_identity_adds_codex_usage_breakout_tags() -> None:
     logger = AawmAgentIdentity()
     kwargs = _base_kwargs(trace_name="codex")
