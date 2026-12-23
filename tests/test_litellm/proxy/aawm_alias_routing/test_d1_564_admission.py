@@ -243,19 +243,20 @@ async def test_coding_plan_slots_count_pins_separately_from_token_weight(monkeyp
     fresh = {"zai_fresh_dispatch": True, "lane_key": "work"}
     reserve = admission.reserve_provider_lane_admission
     with patch.object(admission.durable, "get_aawm_alias_routing_dual_cache", return_value=None):
-        first = await reserve(candidate=primary, selection=fresh, units=3)
-        pin = await reserve(candidate=primary, selection={"lane_key": "sota-zai"})
+        monkeypatch.delenv("AAWM_PROVIDER_LANE_ADMISSION_LEASE_TTL_SECONDS", raising=False)
+        first = await reserve(candidate=primary, selection=fresh, units=3, now_epoch=0)
+        pin = await reserve(candidate=primary, selection={"lane_key": "sota-zai"}, now_epoch=650)
         assert first.allowed and pin.allowed
         trace = OpenAIResponsesWireTrace()
         assert admission.defer_coding_plan_stream_release(SimpleNamespace(wire_trace=trace), first.lease)
-        full = await reserve(candidate=primary, selection=fresh)
+        full = await reserve(candidate=primary, selection=fresh, now_epoch=656)
         assert not full.allowed and full.limit_scope == "model_concurrency"
         assert full.model_inflight == 2
-        assert (await reserve(candidate=flash, selection=fresh)).allowed
-        assert (await reserve(candidate=primary, selection={"in_flight_session": True})).allowed
+        assert (await reserve(candidate=flash, selection=fresh, now_epoch=657)).allowed
+        assert (await reserve(candidate=primary, selection={"in_flight_session": True}, now_epoch=658)).allowed
         await admission.release_provider_lane_admission(pin.lease)
         await trace.finalize_prefetch_abort(OpenAIResponsesWireDisposition.CANCELLED)
-        assert (await reserve(candidate=primary, selection=fresh)).allowed
+        assert (await reserve(candidate=primary, selection=fresh, now_epoch=659)).allowed
 
 
 def test_coding_plan_429_preserves_bounded_provider_evidence():

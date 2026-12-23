@@ -229,7 +229,10 @@ The admission lease counts each call once per model across aliases, including
 pinned work, alongside the existing weighted account budget. Full lanes
 allow eligible new sessions to try another candidate before dispatch.
 Continuations retain the existing ownership and replay checks. Streaming
-calls hold their slots through wire finalization, subject to lease expiry.
+calls release their slots on wire finalization. The two GLM models use a
+15-minute lease by default to cover long streams. After a worker crash,
+orphaned slots can remain occupied until expiry. An explicit
+`AAWM_PROVIDER_LANE_ADMISSION_LEASE_TTL_SECONDS` still takes precedence.
 
 Compare `admission_model_inflight` and `admission_model_limit` in attempt
 metadata with `zai_business_code`, `zai_throttle_kind` and

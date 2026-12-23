@@ -226,10 +226,12 @@ def get_provider_lane_admission_max_in_flight() -> int:
     )
 
 
-def get_provider_lane_admission_lease_ttl_seconds() -> float:
+def get_provider_lane_admission_lease_ttl_seconds(
+    *, default: float = _DEFAULT_LEASE_TTL_SECONDS,
+) -> float:
     return _parse_ttl_seconds(
         os.getenv("AAWM_PROVIDER_LANE_ADMISSION_LEASE_TTL_SECONDS"),
-        default=_DEFAULT_LEASE_TTL_SECONDS,
+        default=default,
     )
 
 
@@ -1632,7 +1634,11 @@ async def reserve_provider_lane_admission(  # noqa: PLR0915
     ttl = (
         float(lease_ttl_seconds)
         if lease_ttl_seconds is not None
-        else get_provider_lane_admission_lease_ttl_seconds()
+        else get_provider_lane_admission_lease_ttl_seconds(
+            # GLM streams can remain active well beyond the two-minute
+            # orphan timeout. Normal completion still releases immediately.
+            default=_MAX_LEASE_TTL_SECONDS if counted_model else _DEFAULT_LEASE_TTL_SECONDS
+        )
     )
     ttl = max(_MIN_LEASE_TTL_SECONDS, min(_MAX_LEASE_TTL_SECONDS, ttl))
     reservation_token = uuid.uuid4().hex
