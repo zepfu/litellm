@@ -100,6 +100,8 @@ def langfuse_client_init(
     langfuse_secret_key=None,
     langfuse_host=None,
     flush_interval=1,
+    *,
+    otlp_tracing: bool = False,
 ) -> LangfuseClass:
     """
     Initialize Langfuse client with caching to prevent multiple initializations.
@@ -116,6 +118,16 @@ def langfuse_client_init(
     Raises:
         Exception: If langfuse package is not installed
     """
+    # Keep the proxy callback in the existing cache. A prompt-only client
+    # built before YAML loading must not determine the tracing transport.
+    if otlp_tracing:
+        return LangFuseLogger(
+            langfuse_public_key=langfuse_public_key,
+            langfuse_secret=langfuse_secret or langfuse_secret_key,
+            langfuse_host=langfuse_host,
+            flush_interval=flush_interval,
+        ).Langfuse
+
     try:
         import langfuse
         from langfuse import Langfuse
@@ -191,6 +203,7 @@ class LangfusePromptManagement(LangFuseLogger, PromptManagementBase, CustomLogge
             langfuse_secret=langfuse_secret,
             langfuse_host=langfuse_host,
             flush_interval=flush_interval,
+            otlp_tracing=os.getenv("AAWM_LANGFUSE_OTLP") == "1",
         )
 
     @property

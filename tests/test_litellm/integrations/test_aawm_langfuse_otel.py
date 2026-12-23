@@ -161,3 +161,58 @@ def test_failure_has_distinct_attempt_identity_and_redacted_status():
     assert attempts[0]["spanId"] != attempts[1]["spanId"]
     assert all(a["status"]["code"] == 2 for a in attempts)
     assert b"upstream 429" in bodies[0]
+
+
+def test_registered_proxy_callback_selects_transport_after_prompt_initialization(monkeypatch):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from litellm.integrations.langfuse import langfuse, langfuse_prompt_management
+
+    sdk = MagicMock()
+    sdk.version.__version__ = "2.59.7"
+    monkeypatch.setitem(sys.modules, "langfuse", sdk)
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(200, json={})
+
+    http = httpx.Client(transport=httpx.MockTransport(receive))
+    monkeypatch.setattr(langfuse, "_get_httpx_client", lambda: SimpleNamespace(client=http))
+    monkeypatch.setattr(LangFuseLogger, "_supports_prompt", lambda self: False)
+    monkeypatch.delenv("AAWM_LANGFUSE_OTLP", raising=False)
+    callback = langfuse_prompt_management.LangfusePromptManagement
+    args = ("fixture-public", "fixture-private", "https://langfuse.invalid")
+    cache = langfuse_prompt_management.langfuse_client_init
+    cache.cache_clear()
+    original = callback(*args)
+    monkeypatch.setenv("AAWM_LANGFUSE_OTLP", "1")
+    active = callback(*args)
+    try:
+        assert callback(*args).Langfuse is active.Langfuse
+        asyncio.run(
+            active.async_log_failure_event(
+                {
+                    "model": "test",
+                    "call_type": "completion",
+                    "litellm_call_id": TRACE,
+                    "litellm_params": {"metadata": {}},
+                    "exception": "fixture failure",
+                },
+                None,
+                START,
+                START,
+            )
+        )
+        active.Langfuse.flush()
+        assert [r.url.path for r in requests] == ["/api/public/otel/v1/traces"]
+        assert b"fixture failure" in gzip.decompress(requests[0].content)
+        monkeypatch.delenv("AAWM_LANGFUSE_OTLP")
+        assert callback(*args).Langfuse is original.Langfuse
+    finally:
+        active.Langfuse.shutdown()
+        cache.cache_clear()
+        http.close()
