@@ -6,6 +6,8 @@ client metadata, and bearer material are never accepted as an account binding.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -53,6 +55,7 @@ _XAI_OAUTH_DIRECT_OWNER_ROUTE_FAMILIES = frozenset(
 _XAI_OAUTH_CLIENT_ECHO_FIELDS = frozenset(
     {"type", "id", "status", "internal_chat_message_metadata_passthrough"}
 )
+_XAI_OAUTH_CALL_PROOF_PREFIX = "aawm:responses:issued_call:v1:"
 _XAI_OAUTH_CONTINUATION_ITEM_TYPES = frozenset(
     {
         "function_call",
@@ -631,15 +634,15 @@ def managed_reasoning_observer(
         if event != "response.output_item.done" or not isinstance(item, dict):
             return
         item_type = item.get("type")
-        proof_key, proof_value = _managed_delivered_proof(item_type, item)
+        proof_key, proof_value = _managed_delivered_proof(
+            account, identity, item_type, item
+        )
         if proof_key is None:
             return
         cache, error = await sa._get_redis_cache()
         if cache is not None and not error:
             await cache.async_set_cache(
-                key=sa._issued_reasoning_cache_key(
-                    account.lane_key, identity, proof_key
-                ),
+                key=proof_key,
                 value=proof_value,
                 ttl=_CODEX_AUTO_AGENT_SESSION_AFFINITY_TTL_SECONDS,
                 raise_on_error=True,
@@ -648,21 +651,43 @@ def managed_reasoning_observer(
     return observe
 
 
+def _managed_call_proof_cache_key(
+    lane: str, identity: str, call_id: str
+) -> str:
+    """Build a call receipt key outside the reasoning subject namespace."""
+
+    scope = json.dumps([lane, identity, call_id], separators=(",", ":"))
+    return _XAI_OAUTH_CALL_PROOF_PREFIX + hashlib.sha256(
+        scope.encode("utf-8")
+    ).hexdigest()
+
+
 def _managed_delivered_proof(
-    item_type: Any, item: Mapping[str, Any]
+    account: XaiOAuthSelectedAccount,
+    identity: str,
+    item_type: Any,
+    item: Mapping[str, Any],
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Return a typed proof subject and value for one delivered item."""
+    """Return a storage key and value for one delivered item."""
+
+    from . import session_affinity as sa
 
     if item_type == "reasoning":
         encrypted = item.get("encrypted_content")
         if not isinstance(encrypted, str) or not encrypted:
             return None, None
-        return encrypted, {"managed_xai": True}
+        return (
+            sa._issued_reasoning_cache_key(account.lane_key, identity, encrypted),
+            {"managed_xai": True},
+        )
     if item_type == "function_call":
         call_id = _clean_string(item.get("call_id"))
         if call_id is None:
             return None, None
-        return f"function_call:{call_id}", {"managed_xai": "function_call"}
+        return (
+            _managed_call_proof_cache_key(account.lane_key, identity, call_id),
+            {"managed_xai": "function_call"},
+        )
     return None, None
 
 
@@ -680,15 +705,12 @@ async def _managed_reasoning_matches(
     items = body.get("input")
     if not isinstance(items, list):
         return False
-    proofs: dict[str, list[dict[str, Any]]] = {}
+    proofs: dict[str, dict[str, Any]] = {}
     proven_call_ids: set[str] = set()
     remaining: list[Any] = []
 
-    def add_proof(subject: str, proof_value: dict[str, Any]) -> None:
-        key = sa._issued_reasoning_cache_key(lane, identity, subject)
-        # A raw reasoning subject can equal a call subject. Keep every
-        # required value so one stored receipt cannot satisfy both kinds.
-        proofs.setdefault(key, []).append(proof_value)
+    def add_proof(key: str, proof_value: dict[str, Any]) -> None:
+        proofs[key] = proof_value
 
     for item in items:
         if not isinstance(item, dict):
@@ -703,7 +725,10 @@ async def _managed_reasoning_matches(
                 {k: v for k, v in item.items() if k != "type"}
             ):
                 return False
-            add_proof(encrypted, {"managed_xai": True})
+            add_proof(
+                sa._issued_reasoning_cache_key(lane, identity, encrypted),
+                {"managed_xai": True},
+            )
         elif item_type == "function_call":
             call_id = _clean_string(item.get("call_id"))
             if call_id is None or call_id in proven_call_ids:
@@ -719,7 +744,8 @@ async def _managed_reasoning_matches(
                 return False
             proven_call_ids.add(call_id)
             add_proof(
-                f"function_call:{call_id}", {"managed_xai": "function_call"}
+                _managed_call_proof_cache_key(lane, identity, call_id),
+                {"managed_xai": "function_call"},
             )
         elif item_type == "function_call_output":
             call_id = _clean_string(item.get("call_id"))
@@ -744,9 +770,8 @@ async def _managed_reasoning_matches(
     if cache is None or error:
         return False
     try:
-        for key, proof_values in proofs.items():
-            stored = await cache.async_get_cache(key=key)
-            if any(stored != proof_value for proof_value in proof_values):
+        for key, proof_value in proofs.items():
+            if await cache.async_get_cache(key=key) != proof_value:
                 return False
     except Exception:  # noqa: BLE001
         return False

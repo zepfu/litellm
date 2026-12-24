@@ -424,19 +424,31 @@ async def test_managed_xai_resume_accepts_only_delivered_tool_calls(tmp_path):
             )
         assert exc.value.status_code == 409
 
-        # A mixed request needs both receipts even when they share one key.
-        # Only the call receipt exists, so either input order must fail.
+        # Equal subjects use distinct storage, so both receipts must exist.
         mixed_reasoning = {
             "type": "reasoning",
             "encrypted_content": "function_call:call_delivered",
         }
-        for mixed_body in (
-            {"input": [mixed_reasoning, call]},
-            {"input": [call, mixed_reasoning]},
-        ):
-            with pytest.raises(HTTPException) as exc:
-                await resolve(request, mixed_body)
-            assert exc.value.status_code == 409
+        with pytest.raises(HTTPException) as exc:
+            await resolve(request, {"input": [mixed_reasoning]})
+        assert exc.value.status_code == 409
+        await observe("response.output_item.done", {"item": mixed_reasoning})
+        assert await resolve(
+            request, {"input": [mixed_reasoning, call, output]}
+        ) == account
+        # The reasoning receipt alone cannot satisfy the call requirement.
+        with pytest.raises(HTTPException) as exc:
+            await resolve(
+                request,
+                {
+                    "input": [
+                        mixed_reasoning,
+                        {**call, "call_id": "call_missing"},
+                        {**output, "call_id": "call_missing"},
+                    ]
+                },
+            )
+        assert exc.value.status_code == 409
 
         # A different session cannot reuse this session's delivered proof.
         identity.return_value = "other-thread"
