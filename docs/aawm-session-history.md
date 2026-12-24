@@ -3384,10 +3384,16 @@ Grok 4.7 source, created timestamp `1790035200` (`2026-09-22T00:00:00Z`),
 owner `xai`, empty aliases, and verified date `2026-09-22`. Historical Grok
 4.6 catalog rows remain for direct-model traffic.
 
+The runtime model-cost loader removes each entry's `aliases` key and points
+every alias at the canonical entry object. The managed builder reads an
+explicit `aliases` list when present and otherwise recovers effective aliases
+by object identity, so an absent key never hides a non-empty alias set. A
+present but malformed value fails closed to no reference metadata.
+
 The reference rates are input/cache/output `$2/$0.50/$6` per million tokens,
-image input `$2` per million image tokens, and `$4/$1/$12` above `200000`
-whole-request input tokens.
-The above-threshold tier applies to the complete request input token count,
+image input `$2` per million image tokens, and `$4/$1/$12` at or above
+`200000` whole-request input tokens.
+The higher tier applies to the complete request input token count,
 including cached input, before cached and uncached amounts are split.
 
 ## xAI Responses Sanitization

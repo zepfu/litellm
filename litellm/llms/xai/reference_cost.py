@@ -17,6 +17,28 @@ _ABOVE_TOKEN_RATE_RE = re.compile(
 )
 
 
+def _reference_cost_aliases(model: str, catalog_entry: Dict[str, Any]) -> Any:
+    """Return the verified effective aliases for ``catalog_entry``.
+
+    ``_expand_model_aliases`` removes ``aliases`` from every catalog entry it
+    admits and points each alias key at the same dict object as the canonical
+    entry. A missing key therefore means the aliases must be recovered by
+    object identity. A present key is used as-is so an invalid value still
+    fails closed instead of being treated as "no aliases".
+    """
+
+    if "aliases" in catalog_entry:
+        return catalog_entry.get("aliases")
+
+    import litellm
+
+    return [
+        key
+        for key, entry in litellm.model_cost.items()
+        if key != model and entry is catalog_entry
+    ]
+
+
 def _nonnegative_int(value: Any) -> int:
     try:
         return max(int(value or 0), 0)
@@ -193,7 +215,7 @@ def build_xai_grok_46_reference_cost_metadata(
 
     source = catalog_entry.get("source")
     owner = catalog_entry.get("owned_by")
-    aliases = catalog_entry.get("aliases")
+    aliases = _reference_cost_aliases(model, catalog_entry)
     created = catalog_entry.get("created")
     verified = catalog_entry.get("verified")
     context_window = model_info.get("max_input_tokens")

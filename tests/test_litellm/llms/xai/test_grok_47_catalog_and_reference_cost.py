@@ -6,6 +6,7 @@ import litellm
 import pytest
 
 from litellm.utils import supports_xhigh_reasoning_effort
+from litellm.litellm_core_utils.get_model_cost_map import _expand_model_aliases
 from litellm.llms.xai.cost_calculator import cost_per_token
 from litellm.types.utils import Usage
 from litellm.llms.xai.reference_cost import (
@@ -359,7 +360,16 @@ def test_should_price_grok_47_build_fast_at_the_inclusive_200k_boundary(
     )
 
 
-def test_should_record_grok_47_reference_provenance_without_invoice_cost() -> None:
+@pytest.mark.parametrize("expand_aliases", [False, True])
+def test_should_record_grok_47_reference_provenance_without_invoice_cost(
+    expand_aliases: bool,
+) -> None:
+    # The runtime loader removes ``aliases`` and points each alias key at the
+    # canonical entry object. Exercise both the raw catalog and that expanded
+    # map so provenance does not depend on which one is installed.
+    if expand_aliases:
+        _expand_model_aliases(litellm.model_cost)
+
     metadata = build_xai_grok_46_reference_cost_metadata(
         provider="xai",
         model="oa_xai/grok-4.7",
@@ -373,6 +383,8 @@ def test_should_record_grok_47_reference_provenance_without_invoice_cost() -> No
     assert metadata["reference_cost_source"].endswith("/grok-4.7")
     assert metadata["reference_cost_created"] == 1790035200
     assert metadata["reference_cost_verified"] == "2026-09-22"
+    assert metadata["reference_cost_owner"] == "xai"
+    assert metadata["reference_cost_aliases"] == []
     assert metadata["reference_cost_input_usd_per_million"] == 2.0
     assert metadata["reference_cost_cache_read_input_usd_per_million"] == 0.5
     assert metadata["reference_cost_output_usd_per_million"] == 6.0
