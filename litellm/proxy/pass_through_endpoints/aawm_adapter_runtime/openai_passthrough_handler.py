@@ -1233,6 +1233,11 @@ class BaseOpenAIPassThroughHandler:
             and (managed_xai_oauth_request or grok_native_oauth_request)
             and rt.is_openai_responses_endpoint_fn(endpoint)
         )
+        managed_session_responses = (
+            managed_xai_oauth_request
+            and defer_xai_promotion
+            and bool(canonical_session_identity)
+        )
         xai_response = None
 
         async def _fail_xai_response(
@@ -1336,7 +1341,9 @@ class BaseOpenAIPassThroughHandler:
                     egress_selected_openai_headers=selected_openai_headers,
                     managed_xai_oauth_request=managed_xai_oauth_request,
                     defer_session_owner_promotion=defer_xai_promotion,
-                    responses_wire_owned=grok_native_oauth_request,
+                    responses_wire_owned=(
+                        grok_native_oauth_request or managed_session_responses
+                    ),
                     blocked_pass_through_prefixed_headers=list(
                         _OPENAI_PROTECTED_PASSTHROUGH_HEADERS
                     ) + (
@@ -1444,11 +1451,7 @@ class BaseOpenAIPassThroughHandler:
                         request_body=xai_validation_body,
                     ),
                 )
-                if (
-                    managed_xai_oauth_request
-                    and isinstance(response, StreamingResponse)
-                    and canonical_session_identity
-                ):
+                if managed_session_responses and isinstance(response, StreamingResponse):
                     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_candidate_calls import (
                         _bind_xai_responses_wire_stream,
                     )
@@ -1457,11 +1460,11 @@ class BaseOpenAIPassThroughHandler:
                         managed_reasoning_observer,
                     )
 
+                    response = _bind_xai_responses_wire_stream(
+                        response, request=request, adapter_model=adapter_model
+                    )
                     account = get_bound_xai_oauth_selected_account(request)
-                    if account is not None:
-                        response = _bind_xai_responses_wire_stream(
-                            response, request=request, adapter_model=adapter_model
-                        )
+                    if account is not None and canonical_session_identity:
                         response.wire_trace.register_body_delivery_callback(
                             managed_reasoning_observer(canonical_session_identity, account)
                         )

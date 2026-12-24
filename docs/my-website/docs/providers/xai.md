@@ -338,6 +338,11 @@ terminal event and deferred session-owner promotion. LiteLLM does not replay
 already forwarded text as executable calls or buffer an unbounded response
 to repair it.
 
+For direct managed xAI Responses with a canonical session, the passthrough
+attaches usage and tool logging to the same stream coordinator that records
+delivery. This preserves provider usage and tool activity in session history
+when Codex returns a tool result.
+
 Codex auto-agent native Grok and managed xAI Responses streams bind the shared
 final-wire coordinator at the final response boundary, after bounded
 output-guard and payload processing but before ASGI delivery. Terminal content
