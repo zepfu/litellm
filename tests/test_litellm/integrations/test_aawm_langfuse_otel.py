@@ -176,7 +176,9 @@ def test_failure_has_distinct_attempt_identity_and_redacted_status():
 
     client = exporter(receive)
     for offset, duration in ((1, 2), (1, 26), (2, 5)):
-        client.trace(id=TRACE).generation(
+        trace = client.trace(id=TRACE)
+        trace.span(name="diagnostic", start_time=START, end_time=START)
+        trace.generation(
             name="failed",
             level="ERROR",
             output="upstream 429 Authorization: Bearer private-value",
@@ -187,8 +189,10 @@ def test_failure_has_distinct_attempt_identity_and_redacted_status():
         )
     client.shutdown()
     assert b"private-value" not in bodies[0]
-    attempts = json.loads(bodies[0])["resourceSpans"][0]["scopeSpans"][0]["spans"]
-    assert len(attempts) == 2
+    spans = json.loads(bodies[0])["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert len(spans) == 4
+    attempts = spans[::2]
+    assert [s["parentSpanId"] for s in spans[1::2]] == [s["spanId"] for s in attempts]
     assert int(attempts[0]["endTimeUnixNano"]) - int(attempts[0]["startTimeUnixNano"]) == 26_000_000
     assert attempts[0]["spanId"] != attempts[1]["spanId"]
     assert all(a["status"]["code"] == 2 for a in attempts)
