@@ -265,10 +265,13 @@ The current alpha alias YAML exposes these test paths:
 - `sota-xai` orders native xAI/OIDC `xai/grok-4.7`, then managed
   xAI/OAuth `oa_xai/grok-4.7`. Direct Codex Responses requests for
   `oa_xai/` models use the managed xAI account even when the client sends
-  Codex authentication headers. Stock Codex can resume with reasoning
-  delivered to that session and account. Alpha keeps a Redis digest for the
-  six-hour affinity window. Unverified provider state still returns 409.
-  Unavailable managed credentials return a local 503 before provider dispatch.
+  Codex authentication headers. Stock Codex can resume with reasoning and
+  tool calls delivered to that session and account, including tool outputs
+  for those calls. Alpha keeps Redis digests for the six-hour affinity
+  window, scoped to the session and account lane. Unverified provider state,
+  tool outputs for calls the session never received, and other unproven
+  state still return 409. Unavailable managed credentials return a local 503
+  before provider dispatch.
   Cursor Agent
   `cursor_agent/cursor-grok-4.7-high` stays on `sota-cursor`.
   `UserMessageAction.requestContext` is official schema field 2. For a fresh

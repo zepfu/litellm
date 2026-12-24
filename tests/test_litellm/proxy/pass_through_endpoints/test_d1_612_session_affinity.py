@@ -333,6 +333,104 @@ async def test_managed_xai_resume_requires_every_delivered_reasoning_item(tmp_pa
         assert exc.value.status_code == 409
 
 
+@pytest.mark.asyncio
+async def test_managed_xai_resume_accepts_only_delivered_tool_calls(tmp_path):
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing import xai_oauth as xai
+
+    record = xai.XaiOAuthAccountRecord(
+        label="managed", auth_path=tmp_path / "oauth.json", scope="test",
+        priority=1, enabled=True, expected_account_identity="test", declaration_order=0,
+    )
+    account = xai.build_xai_oauth_selected_account(record)
+    owner = {"state": "owned", "attributes": _full_attrs(
+        provider="xai", model="grok-4.7", route_family="xai_oauth",
+        account_label=account.label, account_hash=account.account_hash,
+        account_lane=account.lane_key, account_scope=account.scope_identity,
+    )}
+    reasoning = {"type": "reasoning", "encrypted_content": "delivered"}
+    call = {
+        "type": "function_call",
+        "status": "completed",
+        "id": "fc_delivered_0",
+        "call_id": "call_delivered",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"pwd\"}",
+        "internal_chat_message_metadata_passthrough": {"turn_id": "turn-1"},
+    }
+    output = {
+        "type": "function_call_output",
+        "id": "fco_delivered",
+        "call_id": "call_delivered",
+        "output": "/home/zepfu/projects/litellm",
+        "internal_chat_message_metadata_passthrough": {"turn_id": "turn-1"},
+    }
+    request = MagicMock()
+    with (
+        _patch_dual(_FakeRedisCache()),
+        patch.object(sa, "resolve_canonical_session_identity", return_value="thread") as identity,
+        patch.object(sa, "get_session_owner_record", AsyncMock(return_value=(owner, "key", None))),
+        patch.object(xai, "select_xai_oauth_account_record", return_value=record),
+    ):
+        observe = xai.managed_reasoning_observer("thread", account)
+        await observe("response.output_item.done", {"item": reasoning})
+        await observe("response.output_item.done", {"item": call})
+        resolve = xai.resolve_xai_oauth_direct_continuation_account
+        assert await resolve(
+            request, {"input": [reasoning, call, output]}
+        ) == account
+
+        # An output for a call this session never received stays unproven.
+        with pytest.raises(HTTPException) as exc:
+            await resolve(
+                request,
+                {"input": [reasoning, {**output, "call_id": "call_foreign"}]},
+            )
+        assert exc.value.status_code == 409
+
+        # A call that was never delivered cannot be vouched for by its output.
+        with pytest.raises(HTTPException) as exc:
+            await resolve(
+                request,
+                {"input": [reasoning, {**call, "call_id": "call_unproven"}, output]},
+            )
+        assert exc.value.status_code == 409
+
+        # Unrelated provider state still requires its own proof.
+        with pytest.raises(HTTPException) as exc:
+            await resolve(
+                request, {"input": [reasoning, call, output], "previous_response_id": "unknown"}
+            )
+        assert exc.value.status_code == 409
+
+        # A reasoning proof cannot satisfy a tool call, even for equal subjects.
+        with pytest.raises(HTTPException) as exc:
+            await resolve(
+                request,
+                {
+                    "input": [
+                        reasoning,
+                        {**call, "call_id": "function_call:call_delivered"},
+                        {**output, "call_id": "function_call:call_delivered"},
+                    ]
+                },
+            )
+        assert exc.value.status_code == 409
+
+        # A call receipt cannot satisfy a reasoning item with the same subject.
+        with pytest.raises(HTTPException) as exc:
+            await resolve(
+                request,
+                {"input": [{"type": "reasoning", "encrypted_content": "function_call:call_delivered"}]},
+            )
+        assert exc.value.status_code == 409
+
+        # A different session cannot reuse this session's delivered proof.
+        identity.return_value = "other-thread"
+        with pytest.raises(HTTPException) as exc:
+            await resolve(request, {"input": [reasoning, call, output]})
+        assert exc.value.status_code == 409
+
+
 def _full_attrs(**over: Any) -> dict[str, Any]:
     base = {
         "provider": "openai",

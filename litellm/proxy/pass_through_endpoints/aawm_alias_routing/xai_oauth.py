@@ -50,6 +50,9 @@ _XAI_OAUTH_DIRECT_OWNER_ROUTE_FAMILIES = frozenset(
         "xai_oauth_api",
     }
 )
+_XAI_OAUTH_CLIENT_ECHO_FIELDS = frozenset(
+    {"type", "id", "status", "internal_chat_message_metadata_passthrough"}
+)
 _XAI_OAUTH_CONTINUATION_ITEM_TYPES = frozenset(
     {
         "function_call",
@@ -619,7 +622,7 @@ def _raise_xai_oauth_direct_continuation_redispatch(
 def managed_reasoning_observer(
     identity: str, account: XaiOAuthSelectedAccount
 ) -> Callable[[str, dict[str, Any]], Awaitable[None]]:
-    """Remember only a digest of reasoning actually delivered over ASGI."""
+    """Remember digests of reasoning and tool calls actually delivered over ASGI."""
     from . import session_affinity as sa
     from .lane_keys import _CODEX_AUTO_AGENT_SESSION_AFFINITY_TTL_SECONDS
 
@@ -627,14 +630,17 @@ def managed_reasoning_observer(
         item = payload.get("item")
         if event != "response.output_item.done" or not isinstance(item, dict):
             return
-        encrypted = item.get("encrypted_content")
-        if item.get("type") != "reasoning" or not isinstance(encrypted, str) or not encrypted:
+        item_type = item.get("type")
+        proof_key, proof_value = _managed_delivered_proof(item_type, item)
+        if proof_key is None:
             return
         cache, error = await sa._get_redis_cache()
         if cache is not None and not error:
             await cache.async_set_cache(
-                key=sa._issued_reasoning_cache_key(account.lane_key, identity, encrypted),
-                value={"managed_xai": True},
+                key=sa._issued_reasoning_cache_key(
+                    account.lane_key, identity, proof_key
+                ),
+                value=proof_value,
                 ttl=_CODEX_AUTO_AGENT_SESSION_AFFINITY_TTL_SECONDS,
                 raise_on_error=True,
             )
@@ -642,37 +648,102 @@ def managed_reasoning_observer(
     return observe
 
 
+def _managed_delivered_proof(
+    item_type: Any, item: Mapping[str, Any]
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return a typed proof subject and value for one delivered item."""
+
+    if item_type == "reasoning":
+        encrypted = item.get("encrypted_content")
+        if not isinstance(encrypted, str) or not encrypted:
+            return None, None
+        return encrypted, {"managed_xai": True}
+    if item_type == "function_call":
+        call_id = _clean_string(item.get("call_id"))
+        if call_id is None:
+            return None, None
+        return f"function_call:{call_id}", {"managed_xai": "function_call"}
+    return None, None
+
+
 async def _managed_reasoning_matches(
     body: Mapping[str, Any], identity: str, lane: str
 ) -> bool:
-    """Require proof for every reasoning item. Reject other unproven state."""
+    """Require typed proof for every reasoning item and tool call.
+
+    Only reasoning ciphertext, ``function_call`` items, and
+    ``function_call_output`` items for those same calls may continue. Every
+    other provider state reference still fails closed.
+    """
     from . import session_affinity as sa
 
     items = body.get("input")
     if not isinstance(items, list):
         return False
-    remaining = []
-    proofs: set[str] = set()
+    proofs: dict[str, dict[str, Any]] = {}
+    proven_call_ids: set[str] = set()
+    remaining: list[Any] = []
+
+    def add_proof(subject: str, proof_value: dict[str, Any]) -> None:
+        key = sa._issued_reasoning_cache_key(lane, identity, subject)
+        proofs[key] = proof_value
+
     for item in items:
-        if not isinstance(item, dict) or item.get("type") != "reasoning":
+        if not isinstance(item, dict):
             remaining.append(item)
             continue
-        encrypted = item.get("encrypted_content")
-        if not isinstance(encrypted, str) or not encrypted:
-            return False
-        if _xai_oauth_request_has_continuation_state(
-            {k: v for k, v in item.items() if k != "type"}
-        ):
-            return False
-        proofs.add(sa._issued_reasoning_cache_key(lane, identity, encrypted))
-    if not proofs or _xai_oauth_request_has_continuation_state({**body, "input": remaining}):
+        item_type = item.get("type")
+        if item_type == "reasoning":
+            encrypted = item.get("encrypted_content")
+            if not isinstance(encrypted, str) or not encrypted:
+                return False
+            if _xai_oauth_request_has_continuation_state(
+                {k: v for k, v in item.items() if k != "type"}
+            ):
+                return False
+            add_proof(encrypted, {"managed_xai": True})
+        elif item_type == "function_call":
+            call_id = _clean_string(item.get("call_id"))
+            if call_id is None or call_id in proven_call_ids:
+                return False
+            if _xai_oauth_request_has_continuation_state(
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k
+                    not in _XAI_OAUTH_CLIENT_ECHO_FIELDS | {"call_id", "name", "arguments"}
+                }
+            ):
+                return False
+            proven_call_ids.add(call_id)
+            add_proof(
+                f"function_call:{call_id}", {"managed_xai": "function_call"}
+            )
+        elif item_type == "function_call_output":
+            call_id = _clean_string(item.get("call_id"))
+            if call_id is None or call_id not in proven_call_ids:
+                return False
+            if _xai_oauth_request_has_continuation_state(
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k not in _XAI_OAUTH_CLIENT_ECHO_FIELDS | {"call_id", "output"}
+                }
+            ):
+                return False
+        else:
+            remaining.append(item)
+
+    if not proofs or _xai_oauth_request_has_continuation_state(
+        {**body, "input": remaining}
+    ):
         return False
     cache, error = await sa._get_redis_cache()
     if cache is None or error:
         return False
     try:
-        for key in proofs:
-            if await cache.async_get_cache(key=key) != {"managed_xai": True}:
+        for key, proof_value in proofs.items():
+            if await cache.async_get_cache(key=key) != proof_value:
                 return False
     except Exception:  # noqa: BLE001
         return False
