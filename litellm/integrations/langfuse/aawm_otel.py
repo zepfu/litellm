@@ -45,7 +45,31 @@ def otlp_span_id(trace_id: str, original: str) -> str:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, default=str, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    try:
+        return json.dumps(value, default=str, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except TypeError:
+        # JSON accepts str/int/float/bool/None keys only. Nested attempt
+        # metadata can carry tuple keys; keep the keys JSON already accepts.
+        return json.dumps(
+            _stringify_mapping_keys(value),
+            default=str,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+
+
+def _stringify_mapping_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        result = {}
+        for key, nested in value.items():
+            if not isinstance(key, (str, int, float, bool)) and key is not None:
+                key = str(key)
+            result[key] = _stringify_mapping_keys(nested)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_stringify_mapping_keys(nested) for nested in value]
+    return value
 
 
 def _value(value: Any) -> dict:

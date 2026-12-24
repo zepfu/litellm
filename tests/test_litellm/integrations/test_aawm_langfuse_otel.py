@@ -192,6 +192,40 @@ def test_failure_has_distinct_attempt_identity_and_redacted_status():
     assert b"upstream 429" in bodies[0]
 
 
+def test_failed_generation_exports_nested_tuple_key_metadata():
+    bodies = []
+
+    def receive(request):
+        bodies.append(gzip.decompress(request.content))
+        return httpx.Response(200, json={})
+
+    client = exporter(receive)
+    client.trace(id=TRACE).generation(
+        name="failed",
+        level="ERROR",
+        output="upstream 429 Authorization: Bearer private-value",
+        start_time=START,
+        metadata={
+            "litellm_call_id": "failed-call",
+            "hidden_params": {
+                "attempts": {("model", "provider"): {"status": 429}},
+                "history": [{("model", "provider"): "retry"}],
+                "valid": {None: "null", True: "true", 2: "int"},
+            },
+        },
+    )
+    client.shutdown()
+    assert len(bodies) == 1
+    assert b"private-value" not in bodies[0]
+    span = json.loads(bodies[0])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert span["status"]["code"] == 2
+    attrs = {a["key"]: a["value"] for a in span["attributes"]}
+    metadata = json.loads(attrs["langfuse.observation.metadata"]["stringValue"])
+    assert metadata["hidden_params"]["attempts"]["('model', 'provider')"]["status"] == 429
+    assert metadata["hidden_params"]["history"] == [{"('model', 'provider')": "retry"}]
+    assert metadata["hidden_params"]["valid"] == {"null": "null", "true": "true", "2": "int"}
+
+
 def test_registered_proxy_callback_selects_transport_after_prompt_initialization(monkeypatch):
     import asyncio
     import sys
