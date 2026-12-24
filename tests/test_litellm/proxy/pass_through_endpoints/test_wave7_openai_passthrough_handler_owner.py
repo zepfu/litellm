@@ -612,11 +612,21 @@ class TestBaseHandlerDispatch:
         assert result is dispatched
 
     @pytest.mark.parametrize("codex_client", [False, True])
-    def test_xai_context_overrides_provider(self, codex_client):
+    def test_xai_context_overrides_provider(self, codex_client, monkeypatch):
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+            session_affinity,
+        )
+
         endpoint_func = AsyncMock(return_value="xai-ok")
         create_fn = MagicMock(return_value=endpoint_func)
         reasoning = {"type": "reasoning", "encrypted_content": "issued"}
         body = {"model": "oa_xai/grok-4.7", "input": [reasoning]}
+
+        if codex_client:
+            body["client_metadata"] = {"thread_id": "managed-codex-thread"}
+            monkeypatch.setattr(
+                session_affinity, "ensure_session_owner_guard_for_request", AsyncMock()
+            )
 
         async def prepare_managed(received, **kwargs):
             assert received["input"] == [reasoning]
@@ -645,6 +655,7 @@ class TestBaseHandlerDispatch:
             )
         )
         call_kwargs = create_fn.call_args
+        assert call_kwargs.kwargs["responses_wire_owned"] is codex_client
         assert call_kwargs.kwargs.get("egress_credential_family") == "xai_oauth"
         assert call_kwargs.kwargs.get("expected_target_family") == "xai_oauth_api"
         assert call_kwargs.kwargs["_forward_headers"] is False
