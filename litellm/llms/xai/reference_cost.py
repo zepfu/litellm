@@ -17,7 +17,7 @@ _ABOVE_TOKEN_RATE_RE = re.compile(
 )
 
 
-def _reference_cost_aliases(model: str, catalog_entry: Dict[str, Any]) -> Any:
+def _reference_cost_aliases(model: str, catalog_entry: dict[str, Any]) -> Any:
     """Return the verified effective aliases for ``catalog_entry``.
 
     ``_expand_model_aliases`` removes ``aliases`` from every catalog entry it
