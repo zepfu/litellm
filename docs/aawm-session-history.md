@@ -2945,6 +2945,10 @@ Alpha and the shared dev and production configuration set
 `AAWM_LANGFUSE_OTLP=1` on the existing `langfuse` callback for successes and
 failures. When the same Langfuse logger handles both sync and
 async pass-through success, only the async handler exports the request.
+If the same failed attempt is reported twice before export, the queue keeps
+the latest report for that trace, call ID and start time. This applies only
+to generated IDs without diagnostic children. Separate attempts, explicit
+IDs and diagnostic groups remain independent.
 Each request sends its generation and diagnostic children together to
 `/api/public/otel/v1/traces` with ingestion version 4. Continuations retain
 the supplied session ID. Failed calls without an explicit session use the

@@ -175,18 +175,21 @@ def test_failure_has_distinct_attempt_identity_and_redacted_status():
         return httpx.Response(200, json={})
 
     client = exporter(receive)
-    for offset in (1, 2):
+    for offset, duration in ((1, 2), (1, 26), (2, 5)):
         client.trace(id=TRACE).generation(
             name="failed",
             level="ERROR",
             output="upstream 429 Authorization: Bearer private-value",
             status_message="upstream 429 Authorization: Bearer private-value",
             start_time=START.replace(second=offset),
+            end_time=START.replace(second=offset, microsecond=START.microsecond + duration * 1000),
             metadata={"litellm_call_id": "same-call"},
         )
     client.shutdown()
     assert b"private-value" not in bodies[0]
     attempts = json.loads(bodies[0])["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert len(attempts) == 2
+    assert int(attempts[0]["endTimeUnixNano"]) - int(attempts[0]["startTimeUnixNano"]) == 26_000_000
     assert attempts[0]["spanId"] != attempts[1]["spanId"]
     assert all(a["status"]["code"] == 2 for a in attempts)
     assert b"upstream 429" in bodies[0]

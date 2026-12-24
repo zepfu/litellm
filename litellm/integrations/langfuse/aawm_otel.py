@@ -215,7 +215,12 @@ class _Trace:
                     ),
                 }
             )
-        self.exporter.enqueue(spans)
+        # Only an implicit failure ID binds the call and attempt start time.
+        # Never replace a group containing separate diagnostic spans.
+        failure_key = None
+        if root["status"]["code"] == 2 and not generation.get("id") and meta.get("litellm_call_id") and not self.children:
+            failure_key = (trace_id, generation_id)
+        self.exporter.enqueue(spans, failure_key=failure_key)
         return self
 
 
@@ -224,6 +229,7 @@ class _Pending(NamedTuple):
     spans: int
     payload: bytes
     raw_size: int
+    failure_key: tuple[str, str] | None
 
     def unpack(self) -> bytes:
         return self.payload if self.raw_size == len(self.payload) else zlib.decompress(self.payload)
@@ -286,7 +292,7 @@ class OtlpLangfuse:
     def trace(self, **params: Any) -> _Trace:
         return _Trace(self, params)
 
-    def enqueue(self, spans: list[dict]) -> None:
+    def enqueue(self, spans: list[dict], *, failure_key: tuple[str, str] | None = None) -> None:
         digest = _digest(spans[0]["traceId"])
         payload = _json(spans).encode()[1:-1]
         raw_size = len(payload)
@@ -297,8 +303,19 @@ class OtlpLangfuse:
             packed = zlib.compress(payload, level=1)
             if len(packed) < raw_size:
                 payload = packed
-        item = _Pending(digest, len(spans), payload, raw_size)
+        item = _Pending(digest, len(spans), payload, raw_size, failure_key)
         with self._condition:
+            if failure_key and not self._closing:
+                for index, prior in enumerate(self._queue):
+                    if prior.failure_key == failure_key:
+                        size = self._pending_bytes - len(prior.payload) + len(payload)
+                        if size > _MAX_PENDING_BYTES:
+                            _failure("queue_full", [item])
+                            return
+                        self._queue[index] = item
+                        self._pending_bytes = size
+                        self._condition.notify_all()
+                        return
             if self._closing or len(self._queue) >= 1024 or self._pending_bytes + len(payload) > _MAX_PENDING_BYTES:
                 _failure("shutdown" if self._closing else "queue_full", [item])
                 return
