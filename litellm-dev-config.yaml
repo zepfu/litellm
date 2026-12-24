@@ -353,5 +353,6 @@ general_settings:
 
 environment_variables:
   AAWM_LANGFUSE_OTLP: "1"
+  LANGFUSE_TIMEOUT: "45"
   LITELLM_KIMI_NATIVE_CONTRACT_PATH: "/app/kimi-descriptor/native-contract.json"
   LITELLM_KIMI_NATIVE_CONTRACT_REQUIRED: "true"

@@ -2973,7 +2973,10 @@ ID uses its call ID and start time in nanoseconds.
 
 The queue holds at most 1,024 requests or 32 MiB per exporter. After one
 batch (4 MiB) accumulates, it compresses new requests in memory and still
-sizes outgoing batches by uncompressed bytes. After an upload read timeout,
+sizes outgoing batches by uncompressed bytes. All three proxies allow 45
+seconds for the upload response. With a 20-second timeout, a stalled
+ingestion queue could still be processing an accepted upload when both
+receipt checks finished, causing a replay. After an upload read timeout,
 the exporter checks the project’s v2 observations for the exact span IDs.
 It retries only after two complete reads show none of the batch. A partial
 or unconfirmed receipt produces a terminal diagnostic for reconciliation.
