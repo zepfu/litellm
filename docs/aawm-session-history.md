@@ -2948,7 +2948,9 @@ async pass-through success, only the async handler exports the request.
 Each request sends its generation and diagnostic children together to
 `/api/public/otel/v1/traces` with ingestion version 4. Continuations retain
 the supplied session ID. Failed calls without an explicit session use the
-session recorded in the route context when available.
+session recorded in the route context when available. Nested mapping keys
+in serialized attributes are exported as strings so a failed generation
+cannot be dropped for a non-string key.
 The generation is the root unless the request identifies a parent. Langfuse
 uses the root observation input and output for classic reads when they match
 the trace. Separate values survive independent fitting. Leave the second
