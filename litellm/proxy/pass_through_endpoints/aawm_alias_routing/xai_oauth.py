@@ -680,13 +680,15 @@ async def _managed_reasoning_matches(
     items = body.get("input")
     if not isinstance(items, list):
         return False
-    proofs: dict[str, dict[str, Any]] = {}
+    proofs: dict[str, list[dict[str, Any]]] = {}
     proven_call_ids: set[str] = set()
     remaining: list[Any] = []
 
     def add_proof(subject: str, proof_value: dict[str, Any]) -> None:
         key = sa._issued_reasoning_cache_key(lane, identity, subject)
-        proofs[key] = proof_value
+        # A raw reasoning subject can equal a call subject. Keep every
+        # required value so one stored receipt cannot satisfy both kinds.
+        proofs.setdefault(key, []).append(proof_value)
 
     for item in items:
         if not isinstance(item, dict):
@@ -742,8 +744,9 @@ async def _managed_reasoning_matches(
     if cache is None or error:
         return False
     try:
-        for key, proof_value in proofs.items():
-            if await cache.async_get_cache(key=key) != proof_value:
+        for key, proof_values in proofs.items():
+            stored = await cache.async_get_cache(key=key)
+            if any(stored != proof_value for proof_value in proof_values):
                 return False
     except Exception:  # noqa: BLE001
         return False
