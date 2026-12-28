@@ -11960,6 +11960,9 @@ def test_wait_checkpoints_with_null_call_ids_coalesce_without_type_error() -> No
         def __init__(self) -> None:
             self.rows = []
 
+        async def fetchval(self, sql):
+            return False
+
         async def executemany(self, sql, rows):
             self.rows.append((sql, list(rows)))
 
@@ -13128,7 +13131,7 @@ async def test_persist_session_history_record_writes_openrouter_free_daily_meter
     assert record["model"].endswith(":free")
 
     mock_conn = AsyncMock()
-    mock_conn.fetchval.return_value = 251
+    mock_conn.fetchval.side_effect = [False, 251]
     fake_pool = _FakePool(mock_conn)
     monkeypatch.setattr(
         "litellm.integrations.aawm_agent_identity._get_aawm_session_history_pool",
@@ -13141,7 +13144,7 @@ async def test_persist_session_history_record_writes_openrouter_free_daily_meter
 
     await _persist_session_history_record(record)
 
-    mock_conn.fetchval.assert_awaited_once()
+    assert mock_conn.fetchval.await_count == 2
     count_args = mock_conn.fetchval.await_args.args
     assert "FROM public.session_history" in count_args[0]
     assert count_args[1] == datetime(2026, 5, 17, tzinfo=timezone.utc)
@@ -15510,7 +15513,10 @@ async def test_persist_session_history_records_inherits_auto_review_parent_ident
     assert metadata["trace_user_id"] == "dashboard-shell"
     assert "claude-project:dashboard-shell" in metadata["request_tags"]
     assert metadata["claude_auto_review_parent_identity_source"] == "same_session.session_history"
-    mock_conn.fetch.assert_not_awaited()
+    # Retained prompt-cache evidence is read after persistence. Parent
+    # identity must still come from this batch without an extra lookup.
+    mock_conn.fetch.assert_awaited_once()
+    assert "pc16_cache_evidence_v1" in mock_conn.fetch.await_args.args[0]
 
 
 @pytest.mark.asyncio

@@ -1931,10 +1931,16 @@ def _tool_payloads(record: dict[str, Any]) -> list[tuple[Any, ...]]:
 def _apply_batch(conn: Any, records: list[dict[str, Any]]) -> None:
     if not records:
         return
+    from litellm.integrations.aawm_session_history import placement
+
     with conn.cursor() as cur:
-        cur.executemany(
-            SESSION_HISTORY_INSERT_SQL, [_history_payload(item) for item in records]
-        )
+        cur.execute(placement.CHECK)
+        sql = SESSION_HISTORY_INSERT_SQL
+        payloads = [_history_payload(item) for item in records]
+        if cur.fetchone()[0] is True:
+            sql = placement.upsert(sql, "%s", "%s")
+            payloads = [(row[1], row[0], *row) for row in payloads]
+        cur.executemany(sql, payloads)
         tool_payloads: list[tuple[Any, ...]] = []
         for record in records:
             tool_payloads.extend(_tool_payloads(record))

@@ -2885,19 +2885,21 @@ def _pc16_retained_evidence_from_rows(rows: Any) -> dict[str, Any]:
 
 
 async def _readback_pc16_retained_evidence(
-    conn: Any, call_ids: list[Any]
+    conn: Any, call_ids: list[Any], *, routed: bool = False
 ) -> dict[str, Any]:
     """Read retained PC16 evidence inside the persist transaction."""
 
     ids = [call_id for call_id in call_ids if isinstance(call_id, str) and call_id]
     if not ids:
         return {}
-    rows = await conn.fetch(_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL, ids)
+    from litellm.integrations.aawm_session_history.placement import readback
+
+    rows = await conn.fetch(readback(_AAWM_SESSION_HISTORY_PC16_EVIDENCE_READBACK_SQL, routed), ids)
     return _pc16_retained_evidence_from_rows(rows)
 
 
 async def _readback_codex_prompt_cache_receipts(
-    conn: Any, call_ids: List[Any]
+    conn: Any, call_ids: List[Any], *, routed: bool = False
 ) -> List[Dict[str, Any]]:
     """Read final D1 state for ``call_ids`` and derive postcommit receipts.
 
@@ -2908,7 +2910,9 @@ async def _readback_codex_prompt_cache_receipts(
     d1_call_ids = [call_id for call_id in call_ids if call_id]
     if not d1_call_ids:
         return []
-    rows = await conn.fetch(_AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL, d1_call_ids)
+    from litellm.integrations.aawm_session_history.placement import readback
+
+    rows = await conn.fetch(readback(_AAWM_SESSION_HISTORY_CODEX_PROMPT_CACHE_READBACK_SQL, routed), d1_call_ids)
     # The production asyncpg pool installs no ``jsonb`` codec, so the readback
     # selects the namespace as text; a test double may hand back a mapping.
     namespaces_by_call_id: Dict[str, Any] = {}
@@ -2949,13 +2953,25 @@ async def _persist_session_history_record_with_receipts(
             # Primary session_history + tool_activity are one unit of work.
             # Best-effort side tables stay outside so optional writes cannot
             # roll back durable primary history (and match helper names).
+            from litellm.integrations.aawm_session_history import placement
+
             async with _session_history_transaction(conn):
+                routed = await placement.partitioned(conn)
+                insert_sql = (
+                    placement.upsert(
+                        _AAWM_SESSION_HISTORY_INSERT_SQL, "$1", "COALESCE($11, $12, NOW())"
+                    )
+                    if routed else _AAWM_SESSION_HISTORY_INSERT_SQL
+                )
                 await _apply_claude_auto_review_parent_identity_from_store(conn, record)
                 history_payload = _build_session_history_db_payload(record)
                 tool_activity_payloads = _build_tool_activity_db_payloads(record)
 
-                await conn.execute(_AAWM_SESSION_HISTORY_INSERT_SQL, *history_payload)
-                await _update_session_history_previous_gap_ms(conn, [history_payload])
+                await conn.execute(insert_sql, *history_payload)
+                if routed:
+                    await conn.execute(placement.UPDATE_GAPS, [history_payload[0]])
+                else:
+                    await _update_session_history_previous_gap_ms(conn, [history_payload])
                 if tool_activity_payloads:
                     await conn.executemany(
                         _AAWM_SESSION_HISTORY_TOOL_ACTIVITY_INSERT_SQL,
@@ -2963,7 +2979,7 @@ async def _persist_session_history_record_with_receipts(
                     )
                 if _record_carries_codex_prompt_cache(record):
                     receipts.extend(
-                        await _readback_codex_prompt_cache_receipts(conn, [history_payload[0]])
+                        await _readback_codex_prompt_cache_receipts(conn, [history_payload[0]], routed=routed)
                     )
 
         await _persist_tool_definition_snapshots_best_effort(conn, history_records)
@@ -3023,7 +3039,16 @@ async def _persist_session_history_records_with_receipts(
         ]
         identity_by_session = _build_session_identity_cache(history_records)
         if history_records:
+            from litellm.integrations.aawm_session_history import placement
+
             async with _session_history_transaction(conn):
+                routed = await placement.partitioned(conn)
+                insert_sql = (
+                    placement.upsert(
+                        _AAWM_SESSION_HISTORY_INSERT_SQL, "$1", "COALESCE($11, $12, NOW())"
+                    )
+                    if routed else _AAWM_SESSION_HISTORY_INSERT_SQL
+                )
                 for record in history_records:
                     await _apply_claude_auto_review_parent_identity_from_store(
                         conn,
@@ -3044,8 +3069,11 @@ async def _persist_session_history_records_with_receipts(
                     )
 
                 if payloads:
-                    await conn.executemany(_AAWM_SESSION_HISTORY_INSERT_SQL, payloads)
-                    await _update_session_history_previous_gap_ms(conn, payloads)
+                    await conn.executemany(insert_sql, payloads)
+                    if routed:
+                        await conn.execute(placement.UPDATE_GAPS, [row[0] for row in payloads])
+                    else:
+                        await _update_session_history_previous_gap_ms(conn, payloads)
                 if tool_activity_payloads:
                     await conn.executemany(
                         _AAWM_SESSION_HISTORY_TOOL_ACTIVITY_INSERT_SQL,
@@ -3054,7 +3082,7 @@ async def _persist_session_history_records_with_receipts(
                 if any(_record_carries_codex_prompt_cache(record) for record in history_records):
                     receipts.extend(
                         await _readback_codex_prompt_cache_receipts(
-                            conn, [payload[0] for payload in payloads]
+                            conn, [payload[0] for payload in payloads], routed=routed
                         )
                     )
                 if pc16_retained is not None:
@@ -3064,7 +3092,7 @@ async def _persist_session_history_records_with_receipts(
                         if _record_carries_pc16_evidence(record)
                     ]
                     pc16_retained.update(
-                        await _readback_pc16_retained_evidence(conn, pc16_call_ids)
+                        await _readback_pc16_retained_evidence(conn, pc16_call_ids, routed=routed)
                     )
         await _persist_tool_definition_snapshots_best_effort(conn, history_records)
         await _persist_rate_limit_observations_best_effort(

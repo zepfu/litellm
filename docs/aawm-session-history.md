@@ -67,6 +67,19 @@ This fork stores AAWM-specific routing and observability details in
 maintainer diagnostics and downstream reporting surfaces. They should not be
 treated as public LiteLLM API guarantees.
 
+## Monthly session history
+
+The writer checks the table type inside each primary write transaction.
+Ordinary tables retain the original call-ID conflict target. On partitioned
+Tristore databases, `history_stage.month_for` looks up the first month
+assigned to a call. An earlier corrected timestamp changes the recorded
+time without moving the call or duplicating it. Wait checkpoints, scores
+and local CLI backfills use the same lookup. Session gaps use the local
+route table to find adjacent requests across month boundaries.
+
+Deploy compatible writers before changing the table. Keep the local route
+table and its triggers with the partitioned schema during recovery.
+
 ## Durable request waits
 
 Inference HTTP requests persist `metadata.wait_accounting` through the existing

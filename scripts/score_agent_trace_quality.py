@@ -4745,7 +4745,14 @@ RETURNING id
         _verify_target_database(conn, args.require_target_database)
         if args.ensure_session_history_score_schema:
             _verify_session_history_score_schema(conn)
+        from litellm.integrations.aawm_session_history import placement
+
         with conn.cursor() as cur:
+            cur.execute(placement.CHECK)
+            if cur.fetchone()[0] is True:
+                upsert_sql = placement.upsert(
+                    upsert_sql, "%(litellm_call_id)s", "%(created_at)s"
+                )
             for candidate, evidence in pairs:
                 score_params, score_metadata = _session_history_score_values(evidence)
                 metadata = dict(candidate.metadata)

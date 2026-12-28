@@ -340,29 +340,36 @@ async def persist_wait_checkpoints(conn: Any, records: list[dict[str, Any]]) -> 
         ):
             latest[call_id] = record
     if latest:
-        await conn.executemany(
-            _AAWM_SESSION_HISTORY_WAIT_CHECKPOINT_SQL,
-            [
-                (
-                    record["litellm_call_id"],
-                    record["session_id"],
-                    record["model"],
-                    record.get("provider"),
-                    record["start_time"],
-                    json.dumps(record["metadata"]),
-                    record.get("litellm_environment"),
-                    record.get("litellm_version"),
-                    record.get("litellm_fork_version"),
-                )
-                for record in (
-                    latest[call_id]
-                    for call_id in sorted(
-                        latest,
-                        key=_session_history_call_id_sort_key,
+        from litellm.integrations.aawm_session_history import placement
+        from litellm.integrations.aawm_session_history.record import _session_history_transaction
+
+        async with _session_history_transaction(conn):
+            sql = _AAWM_SESSION_HISTORY_WAIT_CHECKPOINT_SQL
+            if await placement.partitioned(conn):
+                sql = placement.upsert(sql, "$1", "NOW()")
+            await conn.executemany(
+                sql,
+                [
+                    (
+                        record["litellm_call_id"],
+                        record["session_id"],
+                        record["model"],
+                        record.get("provider"),
+                        record["start_time"],
+                        json.dumps(record["metadata"]),
+                        record.get("litellm_environment"),
+                        record.get("litellm_version"),
+                        record.get("litellm_fork_version"),
                     )
-                )
-            ],
-        )
+                    for record in (
+                        latest[call_id]
+                        for call_id in sorted(
+                            latest,
+                            key=_session_history_call_id_sort_key,
+                        )
+                    )
+                ],
+            )
 
 
 class SessionHistoryWaitMiddleware:
