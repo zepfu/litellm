@@ -2205,10 +2205,14 @@ async def _persist_tool_definition_snapshots_best_effort(
         if not snapshot_payloads:
             return
 
-        await conn.executemany(
-            _AAWM_SESSION_HISTORY_TOOL_DEFINITION_SNAPSHOT_INSERT_SQL,
-            snapshot_payloads,
-        )
+        from litellm.integrations.aawm_session_history import placement
+
+        async with _session_history_transaction(conn):
+            await placement.write_related(
+                conn, placement.SNAPSHOTS,
+                _AAWM_SESSION_HISTORY_TOOL_DEFINITION_SNAPSHOT_INSERT_SQL,
+                snapshot_payloads,
+            )
     except Exception as exc:
         verbose_logger.warning(
             "AawmAgentIdentity: best-effort tool definition snapshot persist failed: %s",
@@ -2230,7 +2234,12 @@ async def _persist_alias_routing_audit_best_effort(
             )
         if not payloads:
             return
-        await conn.executemany(_AAWM_ALIAS_ROUTING_AUDIT_INSERT_SQL, payloads)
+        from litellm.integrations.aawm_session_history import placement
+
+        async with _session_history_transaction(conn):
+            await placement.write_related(
+                conn, placement.AUDIT, _AAWM_ALIAS_ROUTING_AUDIT_INSERT_SQL, payloads
+            )
     except Exception as exc:
         verbose_logger.warning(
             "AawmAgentIdentity: best-effort alias routing audit persist failed: %s",
@@ -2973,7 +2982,8 @@ async def _persist_session_history_record_with_receipts(
                 else:
                     await _update_session_history_previous_gap_ms(conn, [history_payload])
                 if tool_activity_payloads:
-                    await conn.executemany(
+                    await placement.write_related(
+                        conn, placement.ACTIVITY,
                         _AAWM_SESSION_HISTORY_TOOL_ACTIVITY_INSERT_SQL,
                         tool_activity_payloads,
                     )
@@ -3075,7 +3085,8 @@ async def _persist_session_history_records_with_receipts(
                     else:
                         await _update_session_history_previous_gap_ms(conn, payloads)
                 if tool_activity_payloads:
-                    await conn.executemany(
+                    await placement.write_related(
+                        conn, placement.ACTIVITY,
                         _AAWM_SESSION_HISTORY_TOOL_ACTIVITY_INSERT_SQL,
                         tool_activity_payloads,
                     )

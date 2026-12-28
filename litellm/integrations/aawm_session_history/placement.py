@@ -102,3 +102,43 @@ derived AS (
 update public.session_history sh set previous_response_to_current_request_ms=derived.previous_response_to_current_request_ms
 from derived where sh.id=derived.id and sh.history_month=derived.history_month and sh.previous_response_to_current_request_ms is distinct from derived.previous_response_to_current_request_ms
 """
+
+
+ACTIVITY = "session_history_tool_activity"
+SNAPSHOTS = "session_history_tool_definition_snapshots"
+AUDIT = "aawm_alias_routing_audit"
+
+_RELATED = {
+    ACTIVITY: ("litellm_call_id, tool_index", "activity_time($1, $7, now())"),
+    SNAPSHOTS: ("session_id, snapshot_hash", "snapshot_time($1, $2, now())"),
+    AUDIT: ("event_key", "audit_time($1, now())"),
+}
+
+
+def related_check(table: str) -> str:
+    if table not in _RELATED:
+        raise ValueError("Unknown session table")
+    return CHECK.replace("public.session_history", "public." + table)
+
+
+@lru_cache(maxsize=4)
+def related_upsert(table: str, sql: str, *, backfill: bool = False) -> str:
+    """Reuse the first creation timestamp when a tool or audit event retries."""
+    keys, lookup = _RELATED[table]
+    conflict = f"ON CONFLICT ({keys})"
+    header = f"INSERT INTO public.{table} ("
+    if any(sql.count(part) != 1 for part in (header, ") VALUES (", conflict)):
+        raise ValueError("Unexpected related history upsert shape")
+    sql = sql.replace(conflict, f"ON CONFLICT ({keys}, created_at)", 1)
+    if backfill:
+        # This statement already supplies created_at as its first argument.
+        return sql.replace("%s", "history_stage.activity_time(%s, %s, %s)", 1)
+    return sql.replace(header, header + "created_at,", 1).replace(
+        ") VALUES (", ") VALUES (history_stage." + lookup + ",", 1
+    )
+
+
+async def write_related(conn: Any, table: str, sql: str, payloads: Any) -> None:
+    if await conn.fetchval(related_check(table)) is True:
+        sql = related_upsert(table, sql)
+    await conn.executemany(sql, payloads)

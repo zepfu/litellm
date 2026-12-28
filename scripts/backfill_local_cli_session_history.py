@@ -1945,7 +1945,12 @@ def _apply_batch(conn: Any, records: list[dict[str, Any]]) -> None:
         for record in records:
             tool_payloads.extend(_tool_payloads(record))
         if tool_payloads:
-            cur.executemany(TOOL_ACTIVITY_INSERT_SQL, tool_payloads)
+            cur.execute(placement.related_check(placement.ACTIVITY))
+            tool_sql = TOOL_ACTIVITY_INSERT_SQL
+            if cur.fetchone()[0] is True:
+                tool_sql = placement.related_upsert(placement.ACTIVITY, tool_sql, backfill=True)
+                tool_payloads = [(row[1], row[8], *row) for row in tool_payloads]
+            cur.executemany(tool_sql, tool_payloads)
 
 
 def _sample_record(record: dict[str, Any], day: date) -> dict[str, Any]:
