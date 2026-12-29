@@ -58,6 +58,7 @@ from litellm.secret_managers.codex_oauth_inventory import (
     CodexOAuthInventory,
     CodexOAuthRoutingPolicy,
 )
+from litellm.utils import get_utc_datetime
 
 
 def _request(*, authorization: str | None = None) -> Request:
@@ -3681,6 +3682,77 @@ async def test_direct_responses_binds_enabled_inventory_and_strips_inbound_crede
     assert selection.get("selection_reason") == (
         "direct_inventory_first_available"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message_type", "payload", "previous_response_id", "expected_account"),
+    [
+        ("NEW_TASK", '{"cfg047":1,"encoding":"text","text":"Review"}', None, "account2"),
+        ("MESSAGE", '{"cfg047":1,"encoding":"text","text":"Review"}', None, "account1"),
+        ("NEW_TASK", "gAAAAABn" + "A" * 80, None, "account1"),
+        ("NEW_TASK", '{"cfg047":1,"encoding":"text"}', None, "account1"),
+        ("NEW_TASK", '{"cfg047":1,"encoding":"text","text":"Review"}', "resp_prior", "account1"),
+    ],
+)
+async def test_direct_responses_balances_only_a_fresh_codex_assignment(
+    monkeypatch: pytest.MonkeyPatch,
+    message_type: str,
+    payload: str,
+    previous_response_id: str | None,
+    expected_account: str,
+) -> None:
+    _patch_direct_inventory_auth(monkeypatch, inventory=_interchangeable_inventory())
+    monkeypatch.setenv("AAWM_CODEX_OAUTH_WEEKLY_BALANCE_THRESHOLD_PCT", "10")
+    monkeypatch.setattr(
+        session_affinity, "get_session_owner_record", AsyncMock(return_value=(None, "owner-key", None))
+    )
+    now = get_utc_datetime()
+    alias_routing_state.record_normalized_quota_observations(
+        [
+            {
+                **_quota_observation(
+                    account_hash=account_hash,
+                    observed_at=now,
+                    reset_at=now + timedelta(days=3),
+                    quota_period="seven_day",
+                    window_minutes=10080,
+                    exhausted=False,
+                    remaining_pct=remaining,
+                ),
+                "source": "codex_quota_poll",
+            }
+            for account_hash, remaining in (("hash-account-1", 39), ("hash-account-2", 74))
+        ]
+    )
+    body: dict[str, Any] = {
+        "model": "gpt-5.3-codex",
+        "client_metadata": {"thread_id": "child", "parent_thread_id": "parent"},
+        "input": [
+            {
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/child",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": f"Message Type: {message_type}\nTask name: /root/child\nSender: /root\nPayload:\n",
+                    },
+                    {"type": "encrypted_content", "encrypted_content": payload},
+                ],
+            },
+            {"role": "developer", "content": "Review the change."},
+        ],
+    }
+    if previous_response_id:
+        body["previous_response_id"] = previous_response_id
+
+    auth, _, prepared = await codex_oauth.select_and_bind_direct_codex_oauth_inventory(
+        _direct_request(session_id="child"), request_body=body
+    )
+
+    assert auth.account_label == expected_account
+    assert prepared["input"][0]["content"][1]["encrypted_content"] == payload
 
 
 @pytest.mark.asyncio

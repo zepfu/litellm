@@ -414,13 +414,11 @@ schema fields):
 | `account1` | Seshat `~/.codex/auth.json` | `rdkick+openai@pm.me` |
 | `account2` | Thoth `~/.codex/auth.json` | `rdkick+openai2@pm.me` |
 
-Selection order is configured primary first and overflow second: `account1` is
-the primary, and `account2` is the overflow account. The inventory's
-`strategy: priority` uses the numeric priority first and declaration order
-second, so this order is deterministic. The per-record `weight` remains an
-inventory schema field but does not alter primary/overflow selection. Labels
-are stable, non-secret operator names; they are not upstream account
-identities.
+The inventory orders accounts by numeric priority, then declaration order.
+This puts `account1` before `account2`. The per-record `weight` does not
+affect that order. Fresh requests can prefer another account under
+[weekly quota balancing](#codex-multi-account-request-routing-openai-004-openai-029).
+Labels are stable, non-secret operator names.
 Configured labels differ from hashed upstream identities and must not be used
 interchangeably.
 Each record separately pins a 12-character lowercase SHA-256 prefix derived
@@ -557,10 +555,24 @@ managed-inventory fallback.
 Managed Codex OAuth request routing uses only the explicit ordered
 `LITELLM_CODEX_OAUTH_INVENTORY`. New auto-agent selections expand each Codex
 OAuth candidate template into one account lane per inventory record that is
-enabled, model-eligible, and auth-healthy at load time. Fresh requests use the
-configured primary/overflow order: the primary account is selected first, then
-each eligible overflow account in order. A fresh request may fail over only
-after a real eligible account-scoped failure, including definitive account
+enabled, model-eligible, and auth-healthy at load time.
+
+For a fresh request, LiteLLM compares the eligible accounts' weekly quota
+for the selected model family. If the spread reaches
+`AAWM_CODEX_OAUTH_WEEKLY_BALANCE_THRESHOLD_PCT` (10 percentage points by
+default), it selects the account with the most quota remaining. Inventory
+order breaks ties and applies when the gap is smaller or the observations
+are incomparable.
+
+On direct Codex requests, a single validated `NEW_TASK` assignment can use
+weekly balancing even when Codex puts its CFG-047 plaintext frame in
+`encrypted_content`. LiteLLM recognizes the frame only for account ranking.
+An existing account pin, a follow-up `MESSAGE`, opaque provider content or
+other continuation state still prevents fresh selection. The original
+request remains intact for ownership, retries and provider dispatch.
+
+A fresh request may fail over only after an eligible account-scoped
+failure, including definitive account
 exhaustion (`usage_limit_reached`), an account-scoped rate limit,
 candidate-unavailable, or a generic provider-returned `401` after provider
 I/O. Each account is attempted at most once for those failover cases, and each
@@ -644,13 +656,10 @@ state itself is not persisted by the routing metadata: encrypted content,
 prompts, credentials, and raw account identifiers are excluded. After the
 first response byte, no account failover is planned.
 
-Quota observations remain inputs for account eligibility, confirmed exhaustion,
-reset and cooldown handling, and quota telemetry. They do not synchronize
-accounts by remaining-percentage bands and do not select accounts by
-round-robin rotation. Valid observations therefore inform whether an account
-is admissible or exhausted without changing the configured primary/overflow
-order for fresh requests. Missing or stale observations do not create quota
-facts or reorder the inventory.
+Weekly balancing does not rotate accounts round-robin or move an
+established conversation to equalize quota. A historical weekly poll can
+inform ranking without extending a hard block.
+
 When no account is admissible, the proxy returns a structured safe `429` that
 may include skipped candidate metadata and terminal reset information built
 only from configured labels, expected account hashes, lanes, and public quota

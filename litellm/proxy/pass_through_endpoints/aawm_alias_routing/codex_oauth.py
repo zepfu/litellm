@@ -1801,6 +1801,9 @@ async def select_and_bind_direct_codex_oauth_inventory(  # noqa: PLR0915
     machinery. Returns ``(selected_auth, selection_state, metadata_body)``.
     """
     from litellm.integrations.aawm_session_history.waits import get_request_wait_call_id
+    from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_collaboration_dispatch import (
+        codex_new_task_quota_view,
+    )
     from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.codex_terminal_errors import (
         codex_account_failure,
         codex_verified_reset_at,
@@ -2156,7 +2159,8 @@ async def select_and_bind_direct_codex_oauth_inventory(  # noqa: PLR0915
             else "account_pinned"
             if affinity is not None
             else "ordinary_continuation"
-            if _codex_auto_agent_request_has_continuation_state(body) and not planned_portable_failover
+            if not planned_portable_failover
+            and _codex_auto_agent_request_has_continuation_state(codex_new_task_quota_view(body))
             else None
         ),
     )

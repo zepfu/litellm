@@ -2663,6 +2663,39 @@ def _normalize_input_without_error_mapping(
     return normalized_body
 
 
+def codex_new_task_quota_view(body: dict[str, Any]) -> dict[str, Any]:
+    """Recognize a single framed assignment for initial account ranking only."""
+    items = body.get("input")
+    if not isinstance(items, list):
+        return body
+    messages = [
+        item for item in items
+        if isinstance(item, dict) and item.get("type") == "agent_message"
+    ]
+    if len(messages) != 1:
+        return body
+    parts = messages[0].get("content")
+    if not isinstance(parts, list) or len(parts) != 2:
+        return body
+    header, payload = parts
+    if not (
+        isinstance(header, dict)
+        and isinstance(text := header.get("text"), str)
+        and text.startswith("Message Type: NEW_TASK\n")
+        and isinstance(payload, dict)
+        and isinstance(frame := payload.get("encrypted_content"), str)
+        and _FRAME_PREFIX_PATTERN.match(frame)
+    ):
+        return body
+    # Stock Codex uses the encrypted_content slot for a plaintext CFG-047
+    # assignment. Validate the envelope and frame as on egress. Leave every
+    # other item available to the ordinary continuation checks.
+    try:
+        return _normalize_input_without_error_mapping(body)
+    except CodexCollaborationDispatchError:
+        return body
+
+
 def normalize_codex_collaboration_input(body: dict[str, Any]) -> dict[str, Any]:
     """Normalize validated collaboration envelopes and reject opaque payloads."""
     try:
