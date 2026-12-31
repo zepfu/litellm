@@ -267,6 +267,7 @@ def test_codex_terminal_auth_and_throttle_shapes_are_actionable_and_reliable():
         {"cause": "credential unavailable"}
     ]
     assert "OAuth credentials are unavailable" in unavailable_body["error"]["message"]
+    assert "managed refresh" in unavailable_body["error"]["message"]
     assert "sign-in is required" not in unavailable_body["error"]["message"]
 
     request = Request(

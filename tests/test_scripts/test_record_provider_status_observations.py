@@ -8073,6 +8073,53 @@ def test_codex_scheduler_renews_before_advertised_expiry(
     assert loop.load_codex_oauth_credential(record).access_token == "renewed"
 
 
+def test_codex_rejection_wakes_writer_once(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        codex_oauth_inventory, "_REJECTED_ACCESS_TOKENS", codex_oauth_inventory.OrderedDict()
+    )
+    inventory = _codex_oauth_inventory("account1", "account2", root=tmp_path)
+    selected, other = inventory.records
+    now = int(time.time())
+    for record in inventory.records:
+        tokens = {
+            "account_id": f"acct-{record.label}",
+            "access_token": _build_test_jwt(
+                {"sub": record.label, "iat": now - 3600, "exp": now + 9 * 86400}
+            ),
+            "refresh_token": f"grant-{record.label}",
+        }
+        record.auth_path.write_text(json.dumps({"tokens": tokens}))
+        record.auth_path.chmod(0o600)
+    original = loop.load_codex_oauth_credential(selected)
+    reported = loop.codex_oauth_access_token_fingerprint(original.access_token)
+    config = _codex_oauth_auth_persist_config(
+        apply=False, once=False, codex_oauth_inventory=inventory
+    )
+    exchanges = []
+    events = []
+
+    def urlopen(request, timeout):
+        exchanges.append(json.loads(request.data)["refresh_token"])
+        return BytesIO(b'{"access_token":"replacement","refresh_token":"rotated","expires_in":864000}')
+
+    monkeypatch.setattr(loop.urllib_request, "urlopen", urlopen)
+    monkeypatch.setattr(loop, "_emit", events.append)
+    state = loop.SidecarTaskState()
+    loop._open_codex_rejection_listeners(config, state)
+    try:
+        # No in-process rejection. Wrong-account and delayed duplicate reports
+        # must both be ignored, even when the scheduler would allow a refresh.
+        for target in (other, selected, selected):
+            state.next_generic_cycle_due_monotonic = time.monotonic() + 1
+            codex_oauth_inventory.notify_codex_oauth_rejection(target, reported, wait=False)
+            loop._sleep_until_next_sidecar_deadline(config, state, should_stop=lambda: False)
+        assert exchanges == ["grant-account1"]
+        assert [(event["account_label"], event["refreshed"]) for event in events] == [("account1", True)]
+        assert loop.load_codex_oauth_credential(selected).access_token == "replacement"
+    finally:
+        loop._release_sidecar_task_state(state)
+
+
 def test_codex_inventory_refresh_isolates_failures_and_keeps_label_timers(
     monkeypatch,
     tmp_path,

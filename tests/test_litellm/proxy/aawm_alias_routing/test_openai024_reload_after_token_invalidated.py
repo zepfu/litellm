@@ -9,6 +9,7 @@ printed.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import time
@@ -155,7 +156,7 @@ async def test_reload_returns_changed_credential(
     dispatched_fingerprint = codex_oauth._codex_oauth_auth_fingerprint(
         dispatched
     )
-    codex_oauth.record_codex_oauth_token_rejection(request, _ACCOUNT_LABEL)
+    await codex_oauth.record_codex_oauth_token_rejection(request, _ACCOUNT_LABEL)
     with pytest.raises(HTTPException, match="expired or invalid"):
         await _dispatch(_request())
 
@@ -182,6 +183,60 @@ async def test_reload_returns_changed_credential(
     assert state["fingerprints"][_ACCOUNT_LABEL] == refreshed_fingerprint
     assert state["reloaded"] == {_ACCOUNT_LABEL}
     assert (await _dispatch(_request())).account_hash == dispatched.account_hash
+
+
+@pytest.mark.parametrize("source", ["dispatch", "missed_notification", "usage"])
+async def test_rejection_wakes_sidecar_before_reload(
+    deployed_credential: dict[str, Any], monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    from collections import OrderedDict
+
+    monkeypatch.setattr(codex_oauth_inventory, "_REJECTED_ACCESS_TOKENS", OrderedDict())
+    request = _request()
+    original = await _dispatch(request)
+    fingerprint = codex_oauth._codex_oauth_auth_fingerprint(original)
+    record = codex_oauth_inventory.load_codex_oauth_inventory().select_record(label=_ACCOUNT_LABEL)
+    if source == "missed_notification":
+        await codex_oauth.record_codex_oauth_token_rejection(request, _ACCOUNT_LABEL)
+
+    async def renew(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            if await reader.readexactly(64) == fingerprint.encode("ascii"):
+                _write_auth(deployed_credential["auth_path"], expires_at=int(time.time()) + 7200)
+        finally:
+            writer.close()
+
+    async with await asyncio.start_unix_server(
+        renew, path=codex_oauth_inventory.codex_oauth_refresh_socket_path(record)
+    ):
+        if source == "missed_notification":
+            refreshed = await _dispatch(_request())
+        elif source == "usage":
+            import httpx
+
+            usage_tokens = []
+
+            async def usage(self, url, *, headers):
+                token = headers["Authorization"].removeprefix("Bearer ")
+                usage_tokens.append(codex_oauth_inventory.codex_oauth_access_token_fingerprint(token))
+                if len(usage_tokens) == 1:
+                    return httpx.Response(401, json={"error": {"code": "token_expired"}})
+                return httpx.Response(200, json={})
+
+            monkeypatch.setattr(httpx.AsyncClient, "get", usage)
+            await codex_oauth.poll_alpha_codex_weekly_paid_credits(
+                request, account_label=_ACCOUNT_LABEL, account_hash=original.account_hash
+            )
+            refreshed = await _dispatch(request)
+            assert usage_tokens == [fingerprint, codex_oauth._codex_oauth_auth_fingerprint(refreshed)]
+        else:
+            await codex_oauth.record_codex_oauth_token_rejection(request, _ACCOUNT_LABEL)
+            refreshed = await codex_oauth.reload_codex_oauth_credential_after_token_invalidated(
+                request, account_label=_ACCOUNT_LABEL, expected_account_hash=original.account_hash
+            )
+    assert refreshed is not None
+    assert refreshed.lane_key == original.lane_key
+    assert codex_oauth._codex_oauth_auth_fingerprint(refreshed) != fingerprint
 
 
 async def test_reload_returns_none_when_credential_unchanged(

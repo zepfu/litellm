@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import gzip
 import hashlib
 import hmac
@@ -19,6 +20,7 @@ import signal
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -117,6 +119,8 @@ from litellm.secret_managers.codex_oauth_inventory import (
     CODEX_OAUTH_REJECTION_CODES,
     codex_oauth_access_token_fingerprint,
     codex_oauth_access_token_rejected,
+    codex_oauth_refresh_socket_path,
+    notify_codex_oauth_rejection,
     record_codex_oauth_rejection,
     CODEX_OAUTH_ACCOUNT_HASH_LENGTH,
     CODEX_OAUTH_INVENTORY_ENV,
@@ -1707,6 +1711,9 @@ class ProviderStatusLoopConfig:
 @dataclass
 class SidecarTaskState:
     next_generic_cycle_due_monotonic: Optional[float] = None
+    codex_rejection_listeners: Dict[socket.socket, tuple[CodexOAuthCredentialRecord, int]] = dataclass_field(
+        default_factory=dict, repr=False
+    )
     codex_oauth_inventory_last_observation_monotonic: Optional[float] = None
     grok_oidc_refresh_schedule: "OAuthRefreshScheduleState" = dataclass_field(
         default_factory=lambda: OAuthRefreshScheduleState()
@@ -1796,6 +1803,15 @@ def _sidecar_task_state_is_admitted(state: Any) -> bool:
 
 def _release_sidecar_task_state(state: SidecarTaskState) -> None:
     global _ACTIVE_SIDECAR_TASK_STATE
+    for listener, (record, inode) in state.codex_rejection_listeners.items():
+        path = codex_oauth_refresh_socket_path(record)
+        try:
+            if path.lstat().st_ino == inode:
+                path.unlink()
+        except OSError:
+            pass
+        listener.close()
+    state.codex_rejection_listeners.clear()
     with _SIDECAR_STATE_ADMISSION_LOCK:
         if _ACTIVE_SIDECAR_TASK_STATE is state:
             _ACTIVE_SIDECAR_TASK_STATE = None
@@ -8110,6 +8126,24 @@ def _codex_reset_credit_retryable_url_error(exc: urllib_error.URLError) -> bool:
     return any(hint in message for hint in CODEX_RESET_CREDIT_RETRYABLE_ERROR_HINTS)
 
 
+def _report_codex_poll_rejection(
+    config: ProviderStatusLoopConfig,
+    record: CodexOAuthCredentialRecord,
+    access_token: str,
+    error_body: str,
+) -> None:
+    try:
+        payload = json.loads(error_body)
+    except ValueError:
+        return
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict) and error.get("code") in CODEX_OAUTH_REJECTION_CODES:
+        fingerprint = codex_oauth_access_token_fingerprint(access_token)
+        record_codex_oauth_rejection(fingerprint)
+        if config.codex_oauth_refresh_enabled and not config.once:
+            notify_codex_oauth_rejection(record, fingerprint, wait=False)
+
+
 def _fetch_codex_endpoint_payload(
     config: ProviderStatusLoopConfig,
     record: CodexOAuthCredentialRecord,
@@ -8142,15 +8176,7 @@ def _fetch_codex_endpoint_payload(
             last_status_code = exc.code
             error_body = exc.read().decode("utf-8", errors="replace")
             if exc.code == 401:
-                try:
-                    error_payload = json.loads(error_body)
-                except ValueError:
-                    error_payload = None
-                error = error_payload.get("error") if isinstance(error_payload, dict) else None
-                if isinstance(error, dict) and error.get("code") in CODEX_OAUTH_REJECTION_CODES:
-                    record_codex_oauth_rejection(
-                        codex_oauth_access_token_fingerprint(auth_context["access_token"])
-                    )
+                _report_codex_poll_rejection(config, record, auth_context["access_token"], error_body)
             last_error_hint = codex_oauth_refresh._extract_oauth_error_hint(
                 error_body
             )
@@ -16294,6 +16320,7 @@ def _run_codex_oauth_refresh_task(
     *,
     now_monotonic: float,
     now_wall: Optional[datetime] = None,
+    rejected_record: Optional[CodexOAuthCredentialRecord] = None,
 ) -> list[Dict[str, Any]]:
     if not config.codex_oauth_refresh_enabled:
         return []
@@ -16330,7 +16357,10 @@ def _run_codex_oauth_refresh_task(
 
     wall_now = _normalize_scheduler_wall_now(now_wall)
     attempted_any = False
+    force = config.codex_force_refresh and rejected_record is None
     for record in records:
+        if rejected_record is not None and record != rejected_record:
+            continue
         schedule = state.codex_oauth_refresh_schedule_by_label.setdefault(
             record.label,
             OAuthRefreshScheduleState(),
@@ -16357,13 +16387,13 @@ def _run_codex_oauth_refresh_task(
                 codex_oauth_refresh.refresh_codex_oauth_inventory_record(
                     selected_record,
                     buffer_seconds=config.codex_refresh_buffer_seconds,
-                    force=config.codex_force_refresh,
+                    force=force,
                     http_timeout_seconds=config.codex_http_timeout_seconds,
                     on_token_endpoint_attempt=callback,
                     snapshot_reader=_recheck_sidecar_cycle_codex_snapshot,
                 )
             ),
-            force=config.codex_force_refresh,
+            force=force,
             attempt_interval_seconds=config.codex_refresh_interval_seconds,
             eligibility_cadence_seconds=config.interval_seconds,
             buffer_seconds=config.codex_refresh_buffer_seconds,
@@ -16412,9 +16442,11 @@ def _run_codex_oauth_refresh_task(
         elif record.label not in state.codex_oauth_usable_by_label:
             state.codex_oauth_usable_by_label[record.label] = False
         state.codex_oauth_status_by_label[record.label] = event["auth_observation_status"]
+        if rejected_record is not None:
+            event["refresh_trigger"] = "access_token_rejected"
         events.append(event)
 
-    if attempted_any:
+    if attempted_any and rejected_record is None:
         events.append(
             _codex_account_aggregate_event(
                 event_name="codex_oauth_refresh_aggregate",
@@ -19466,6 +19498,75 @@ def _next_sidecar_wake_delay(
     return max(0.0, next_deadline - now)
 
 
+def _open_codex_rejection_listeners(config: ProviderStatusLoopConfig, state: SidecarTaskState) -> None:
+    """Only the scheduled writer serves notifications for enabled records."""
+    if config.once or not config.codex_oauth_refresh_enabled or config.codex_oauth_inventory is None:
+        return
+    for record in config.codex_oauth_inventory.ordered_records(enabled_only=True):
+        path = codex_oauth_refresh_socket_path(record)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            try:
+                listener.bind(str(path))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                # Recover an abandoned socket after a crash. Never displace a
+                # live listener, symlink, ordinary file or different owner.
+                prior = path.lstat()
+                if not stat.S_ISSOCK(prior.st_mode) or prior.st_uid != os.geteuid():
+                    raise
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.25)
+                    if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+                        raise
+                if path.lstat().st_ino != prior.st_ino:
+                    raise
+                path.unlink()
+                listener.bind(str(path))
+            path.chmod(0o600)
+            listener.listen(64)
+            state.codex_rejection_listeners[listener] = (record, path.lstat().st_ino)
+        except OSError as exc:
+            listener.close()
+            _emit({
+                "event": "codex_oauth_rejection_listener_error",
+                "account_label": record.label,
+                "error_class": type(exc).__name__,
+            })
+
+
+def _serve_codex_rejection(
+    config: ProviderStatusLoopConfig, state: SidecarTaskState, listener: socket.socket
+) -> None:
+    record, _ = state.codex_rejection_listeners[listener]
+    try:
+        connection, _ = listener.accept()
+        with connection, _codex_oauth_snapshot_cycle():
+            connection.settimeout(0.25)
+            with connection.makefile("rb") as stream:
+                reported = stream.read(64)
+            if len(reported) != 64:
+                return
+            snapshot = _recheck_sidecar_cycle_codex_snapshot(record)
+            fingerprint = codex_oauth_access_token_fingerprint(snapshot.access_token)
+            if not hmac.compare_digest(reported, fingerprint.encode("ascii")):
+                return
+            record_codex_oauth_rejection(fingerprint)
+            # Same scheduler, retry limits, locked recheck and atomic publish
+            # as a timed refresh. Closing the connection wakes the reader.
+            for event in _run_codex_oauth_refresh_task(
+                config, state, now_monotonic=time.monotonic(), rejected_record=record
+            ):
+                _emit(event)
+    except Exception as exc:
+        _emit({
+            "event": "codex_oauth_rejection_error",
+            "account_label": record.label,
+            "error_class": type(exc).__name__,
+        })
+
+
 def _sleep_until_next_sidecar_deadline(
     config: ProviderStatusLoopConfig,
     state: SidecarTaskState,
@@ -19480,7 +19581,14 @@ def _sleep_until_next_sidecar_deadline(
     )
     sleep_deadline = now + wake_delay
     while wake_delay > 0 and not should_stop():
-        time.sleep(min(wake_delay, 1.0))
+        delay = min(wake_delay, 1.0)
+        if state.codex_rejection_listeners:
+            ready, _, _ = select.select(list(state.codex_rejection_listeners), [], [], delay)
+            if ready and not should_stop():
+                _serve_codex_rejection(config, state, ready[0])
+                return
+        else:
+            time.sleep(delay)
         wake_delay = sleep_deadline - time.monotonic()
 
 
@@ -20057,6 +20165,7 @@ def main(  # noqa: PLR0915 - bounded sidecar lifecycle loop
 
     sidecar_state = SidecarTaskState()
     _admit_sidecar_task_state(sidecar_state)
+    _open_codex_rejection_listeners(config, sidecar_state)
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 

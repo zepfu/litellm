@@ -444,7 +444,7 @@ def codex_terminal_json_response(
             if cause == "sign-in required":
                 cause_text = "sign-in is required; sign in again or refresh this account's OAuth credentials"
             elif cause == "credential unavailable":
-                cause_text = "OAuth credentials are unavailable; sign in again"
+                cause_text = "OAuth credentials are unavailable. Check the managed refresh status and retry"
             elif cause == "quota exhausted":
                 cause_text = "usage limit reached" + (f" until its quota reset at {reset_text}" if reset_text else "")
             elif cause == "temporarily throttled":

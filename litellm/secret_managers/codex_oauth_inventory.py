@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import threading
 from collections import OrderedDict
@@ -276,6 +277,29 @@ async def read_codex_oauth_snapshot(
 
 def codex_oauth_access_token_fingerprint(access_token: str) -> str:
     return hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+
+
+def codex_oauth_refresh_socket_path(record: CodexOAuthCredentialRecord) -> Path:
+    """Use the shared lock directory, including from a read-only proxy mount."""
+    return record.lock_path.parent / f".codex-{record.expected_account_hash}.sock"
+
+
+def notify_codex_oauth_rejection(
+    record: CodexOAuthCredentialRecord, fingerprint: str, *, wait: bool = True
+) -> None:
+    """Wake the sole refresh writer. Only a new validated file can restore access."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.25)
+            client.connect(str(codex_oauth_refresh_socket_path(record)))
+            client.sendall(fingerprint.encode("ascii"))
+            if wait:
+                # The sidecar closes after checking or renewing this generation.
+                client.settimeout(5.0)
+                client.recv(1)
+    except OSError:
+        # Older or restarting sidecars still run scheduled refresh checks.
+        return
 
 
 def record_codex_oauth_rejection(fingerprint: str) -> None:

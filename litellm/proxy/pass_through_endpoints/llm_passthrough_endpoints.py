@@ -7137,7 +7137,7 @@ async def openai_proxy_route(  # noqa: PLR0915
                     and provider_returned
                     and isinstance(candidate, dict)
                 ):
-                    _aawm_codex_oauth.record_codex_oauth_token_rejection(
+                    await _aawm_codex_oauth.record_codex_oauth_token_rejection(
                         request, str(candidate.get("codex_oauth_account_label") or "")
                     )
             elif (

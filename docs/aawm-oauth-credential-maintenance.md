@@ -1023,12 +1023,21 @@ remain pinned for that cycle and are retried in the next cycle.
 
 When OpenAI returns HTTP 401 with `token_expired`, `token_revoked` or
 `token_invalidated`, the observing worker excludes that access token even
-when its expiry is in the future. A sidecar usage or reset-credit poll that
-sees this rejection makes the token due on the next refresh check, subject
-to the account's retry timer. Proxy and sidecar rejection records are
-process-local. A new token for the pinned identity is eligible immediately.
-Recovery may reload that account once, then use another account when replay
-is safe under the existing session ownership rules.
+when its expiry is in the future. The proxy and the sidecar's usage and
+reset-credit polls notify the running refresh scheduler through a private
+Unix socket named `.codex-<account_hash>.sock` beside the account lock.
+The proxy can use a read-only mount of that directory. Only the rejected
+access token's SHA-256 fingerprint crosses the socket.
+
+The sidecar compares the fingerprint with the current credential for that
+account. A match makes the token due immediately under the normal retry
+limits and file lock. A delayed report for a replaced token has no effect.
+The proxy waits up to five seconds for the sidecar, then checks the file.
+Each request may reload the same account once after dispatch. Account
+identity and replay checks still apply. If the sidecar is unavailable,
+the observing worker keeps excluding the rejected token, and a later
+request can notify the sidecar again. Scheduled checks continue independently.
+
 A direct Responses continuation can also switch accounts when the owner
 account's token was already rejected before the generation request, provided
 the client carries replay-safe history and the inventory allows account

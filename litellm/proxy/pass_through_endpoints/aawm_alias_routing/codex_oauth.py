@@ -44,6 +44,7 @@ from litellm.secret_managers.codex_oauth_inventory import (
     codex_oauth_access_token_fingerprint,
     codex_oauth_access_token_rejected,
     load_codex_oauth_inventory,
+    notify_codex_oauth_rejection,
     read_codex_oauth_snapshot,
     read_codex_oauth_snapshot_sync,
     record_codex_oauth_rejection,
@@ -574,13 +575,20 @@ async def _load_codex_oauth_headers_for_record(
     credential = snapshots.get(snapshot_key)
     if isinstance(credential, CodexOAuthInventoryError):
         raise HTTPException(status_code=500, detail=str(credential)) from None
-    if credential is None:
-        try:
+    try:
+        if credential is None:
             credential = await read_codex_oauth_snapshot(record)
-        except CodexOAuthInventoryError as exc:
-            snapshots[snapshot_key] = exc
-            raise HTTPException(status_code=500, detail=str(exc)) from None
-        snapshots[snapshot_key] = credential
+        if codex_oauth_access_token_rejected(credential.access_token):
+            # The first observer may have raced a sidecar restart or another
+            # request. Never wait for the writer while holding a shared lock.
+            await _notify_codex_rejection_once(
+                request, record, codex_oauth_access_token_fingerprint(credential.access_token)
+            )
+            credential = await read_codex_oauth_snapshot(record)
+    except CodexOAuthInventoryError as exc:
+        snapshots[snapshot_key] = exc
+        raise HTTPException(status_code=500, detail=str(exc)) from None
+    snapshots[snapshot_key] = credential
     _validate_codex_oauth_request_credential(credential)
 
     headers = _safe_get_request_headers(request)
@@ -683,49 +691,61 @@ async def _load_local_codex_auth_selection(
 async def poll_alpha_codex_weekly_paid_credits(
     request: Request, *, account_label: str, account_hash: str
 ) -> Optional[dict[str, Any]]:
-    """Read current usage without refreshing credentials or writing shared state."""
+    """Read usage and report a confirmed rejection to the refresh owner."""
     async with _alpha_codex_usage_lock:
         auth = await _load_local_codex_auth_selection(request, account_label=account_label)
-        if auth.account_hash != account_hash:
-            return None
-        fingerprint = _codex_oauth_auth_fingerprint(auth)
-        cache_key = f"{account_hash}:{fingerprint}"
-        cached = _alpha_codex_usage_cache.get_cache(cache_key)
-        if cached is not None:
-            return cached or None
-        observation = None
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                response = await asyncio.wait_for(
-                    client.get(
-                        _ALPHA_CODEX_USAGE_URL,
-                        headers={
-                            name: auth.headers[name]
-                            for name in ("Authorization", "ChatGPT-Account-Id")
-                        },
-                    ),
-                    timeout=2.0,
+            return await _read_alpha_codex_usage(request, auth, account_hash)
+        except KnownRejectedCodexOAuthCredential:
+            # Re-read once. The loader refuses the rejected generation if
+            # refresh failed, so this GET can only use a replacement token.
+            refreshed = await _load_local_codex_auth_selection(request, account_label=account_label)
+            return await _read_alpha_codex_usage(request, refreshed, account_hash)
+
+
+async def _read_alpha_codex_usage(
+    request: Request, auth: CodexOAuthRequestAuth, account_hash: str
+) -> Optional[dict[str, Any]]:
+    if auth.account_hash != account_hash:
+        return None
+    fingerprint = _codex_oauth_auth_fingerprint(auth)
+    cache_key = f"{account_hash}:{fingerprint}"
+    cached = _alpha_codex_usage_cache.get_cache(cache_key)
+    if cached is not None:
+        return cached or None
+    observation = None
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await asyncio.wait_for(
+                client.get(
+                    _ALPHA_CODEX_USAGE_URL,
+                    headers={
+                        name: auth.headers[name]
+                        for name in ("Authorization", "ChatGPT-Account-Id")
+                    },
+                ),
+                timeout=2.0,
+            )
+        if response.is_success:
+            usage = response.json()
+            if isinstance(usage, Mapping):
+                observation = alpha_weekly_paid_credit_observation(
+                    usage, account_hash=account_hash, observed_at=time.time()
                 )
-            if response.is_success:
-                usage = response.json()
-                if isinstance(usage, Mapping):
-                    observation = alpha_weekly_paid_credit_observation(
-                        usage, account_hash=account_hash, observed_at=time.time()
-                    )
-            elif response.status_code == 401:
-                rejection = response.json()
-                error = rejection.get("error") if isinstance(rejection, Mapping) else None
-                if isinstance(error, Mapping) and error.get("code") in CODEX_OAUTH_REJECTION_CODES:
-                    record_codex_oauth_rejection(fingerprint)
-                    raise KnownRejectedCodexOAuthCredential(
-                        status_code=401, detail="Codex usage rejected the selected credential."
-                    )
-        except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
-            pass
-        _alpha_codex_usage_cache.set_cache(
-            cache_key, observation or {}, ttl=45 if observation else 5
-        )
-        return observation
+        elif response.status_code == 401:
+            rejection = response.json()
+            error = rejection.get("error") if isinstance(rejection, Mapping) else None
+            if isinstance(error, Mapping) and error.get("code") in CODEX_OAUTH_REJECTION_CODES:
+                await _report_codex_oauth_rejection(request, auth.account_label, fingerprint)
+                raise KnownRejectedCodexOAuthCredential(
+                    status_code=401, detail="Codex usage rejected the selected credential."
+                )
+    except (httpx.HTTPError, asyncio.TimeoutError, ValueError):
+        pass
+    _alpha_codex_usage_cache.set_cache(
+        cache_key, observation or {}, ttl=45 if observation else 5
+    )
+    return observation
 
 
 @track_wait("credential_resolution")
@@ -802,13 +822,34 @@ def _codex_oauth_auth_fingerprint(auth: "CodexOAuthRequestAuth") -> str:
     return codex_oauth_access_token_fingerprint(auth.headers.get("Authorization", "").removeprefix("Bearer "))
 
 
-def record_codex_oauth_token_rejection(request: Request, account_label: str) -> None:
-    """Remember a provider rejection of this worker's dispatched credential."""
+async def _notify_codex_rejection_once(
+    request: Request, record: CodexOAuthCredentialRecord, fingerprint: str
+) -> None:
+    state = _get_codex_oauth_invalidation_recovery_state(request)
+    notified = state.setdefault("notified", set())
+    if fingerprint in notified:
+        return
+    notified.add(fingerprint)
+    await asyncio.to_thread(notify_codex_oauth_rejection, record, fingerprint)
+
+
+async def _report_codex_oauth_rejection(request: Request, account_label: str, fingerprint: str) -> None:
+    record_codex_oauth_rejection(fingerprint)
+    inventory = _peek_request_codex_oauth_inventory(request)
+    if isinstance(inventory, CodexOAuthInventory):
+        try:
+            record = inventory.select_record(label=account_label)
+        except CodexOAuthInventoryError:
+            return
+        await _notify_codex_rejection_once(request, record, fingerprint)
+
+
+async def record_codex_oauth_token_rejection(request: Request, account_label: str) -> None:
+    """Report the dispatched generation before the existing one-shot reload."""
     state = _get_codex_oauth_invalidation_recovery_state(request)
     fingerprint = state["fingerprints"].get(account_label)
-    if fingerprint is None:
-        return
-    record_codex_oauth_rejection(fingerprint)
+    if fingerprint is not None:
+        await _report_codex_oauth_rejection(request, account_label, fingerprint)
 
 
 def _get_codex_oauth_invalidation_recovery_state(

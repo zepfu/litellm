@@ -5799,7 +5799,7 @@ async def handle_alias_route(  # noqa: PLR0915
                             or getattr(probe_failure_exc, "provider_returned", False) is True
                         )
                     ):
-                        _codex_oauth_mod.record_codex_oauth_token_rejection(
+                        await _codex_oauth_mod.record_codex_oauth_token_rejection(
                             request, str(candidate.get("codex_oauth_account_label") or "")
                         )
                     # A provider-confirmed pre-commit capacity rejection may
