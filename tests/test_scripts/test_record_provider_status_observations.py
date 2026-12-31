@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -7993,6 +7994,14 @@ def test_run_due_sidecar_tasks_persists_codex_auth_observation_when_apply_enable
     assert captured["record"] is record
 
 
+@pytest.fixture
+def serial_sidecar_polls(monkeypatch):
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        monkeypatch.setattr(loop, "_SIDECAR_OPTIONAL_POLL_EXECUTOR", worker)
+        yield
+
+
+@pytest.mark.usefixtures("serial_sidecar_polls")
 @pytest.mark.parametrize("age_hours,provider_rejected", [(24, False), (1, True)])
 def test_codex_scheduler_renews_before_advertised_expiry(
     tmp_path, monkeypatch, age_hours, provider_rejected
@@ -8010,11 +8019,21 @@ def test_codex_scheduler_renews_before_advertised_expiry(
     tokens = {"account_id": "acct-account1", "access_token": access, "refresh_token": "original"}
     record.auth_path.write_text(json.dumps({"tokens": tokens}))
     record.auth_path.chmod(0o600)
-    config = _codex_oauth_auth_persist_config(apply=False, codex_oauth_inventory=inventory)
+    config = _codex_oauth_auth_persist_config(
+        apply=False,
+        once=False,
+        codex_oauth_inventory=inventory,
+        codex_reset_credit_poll_enabled=provider_rejected,
+        chatgpt_conversation_init_poll_enabled=provider_rejected,
+    )
     state = loop.SidecarTaskState()
     exchanges = []
 
     def urlopen(request, timeout):
+        if request.full_url == loop.DEFAULT_CODEX_RESET_CREDIT_DETAIL_URL:
+            response = BytesIO(b'{"rate_limit_reset_credits":{"available_count":0}}')
+            response.status = 200
+            return response
         if request.full_url == loop.DEFAULT_CODEX_USAGE_URL:
             raise urllib_error.HTTPError(
                 request.full_url, 401, "Unauthorized", {},
@@ -8026,20 +8045,31 @@ def test_codex_scheduler_renews_before_advertised_expiry(
     monkeypatch.setattr(loop.urllib_request, "urlopen", urlopen)
     wall = now - timedelta(minutes=5)
     monkeypatch.setattr(time, "time", lambda: wall.timestamp())
-    before = loop._run_codex_oauth_refresh_task(config, state, now_monotonic=0, now_wall=wall)
-    assert before[0]["refresh_result_class"] == "refresh_not_due"
-    assert not exchanges
-    if provider_rejected:
-        with pytest.raises(loop.CodexResetCreditPollError):
-            loop._fetch_codex_endpoint_payload(
-                config, record, poll_url=loop.DEFAULT_CODEX_USAGE_URL, endpoint_name="usage"
-            )
+    browser_started, release_browser = Event(), Event()
 
-    wall = now
-    result = loop._run_codex_oauth_refresh_task(config, state, now_monotonic=300, now_wall=wall)
-    assert exchanges == ["original"]
-    assert result[0]["refreshed"] and result[0]["usable"]
-    assert loop._parse_sidecar_timestamp(result[0]["refresh_due_at"]) == now + timedelta(days=1)
+    def slow_browser(*args, **kwargs):
+        browser_started.set()
+        release_browser.wait(timeout=5)
+
+    if provider_rejected:
+        monkeypatch.setattr(loop, "_run_chatgpt_conversation_init_poll_task", slow_browser)
+
+    try:
+        events = loop.run_due_sidecar_tasks(config, state, now_monotonic=0, now_wall=wall)
+        before = next(e for e in events if e["event"] == "codex_oauth_refresh")
+        assert before["refresh_result_class"] == "refresh_not_due"
+        assert not exchanges
+        if provider_rejected:
+            assert browser_started.wait(timeout=2)
+
+        wall = now
+        events = loop.run_due_sidecar_tasks(config, state, now_monotonic=300, now_wall=wall)
+        result = next(e for e in events if e["event"] == "codex_oauth_refresh")
+        assert exchanges == ["original"]
+    finally:
+        release_browser.set()
+    assert result["refreshed"] and result["usable"]
+    assert loop._parse_sidecar_timestamp(result["refresh_due_at"]) == now + timedelta(days=1)
     assert loop.load_codex_oauth_credential(record).access_token == "renewed"
 
 
@@ -9300,7 +9330,7 @@ def test_loop_config_loads_codex_inventory_for_passive_health(monkeypatch) -> No
 
 
 def test_run_due_sidecar_tasks_skips_when_codex_reset_credit_poll_disabled(monkeypatch) -> None:
-    config = _codex_reset_credit_poll_config(codex_reset_credit_poll_enabled=False)
+    config = _codex_reset_credit_poll_config(apply=False, codex_reset_credit_poll_enabled=False)
 
     monkeypatch.setattr(
         loop,
@@ -9308,11 +9338,12 @@ def test_run_due_sidecar_tasks_skips_when_codex_reset_credit_poll_disabled(monke
         lambda *_args, **_kwargs: pytest.fail("Codex reset-credit poll should not run"),
     )
 
-    assert loop.run_due_sidecar_tasks(
+    events = loop.run_due_sidecar_tasks(
         config,
         loop.SidecarTaskState(),
         now_monotonic=100.0,
-    ) == []
+    )
+    assert [e["event"] for e in events] == [loop.CODEX_OAUTH_INVENTORY_OBSERVATION_EVENT]
 
 
 def test_run_due_sidecar_tasks_throttles_codex_reset_credit_poll(monkeypatch) -> None:
@@ -9349,12 +9380,13 @@ def test_run_due_sidecar_tasks_throttles_codex_reset_credit_poll(monkeypatch) ->
     )
     assert first_poll["available_count"] == 2
     assert first_poll["inserted_count"] == 0
-    assert second_events == []
+    assert [e["event"] for e in second_events] == [loop.CODEX_OAUTH_INVENTORY_OBSERVATION_EVENT]
     assert third_poll["available_count"] == 2
 
 
 def test_run_due_sidecar_tasks_emits_codex_reset_credit_poll_event(monkeypatch) -> None:
     config = _codex_reset_credit_poll_config()
+    monkeypatch.setattr(probes, "insert_provider_auth_observations", lambda *a, **kw: 1)
 
     monkeypatch.setattr(
         loop,
@@ -9394,10 +9426,11 @@ def test_run_due_sidecar_tasks_emits_codex_reset_credit_poll_event(monkeypatch) 
     assert '"account_id"' not in event_json
 
 
+@pytest.mark.usefixtures("serial_sidecar_polls")
 def test_run_due_sidecar_tasks_retains_pending_optional_poll_results(  # noqa: PLR0915
     monkeypatch,
 ) -> None:
-    config = _codex_reset_credit_poll_config(kimi_usage_poll_enabled=True)
+    config = _codex_reset_credit_poll_config(apply=False, once=False, kimi_usage_poll_enabled=True)
     blocking_started = Event()
     release_blocking = Event()
     codex_started = Event()
@@ -9468,7 +9501,10 @@ def test_run_due_sidecar_tasks_retains_pending_optional_poll_results(  # noqa: P
 
         assert elapsed < 1.0
         assert blocking_started.wait(timeout=1.0)
-        assert [event["event"] for event in first_events] == ["codex_oauth_refresh"]
+        assert [event["event"] for event in first_events] == [
+            loop.CODEX_OAUTH_INVENTORY_OBSERVATION_EVENT,
+            "codex_oauth_refresh",
+        ]
         assert calls == {"required": 1, "blocking": 1, "codex": 0}
         assert "kimi_usage_poll" in state.optional_poll_futures
         assert "codex_reset_credit_poll" in state.optional_poll_futures

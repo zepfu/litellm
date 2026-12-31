@@ -18902,6 +18902,8 @@ def _run_due_sidecar_tasks(  # noqa: PLR0915 - bounded scheduler dispatch
         (_run_kimi_usage_poll_task, "kimi_usage_poll"),
         (_run_zai_coding_plan_quota_poll_task, "zai_coding_plan_quota_poll"),
         (_run_cursor_agent_usage_poll_task, "cursor_agent_usage_poll"),
+        # A usage 401 can make a credential due. Check before the long browser poll.
+        (_run_codex_reset_credit_poll_task, "codex_reset_credit_poll"),
         (
             _run_chatgpt_conversation_init_poll_task,
             "chatgpt_conversation_init_poll",
@@ -18909,7 +18911,6 @@ def _run_due_sidecar_tasks(  # noqa: PLR0915 - bounded scheduler dispatch
         (_run_alibaba_quota_poll_task, "alibaba_quota_poll"),
         (_run_grok_billing_poll_task, "grok_billing_poll"),
         (_run_xai_reset_poll_task, "xai_reset_poll"),
-        (_run_codex_reset_credit_poll_task, "codex_reset_credit_poll"),
         (_run_observability_anomaly_scan_task, "observability_anomaly_scan"),
     ):
         if runner in required_runners:

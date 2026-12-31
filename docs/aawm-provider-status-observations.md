@@ -1394,6 +1394,8 @@ parity.
 ## Codex Reset-Credit Poll Task
 
 The sidecar can poll Codex reset credits and live usage every ten minutes.
+It queues these checks before the browser session poll so an early rejection
+can reach the refresh scheduler while the browser is still running.
 An HTTP 401 with `token_expired`, `token_revoked` or `token_invalidated`
 marks only the rejected access token for the next scheduled refresh check.
 The poll itself never exchanges refresh tokens or redeems credits. Every run
