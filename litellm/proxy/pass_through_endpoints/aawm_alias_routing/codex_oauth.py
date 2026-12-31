@@ -264,6 +264,26 @@ def _codex_oauth_account_lane_key(
     return f"codex-oauth:{account_label}:{account_hash}"
 
 
+def codex_oauth_inventory_failure_phase(
+    inventory: Optional[CodexOAuthInventory],
+    affinity: Optional[Mapping[str, Any]],
+) -> str:
+    """Distinguish a disabled owner from missing inventory or an unverified pin."""
+    if affinity is None:
+        return "account_inventory_unavailable"
+    if inventory is not None and any(
+        not record.enabled
+        and record.label == affinity.get("codex_oauth_account_label")
+        and record.expected_account_hash == affinity.get("codex_oauth_account_hash")
+        and _codex_oauth_account_lane_key(
+            account_label=record.label, account_hash=record.expected_account_hash
+        ) == affinity.get("codex_oauth_lane_key")
+        for record in inventory.records
+    ):
+        return "affinity_account_disabled"
+    return "affinity_account_unavailable"
+
+
 def _codex_oauth_request_snapshot_cache_key(
     record: CodexOAuthCredentialRecord,
 ) -> tuple[str, str, Optional[str]]:
@@ -2173,7 +2193,10 @@ async def select_and_bind_direct_codex_oauth_inventory(  # noqa: PLR0915
                     state
                     for state in selection_states
                     if state.get("skip_reason") == "quota_exhausted"
-                    or state.get("failure_phase") == "pre_dispatch_credential_rejected"
+                    or state.get("failure_phase") in {
+                        "pre_dispatch_credential_rejected",
+                        "affinity_account_disabled",
+                    }
                 ),
                 None,
             )
@@ -2186,29 +2209,39 @@ async def select_and_bind_direct_codex_oauth_inventory(  # noqa: PLR0915
         if replay_safe_preselection_failover:
             pinned_candidate = pinned_state.get("candidate")
             if isinstance(pinned_candidate, dict):
-                rejected_credential = pinned_state.get("failure_phase") == "pre_dispatch_credential_rejected"
+                phase = pinned_state.get("failure_phase")
+                if phase == "affinity_account_disabled":
+                    decision = error_class = error_code = "account_disabled"
+                elif phase == "pre_dispatch_credential_rejected":
+                    decision = "credential_rejected"
+                    error_class = "token_invalidated"
+                    error_code = "credential_previously_rejected"
+                else:
+                    decision = "confirmed_exhausted"
+                    error_class = "usage_limit_reached"
+                    error_code = "quota_exhausted"
                 attempt_record = {
                     "failure_phase": "direct_inventory_selection",
                     "attempted_provider_call": False,
                     "provider_returned": False,
-                    "admission_decision": "credential_rejected" if rejected_credential else "confirmed_exhausted",
+                    "admission_decision": decision,
                     "admission_account_hash": pinned_candidate.get(
                         "codex_oauth_account_hash"
                     ),
                     "quota_windows": pinned_state.get("quota_exhausted_windows"),
-                    "error_code": "credential_previously_rejected" if rejected_credential else "quota_exhausted",
+                    "error_code": error_code,
                 }
                 planned = _selection._plan_codex_oauth_account_failover(
                     request,
                     candidate=pinned_candidate,
                     selection=pinned_state,
                     attempt_record=attempt_record,
-                    error_class="token_invalidated" if rejected_credential else "usage_limit_reached",
+                    error_class=error_class,
                     has_continuation_state=True,
                     has_previous_response_id=bool(body.get("previous_response_id")),
                     has_account_bound_state=has_account_bound_state,
                     account_failover_replay_safe=True,
-                    provider_status_code=None if rejected_credential else 429,
+                    provider_status_code=429 if decision == "confirmed_exhausted" else None,
                 )
                 if planned:
                     setattr(

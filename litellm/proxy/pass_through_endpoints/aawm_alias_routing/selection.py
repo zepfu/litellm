@@ -1661,17 +1661,19 @@ def _plan_codex_oauth_account_failover(
         and attempt_record.get("attempted_provider_call") is True
         and attempt_record.get("provider_returned") is True
     )
-    credential_rejected_before_dispatch = (
-        error_class == "token_invalidated"
-        and has_continuation_state
+    local_owner_rejection = (
+        has_continuation_state
         and account_failover_replay_safe
-        and selection.get("failure_phase") == "pre_dispatch_credential_rejected"
-        and attempt_record.get("admission_decision") == "credential_rejected"
+        and (error_class, selection.get("failure_phase"), attempt_record.get("admission_decision"))
+        in (
+            ("token_invalidated", "pre_dispatch_credential_rejected", "credential_rejected"),
+            ("account_disabled", "affinity_account_disabled", "account_disabled"),
+        )
         and attempt_record.get("admission_account_hash") == account_hash
         and attempt_record.get("attempted_provider_call") is False
         and attempt_record.get("provider_returned") is False
     )
-    if not (account_exhaustion_confirmed or credential_rejected or credential_rejected_before_dispatch):
+    if not (account_exhaustion_confirmed or credential_rejected or local_owner_rejection):
         provider_capacity_rotation = (
             allow_provider_capacity_rotation
             and error_class
@@ -4275,7 +4277,6 @@ async def _resolve_codex_oauth_account_candidate_contexts(
     except CodexOAuthInventoryError:
         records = ()
         routing_fields = {"codex_oauth_inventory_generation": None}
-        inventory = None
 
     if not records:
         unavailable_candidate = dict(candidate_template)
@@ -4293,9 +4294,7 @@ async def _resolve_codex_oauth_account_candidate_contexts(
                 "auth_status": "degraded",
                 "skip_reason": "auth_degraded",
                 "codex_oauth_inventory_generation": routing_fields.get("codex_oauth_inventory_generation"),
-                "failure_phase": (
-                    "affinity_account_unavailable" if affinity is not None else "account_inventory_unavailable"
-                ),
+                "failure_phase": _codex_oauth_mod.codex_oauth_inventory_failure_phase(inventory, affinity),
                 "attempted_provider_call": False,
             }
         ]
