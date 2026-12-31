@@ -244,27 +244,23 @@ Portal OAuth refreshes use deadline-aware eligibility. The default
 `300`-second eligibility/retry cadence is not the normal refresh authority.
 Grok, managed xAI, and Nous retain their minimum-or-half-life threshold.
 
-Codex uses `min(configured buffer, issued_lifetime_seconds * 0.5)` with valid
-issued lifetime metadata, or the configured buffer as a degraded fallback
-when lifetime is unavailable. A buffer at or above the issued lifetime is
-still capped at half-life; immediate eligibility requires the remaining
-lifetime to be no greater than the effective threshold. An otherwise usable
-credential with no derivable expiry remains eligible for refresh and is
-reported as degraded. Inspection, locked execution, and telemetry use the
-same lifetime facts, source, and effective threshold. A failed post-refresh
-inspection that lacks expiry retains the complete pre-inspection lifetime,
-threshold, source, and threshold-degraded tuple from that same snapshot. The
-failed post-inspection diagnostic remains separate.
+Codex normally refreshes when the remaining lifetime reaches the smaller of
+the configured buffer and half the issued lifetime. For managed credentials
+with known issue and expiry times, the sidecar also sets a deadline 24 hours
+after issue. The earlier deadline wins because OpenAI can reject a token
+before its advertised expiry. A ten-day token is due after one day. A
+one-hour token with the default buffer is due with five minutes remaining.
 
-With a 3,600-second issued lifetime and the default 300-second buffer, Codex
-now becomes due at 300 seconds remaining rather than the previous 1,800.
-This reduces the pre-expiry window for recovering from refresh failures from
-30 minutes to five minutes. Refresh retries use the existing per-account
-token-endpoint attempt throttle.
+Missing lifetime metadata uses the configured buffer and marks the estimate
+degraded. Missing expiry makes the credential immediately eligible and
+degraded. Inspection, locked execution and telemetry use the same effective
+threshold. If a failed post-refresh inspection lacks expiry, the scheduler
+retains the pre-inspection lifetime, threshold, source and degraded flag
+and reports the failure separately. Each account keeps its own retry timer.
 
 Development Compose defaults `AAWM_GROK_OIDC_FORCE_REFRESH=0` and
-`AAWM_CODEX_OAUTH_FORCE_REFRESH=0`, so normal scheduled checks use the
-credential deadline instead of bypassing half-life eligibility.
+`AAWM_CODEX_OAUTH_FORCE_REFRESH=0`, so scheduled checks respect each
+credential's refresh deadline.
 
 Kimi Code uses the existing host Kimi CLI credential in place. It is not a
 LiteLLM-owned second grant. A configured managed `kimi_code` route consumes the
@@ -406,13 +402,14 @@ the same inventory to the proxy and provider-status sidecar:
 | `account1` | `/home/zepfu/.codex/account1.auth.json` | `/home/zepfu/.codex/account1.auth.json.lock` | `10` (primary) | `1.0` | `AAWM_CODEX_OAUTH_ACCOUNT1_ENABLED` (default `true`) | `["*"]` |
 | `account2` | `/home/zepfu/.codex/account2.auth.json` | `/home/zepfu/.codex/account2.auth.json.lock` | `20` (overflow) | `1.0` | `AAWM_CODEX_OAUTH_ACCOUNT2_ENABLED` (default `true`) | `["*"]` |
 
-Operator mapping for those enrolled files (documentation only; not inventory
-schema fields):
+The December 28, 2026 import used these sources. Only the sidecar should
+refresh each imported grant. The source copy can become stale after rotation.
+Verify the pinned identity before any replacement.
 
 | Label | Source host auth | Owner |
 | --- | --- | --- |
-| `account1` | Seshat `~/.codex/auth.json` | `rdkick+openai@pm.me` |
-| `account2` | Thoth `~/.codex/auth.json` | `rdkick+openai2@pm.me` |
+| `account1` | Sopdet `~/.codex/auth.json` | `rdkick+openai@pm.me` |
+| `account2` | Seshat `~/.codex/auth.json` | `rdkick+openai2@pm.me` |
 
 The inventory orders accounts by numeric priority, then declaration order.
 This puts `account1` before `account2`. The per-record `weight` does not
@@ -457,7 +454,7 @@ label.
    value to `false` and redeploy. Remove the record from the explicit inventory
    before archiving its file. Unlisted files and backups are never enrolled.
 
-### Testing switch for a single egress path
+### Restricting request routing to one account
 
 `load_codex_oauth_inventory()` resolves each record's effective `enabled`
 flag on every parse. Highest priority first:
@@ -471,9 +468,12 @@ flag on every parse. Highest priority first:
    `0`/`false`/`no`/`off`). Unset/empty means no env override.
 3. The inventory JSON `enabled` field from Compose interpolation.
 
-The overlay is for forcing one Codex OAuth egress path during testing. It
-contains no secrets and does not swap `account1` / `account2` files or
-hashes. Clear it to restore both accounts:
+On Thoth, alpha and dev share the persistent overlay selecting `account1`.
+The retained production proxy sets `AAWM_CODEX_OAUTH_ACCOUNT2_ENABLED=false`
+in its Compose override. These settings exclude `account2` from request
+routing, including fallback. The separate maintenance sidecar still manages
+both grants. Clearing the overlay restores the underlying alpha and dev
+settings. The following commands inspect or change the overlay.
 
 ```bash
 ./.venv/bin/python scripts/set_codex_oauth_test_accounts.py --only account2
@@ -1013,9 +1013,12 @@ replacement. Optional workers retain their originating cycle's snapshot set
 until they finish, even when the scheduler starts another cycle. Failed loads
 remain pinned for that cycle and are retried in the next cycle.
 
-When OpenAI returns `token_revoked` or `token_invalidated` with HTTP 401, the
-observing worker excludes that access token even if its expiry is in the
-future. A newer token for the same pinned identity is eligible immediately.
+When OpenAI returns HTTP 401 with `token_expired`, `token_revoked` or
+`token_invalidated`, the observing worker excludes that access token even
+when its expiry is in the future. A sidecar usage or reset-credit poll that
+sees this rejection makes the token due on the next refresh check, subject
+to the account's retry timer. Proxy and sidecar rejection records are
+process-local. A new token for the pinned identity is eligible immediately.
 Recovery may reload that account once, then use another account when replay
 is safe under the existing session ownership rules.
 A direct Responses continuation can also switch accounts when the owner

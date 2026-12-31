@@ -403,6 +403,7 @@ from litellm.proxy.utils import is_known_model
 from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_endpoint,
 )
+from litellm.secret_managers.codex_oauth_inventory import CODEX_OAUTH_REJECTION_CODES
 from litellm.secret_managers.main import get_secret_str
 from litellm.secret_managers.xai_oauth_inventory import (
     XaiOAuthIdentityMismatchError,
@@ -7416,8 +7417,7 @@ def _direct_codex_terminal_route_flags(
         "usage_limit_reached",
         "insufficient_quota",
         "quota_exceeded",
-        "token_invalidated",
-        "token_revoked",
+        *CODEX_OAUTH_REJECTION_CODES,
         "authentication_error",
         "authorization_error",
         "credential_rejected",

@@ -55,6 +55,7 @@ from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime.openai_delivered_
     get_delivered_wire_disposition,
 )
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.secret_managers.codex_oauth_inventory import CODEX_OAUTH_REJECTION_CODES
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -1915,10 +1916,7 @@ class PassThroughStreamingHandler:
                 "transient_upstream",
                 True,
             )
-        if codex_managed_route and error_code in {
-            "token_invalidated",
-            "token_revoked",
-        }:
+        if codex_managed_route and error_code in CODEX_OAUTH_REJECTION_CODES:
             return "token_invalidated", "token_invalidated", False
         if PassThroughStreamingHandler._is_responses_unpersisted_item_not_found_payload(
             error_payload

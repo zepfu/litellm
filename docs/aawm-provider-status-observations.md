@@ -172,9 +172,10 @@ have two separate timing controls:
   (`AAWM_PROVIDER_STATUS_INTERVAL_SECONDS`). On each eligible outer cycle, the
   sidecar performs a read-only credential inspection and derives
   `refresh_due_at` from the credential expiry and the provider refresh buffer.
-  With valid issued lifetime metadata, Codex uses
-  `min(configured buffer, issued_lifetime_seconds * 0.5)`; when lifetime is
-  unavailable, it uses the configured buffer as a degraded fallback. Other
+  Managed Codex uses the earlier of its expiry-based deadline and 24 hours
+  after issue when both timestamps are known. See the
+  [Codex refresh deadline](aawm-oauth-credential-maintenance.md#oauth-refresh-deadline-contract)
+  for buffer and missing-metadata rules. Other
   managed credentials retain `max(300, issued_lifetime_seconds * 0.5)` and
   the degraded `300`-second fallback when lifetime metadata is unavailable.
   Each provider reports its effective value as `refresh_threshold_seconds`.
@@ -1392,9 +1393,10 @@ parity.
 
 ## Codex Reset-Credit Poll Task
 
-The same sidecar can run an explicit ten-minute (600-second) Codex reset-credit
-and live-usage poll. This is telemetry-only and separate from the five-minute provider
-front-door probes, Codex OAuth refresh, and Grok billing poll. Every due run
+The sidecar can poll Codex reset credits and live usage every ten minutes.
+An HTTP 401 with `token_expired`, `token_revoked` or `token_invalidated`
+marks only the rejected access token for the next scheduled refresh check.
+The poll itself never exchanges refresh tokens or redeems credits. Every run
 independently reads every enabled `LITELLM_CODEX_OAUTH_INVENTORY` record, calls
 the native ChatGPT reset-credit **detail** endpoint (default
 `https://chatgpt.com/backend-api/wham/rate-limit-reset-credits`) and the native

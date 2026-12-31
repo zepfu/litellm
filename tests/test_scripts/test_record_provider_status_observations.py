@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from litellm.integrations import aawm_agent_identity
 from litellm.llms.xai import oauth
+from litellm.secret_managers import codex_oauth_inventory
 from litellm.secret_managers.codex_oauth_inventory import (
     CodexOAuthCredentialRecord,
     CodexOAuthCredentialSnapshot,
@@ -7990,6 +7991,56 @@ def test_run_due_sidecar_tasks_persists_codex_auth_observation_when_apply_enable
     assert captured["event"]["account_label"] == "account1"
     assert captured["event"]["account_hash"] == record.expected_account_hash
     assert captured["record"] is record
+
+
+@pytest.mark.parametrize("age_hours,provider_rejected", [(24, False), (1, True)])
+def test_codex_scheduler_renews_before_advertised_expiry(
+    tmp_path, monkeypatch, age_hours, provider_rejected
+) -> None:
+    monkeypatch.setattr(
+        codex_oauth_inventory, "_REJECTED_ACCESS_TOKENS", codex_oauth_inventory.OrderedDict()
+    )
+    inventory = _codex_oauth_inventory("account1", root=tmp_path)
+    record = inventory.records[0]
+    now = datetime(2026, 12, 31, 2, tzinfo=timezone.utc)
+    issued = now - timedelta(hours=age_hours)
+    access = _build_test_jwt(
+        {"iat": issued.timestamp(), "exp": (issued + timedelta(days=10)).timestamp()}
+    )
+    tokens = {"account_id": "acct-account1", "access_token": access, "refresh_token": "original"}
+    record.auth_path.write_text(json.dumps({"tokens": tokens}))
+    record.auth_path.chmod(0o600)
+    config = _codex_oauth_auth_persist_config(apply=False, codex_oauth_inventory=inventory)
+    state = loop.SidecarTaskState()
+    exchanges = []
+
+    def urlopen(request, timeout):
+        if request.full_url == loop.DEFAULT_CODEX_USAGE_URL:
+            raise urllib_error.HTTPError(
+                request.full_url, 401, "Unauthorized", {},
+                BytesIO(b'{"error":{"code":"token_expired"}}'),
+            )
+        exchanges.append(json.loads(request.data)["refresh_token"])
+        return BytesIO(b'{"access_token":"renewed","refresh_token":"rotated","expires_in":864000}')
+
+    monkeypatch.setattr(loop.urllib_request, "urlopen", urlopen)
+    wall = now - timedelta(minutes=5)
+    monkeypatch.setattr(time, "time", lambda: wall.timestamp())
+    before = loop._run_codex_oauth_refresh_task(config, state, now_monotonic=0, now_wall=wall)
+    assert before[0]["refresh_result_class"] == "refresh_not_due"
+    assert not exchanges
+    if provider_rejected:
+        with pytest.raises(loop.CodexResetCreditPollError):
+            loop._fetch_codex_endpoint_payload(
+                config, record, poll_url=loop.DEFAULT_CODEX_USAGE_URL, endpoint_name="usage"
+            )
+
+    wall = now
+    result = loop._run_codex_oauth_refresh_task(config, state, now_monotonic=300, now_wall=wall)
+    assert exchanges == ["original"]
+    assert result[0]["refreshed"] and result[0]["usable"]
+    assert loop._parse_sidecar_timestamp(result[0]["refresh_due_at"]) == now + timedelta(days=1)
+    assert loop.load_codex_oauth_credential(record).access_token == "renewed"
 
 
 def test_codex_inventory_refresh_isolates_failures_and_keeps_label_timers(

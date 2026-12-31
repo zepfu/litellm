@@ -3624,7 +3624,7 @@ class TestPassThroughRequestRetryableFailures:
         assert builder_calls == [("response.failed", True, "token_invalidated")]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("error_code", ["token_invalidated", "token_revoked"])
+    @pytest.mark.parametrize("error_code", ["token_invalidated", "token_revoked", "token_expired"])
     async def test_streaming_session_owner_redispatch_emits_one_terminal_error(self, error_code):
         target_url = "https://chatgpt.com/backend-api/codex/responses"
         metadata = {}
@@ -3639,6 +3639,7 @@ class TestPassThroughRequestRetryableFailures:
                 },
             },
             event_type="error",
+            codex_managed_route=True,
         )
         assert failure.status_code == 401
         assert failure.error_code == error_code

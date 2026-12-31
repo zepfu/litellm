@@ -14,12 +14,13 @@ from urllib.parse import urlparse
 
 from fastapi.responses import JSONResponse
 
+from litellm.secret_managers.codex_oauth_inventory import CODEX_OAUTH_REJECTION_CODES
+
 _SAFE_ACCOUNT_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CODEX_QUOTA_CODES = frozenset({"usage_limit_reached", "insufficient_quota", "quota_exceeded"})
 _CODEX_AUTH_CODES = frozenset(
     {
-        "token_invalidated",
-        "token_revoked",
+        *CODEX_OAUTH_REJECTION_CODES,
         "authentication_error",
         "authorization_error",
         "credential_rejected",

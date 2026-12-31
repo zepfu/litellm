@@ -55,8 +55,12 @@ COPY litellm/secret_managers/xai_oauth_credentials.py /app/litellm/secret_manage
 COPY litellm/secret_managers/grok_oidc_auth_path.py /app/litellm/secret_managers/grok_oidc_auth_path.py
 # Codex OAuth credential inventory (pure-stdlib).
 COPY litellm/secret_managers/codex_oauth_inventory.py /app/litellm/secret_managers/codex_oauth_inventory.py
+COPY litellm/proxy/pass_through_endpoints/aawm_alias_routing/codex_quota_balance.py /app/litellm/proxy/pass_through_endpoints/aawm_alias_routing/codex_quota_balance.py
 # Canonical Kimi endpoint/contract resolver (pure-stdlib, MS-030/MS-031).
 COPY litellm/secret_managers/kimi_native_contract.py /app/litellm/secret_managers/kimi_native_contract.py
+COPY litellm/llms/kimi_code/credential_path.py /app/litellm/llms/kimi_code/credential_path.py
+COPY litellm/llms/kimi_code/credential_expiry.py /app/litellm/llms/kimi_code/credential_expiry.py
+COPY litellm/llms/kimi_code/secure_read.py /app/litellm/llms/kimi_code/secure_read.py
 # Grok native client-version cache contract (pure-stdlib, xai-002).
 COPY litellm/secret_managers/grok_native_version_contract.py /app/litellm/secret_managers/grok_native_version_contract.py
 # Stdlib Cursor Agent usage helpers (not the full cursor_agent provider).

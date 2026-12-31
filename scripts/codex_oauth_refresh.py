@@ -52,6 +52,7 @@ DEFAULT_CODEX_LOCK_FILE = "~/.codex/auth.json.lock"
 DEFAULT_CODEX_OAUTH_TOKEN_ENDPOINT = "https://auth.openai.com/oauth/token"
 DEFAULT_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 DEFAULT_CODEX_REFRESH_BUFFER_SECONDS = 300
+MANAGED_CODEX_MAX_TOKEN_AGE_SECONDS = 24 * 60 * 60
 DEFAULT_CODEX_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_CODEX_AUTH_FILE_MODE = 0o600
 
@@ -157,6 +158,11 @@ def _snapshot_refresh_metadata(
         snapshot.issued_lifetime_source or "fallback",
         _resolve_buffer_seconds(buffer_seconds),
     )
+    # OpenAI can expire a managed access token days before its advertised exp.
+    # Use the same earlier deadline for inspection and the locked writer.
+    if snapshot.issued_at is not None and snapshot.expires_at is not None:
+        age_deadline = snapshot.issued_at + MANAGED_CODEX_MAX_TOKEN_AGE_SECONDS
+        threshold = max(threshold, snapshot.expires_at - age_deadline)
     return snapshot.issued_lifetime_seconds, threshold, source, degraded
 
 
@@ -455,7 +461,7 @@ def refresh_codex_oauth_auth_file(
                 buffer_seconds=resolved_buffer_seconds,
             ).as_dict()
     except Exception as exc:
-        if "token_data" in locals():
+        if credential_record is None and "token_data" in locals():
             try:
                 (
                     issued_lifetime_seconds,
@@ -893,9 +899,8 @@ def _token_needs_refresh(
 ) -> bool:
     """Return True when the token should be refreshed.
 
-    Uses the proportional half-life threshold derived from the token's
-    own ``expires_in`` and ``access_token`` JWT claims, falling back to
-    the passed ``buffer_seconds`` when no lifetime metadata is available.
+    Managed callers supply the snapshot threshold, including the age limit.
+    Otherwise derive the threshold from the token lifetime and buffer.
     """
     access_token = _clean_string(token_data.get("access_token"))
     if access_token is None or codex_oauth_access_token_rejected(access_token):

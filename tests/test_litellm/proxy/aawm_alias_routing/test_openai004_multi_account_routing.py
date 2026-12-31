@@ -26,6 +26,7 @@ from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
     attempt_records,
     candidate_loop,
     codex_oauth,
+    cooldown_state,
     error_signals,
     selection,
     session_affinity,
@@ -97,7 +98,7 @@ class _DirectCodexUsageLimitError(Exception):
 
 
 def _token_invalidated_error() -> HTTPException:
-    return HTTPException(
+    exc = HTTPException(
         status_code=401,
         detail={
             "error": {
@@ -107,6 +108,8 @@ def _token_invalidated_error() -> HTTPException:
             }
         },
     )
+    setattr(exc, "_aawm_provider_returned", True)
+    return exc
 
 
 _OPENAI_RESPONSES_UNPERSISTED_ITEM_MESSAGE = (
@@ -576,7 +579,9 @@ async def test_continuation_affinity_pins_account_and_fails_fast(
     assert detail["attempted_provider_call"] is False
 
 
-def _patch_candidate_loop_host(monkeypatch: pytest.MonkeyPatch) -> None:
+def _patch_candidate_loop_host(
+    monkeypatch: pytest.MonkeyPatch, *, provider_rejection: bool = False
+) -> None:
     monkeypatch.setattr(
         lpe,
         "_codex_auto_agent_request_has_continuation_state",
@@ -649,11 +654,12 @@ def _patch_candidate_loop_host(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         return {"capacity_exhausted"}
 
-    monkeypatch.setattr(
-        lpe,
-        "_update_codex_auto_agent_retryable_attempt_record",
-        _update_attempt,
-    )
+    if not provider_rejection:
+        monkeypatch.setattr(
+            lpe,
+            "_update_codex_auto_agent_retryable_attempt_record",
+            _update_attempt,
+        )
     monkeypatch.setattr(
         lpe,
         "_is_codex_auto_agent_native_grok_continuation_transient_retry_eligible",
@@ -674,11 +680,12 @@ def _patch_candidate_loop_host(monkeypatch: pytest.MonkeyPatch) -> None:
         "_get_codex_auto_agent_source_error_summary",
         lambda exc, *, status_code=None: "capacity exhausted",
     )
-    monkeypatch.setattr(
-        lpe,
-        "_extract_adapter_exception_status_code",
-        lambda exc: 429,
-    )
+    if not provider_rejection:
+        monkeypatch.setattr(
+            lpe,
+            "_extract_adapter_exception_status_code",
+            lambda exc: 429,
+        )
 
     async def _no_publication(**kwargs: Any) -> None:
         return None
@@ -1725,7 +1732,7 @@ async def test_candidate_loop_continuation_usage_limit_fails_over_interchangeabl
 async def test_candidate_loop_token_invalidated_fails_over_without_cooldown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_candidate_loop_host(monkeypatch)
+    _patch_candidate_loop_host(monkeypatch, provider_rejection=True)
     monkeypatch.setattr(
         lpe,
         "_classify_codex_auto_agent_retryable_exhaustion",
@@ -1784,7 +1791,7 @@ async def test_candidate_loop_token_invalidated_fails_over_without_cooldown(
         alias_model="basic",
         request=request,
         prepared_request_body={"model": "basic"},
-        max_candidate_attempts=1,
+        max_candidate_attempts=2,
         get_active_cooldown_state_fn=_zero,
         attempts_metadata_key="codex_auto_agent_attempts",
         skipped_candidates_metadata_key="codex_auto_agent_skipped_candidates",
@@ -1804,7 +1811,7 @@ async def test_candidate_loop_token_invalidated_fails_over_without_cooldown(
 async def test_candidate_loop_reloads_changed_codex_credential_after_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_candidate_loop_host(monkeypatch)
+    _patch_candidate_loop_host(monkeypatch, provider_rejection=True)
     monkeypatch.setattr(
         lpe,
         "_classify_codex_auto_agent_retryable_exhaustion",
@@ -1911,8 +1918,8 @@ async def test_candidate_loop_reloads_changed_codex_credential_after_cleanup(
             raise _token_invalidated_error()
         return Response(content=b"account1-recovered", status_code=200)
 
-    async def _zero(_key: str) -> tuple[float, str]:
-        return 0.0, "local_fallback"
+    async def _recovery_probe(_key: str) -> tuple[float, str]:
+        return cooldown_state.ActiveCooldownState(0.0, "local_fallback", recovery=True)
 
     response = await candidate_loop.handle_alias_route(
         _loop_services(
@@ -1924,7 +1931,7 @@ async def test_candidate_loop_reloads_changed_codex_credential_after_cleanup(
         request=request,
         prepared_request_body={"model": "basic"},
         max_candidate_attempts=1,
-        get_active_cooldown_state_fn=_zero,
+        get_active_cooldown_state_fn=_recovery_probe,
         attempts_metadata_key="codex_auto_agent_attempts",
         skipped_candidates_metadata_key="codex_auto_agent_skipped_candidates",
         no_candidate_detail="no candidate",
@@ -1958,7 +1965,7 @@ async def test_candidate_loop_reloads_changed_codex_credential_after_cleanup(
 async def test_candidate_loop_all_token_invalidated_accounts_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_candidate_loop_host(monkeypatch)
+    _patch_candidate_loop_host(monkeypatch, provider_rejection=True)
     monkeypatch.setattr(
         lpe,
         "_classify_codex_auto_agent_retryable_exhaustion",
@@ -2004,7 +2011,7 @@ async def test_candidate_loop_all_token_invalidated_accounts_fail_closed(
             alias_model="basic",
             request=request,
             prepared_request_body={"model": "basic"},
-            max_candidate_attempts=1,
+            max_candidate_attempts=2,
             get_active_cooldown_state_fn=_zero,
             attempts_metadata_key="codex_auto_agent_attempts",
             skipped_candidates_metadata_key="codex_auto_agent_skipped_candidates",
@@ -6096,13 +6103,23 @@ async def test_openai_proxy_route_direct_quota_failover_respects_replay_commitme
     persist.assert_awaited_once_with(**cooldowns[0])
 
 
+def _patch_direct_credential_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_direct_inventory_auth(monkeypatch)
+    monkeypatch.setattr(
+        session_affinity, "get_session_owner_record", AsyncMock(return_value=(None, "cache-key", None))
+    )
+    monkeypatch.setattr(
+        codex_oauth_inventory, "_REJECTED_ACCESS_TOKENS", codex_oauth_inventory.OrderedDict()
+    )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_code", ["token_revoked", "token_expired"])
 async def test_openai_proxy_route_direct_token_invalidated_retries_next_account(
     monkeypatch: pytest.MonkeyPatch,
+    error_code: str,
 ) -> None:
-    _patch_direct_inventory_auth(monkeypatch)
-    monkeypatch.setattr(session_affinity, "get_session_owner_record", AsyncMock(return_value=(None, "cache-key", None)))
-    monkeypatch.setattr(codex_oauth_inventory, "_REJECTED_ACCESS_TOKENS", codex_oauth_inventory.OrderedDict())
+    _patch_direct_credential_rejection(monkeypatch)
     reload = AsyncMock(return_value=None)
     monkeypatch.setattr(codex_oauth, "reload_codex_oauth_credential_after_token_invalidated", reload)
     request = _direct_request()
@@ -6117,7 +6134,7 @@ async def test_openai_proxy_route_direct_token_invalidated_retries_next_account(
         provider_accounts.append(authorization)
         if authorization == "Bearer server-token-account1":
             upstream_body = json.dumps(
-                {"error": {"code": "token_revoked"}, "status": 401}, indent=2
+                {"error": {"code": error_code}, "status": 401}, indent=2
             ).encode()
             rejection = HTTPException(status_code=401, detail=repr(upstream_body))
             rejection._aawm_provider_returned = True
@@ -6163,7 +6180,7 @@ async def test_openai_proxy_route_direct_token_invalidated_retries_next_account(
     failed_attempt, recovered_attempt = outcome["attempts"]
     assert failed_attempt["replay_safety"] == "replay_safe"
     assert failed_attempt["provider_returned"] is True
-    assert failed_attempt["error_code"] == "token_revoked"
+    assert failed_attempt["error_code"] == error_code
     assert failed_attempt["credential_reload_outcome"] == (
         "unchanged_already_reloaded"
     )
@@ -6190,7 +6207,7 @@ async def test_openai_proxy_route_direct_token_invalidated_retries_next_account(
 async def test_openai_proxy_route_direct_token_invalidated_reloads_same_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_direct_inventory_auth(monkeypatch)
+    _patch_direct_credential_rejection(monkeypatch)
     request = _direct_request()
     body = {"model": "gpt-5.6-sol", "input": "hello"}
     provider_auth: list[str | None] = []
@@ -6296,7 +6313,7 @@ async def test_openai_proxy_route_direct_token_invalidated_reloads_same_account(
 async def test_openai_proxy_route_direct_token_invalidated_failover_reset_is_recorded_on_failed_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_direct_inventory_auth(monkeypatch)
+    _patch_direct_credential_rejection(monkeypatch)
     request = _direct_request()
     body = {"model": "gpt-5.6-sol", "input": "hello"}
     provider_auth: list[str | None] = []
@@ -6390,7 +6407,7 @@ async def test_openai_proxy_route_direct_token_invalidated_failover_reset_is_rec
 async def test_openai_proxy_route_direct_token_invalidated_unsafe_continuation_requires_redispatch(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_direct_inventory_auth(monkeypatch)
+    _patch_direct_credential_rejection(monkeypatch)
     request = _direct_request()
     body = {
         "model": "gpt-5.6-sol",
@@ -6486,8 +6503,10 @@ async def test_openai_proxy_route_direct_token_invalidated_unsafe_continuation_r
         request,
         account_label="unrelated-account",
     ) == "not_attempted"
-    assert len(persisted_audit_payloads) == 1
-    persisted_payload = persisted_audit_payloads[0]
+    (persisted_payload,) = (
+        payload for payload in persisted_audit_payloads
+        if payload["events"][-1]["event_type"] == "candidate_retryable_failure"
+    )
     persisted_event = persisted_payload["events"][-1]
     assert persisted_event["credential_reload_outcome"] == (
         "unchanged_already_reloaded"
