@@ -239,6 +239,15 @@ metadata with `zai_business_code`, `zai_throttle_kind` and
 `zai_reset_after_seconds` when available. Calls outside this admission
 path are absent from the count.
 
+## OpenAI embeddings
+
+Send `POST /v1/embeddings` to alpha on port `4011` with
+`openai/text-embedding-3-small` (1,536 dimensions by default) or
+`openai/text-embedding-3-large` (3,072 by default). Both routes use the
+proxy's `OPENAI_API_KEY` for direct OpenAI API billing. Codex Responses
+continues to use managed OAuth. The `openrouter/openai/` variants still
+route through OpenRouter.
+
 ## Current Alpha Routing
 
 The current alpha alias YAML exposes these test paths:
