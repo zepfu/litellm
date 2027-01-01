@@ -43,7 +43,7 @@ def _request(*, selected_account: dict[str, Any] | None = None) -> Request:
             "path": "/v1/responses",
             "raw_path": b"/v1/responses",
             "query_string": b"",
-            "headers": [(b"x-request-id", b"req-1")],
+            "headers": [(b"x-request-id", b"req-1"), (b"session_id", b"cursor-thread")],
             "client": ("test", 1234),
             "server": ("test", 80),
             "scheme": "http",
@@ -1380,10 +1380,12 @@ def test_cursor_codex_path_returns_native_function_call_and_replays_tool_history
     from litellm.integrations.custom_logger import CustomLogger
 
     delivered = []
+    sessions = []
 
     class Capture(CustomLogger):
         async def async_log_success_event(self, kwargs, response_obj, **kwargs_time):
             delivered.append((kwargs["custom_llm_provider"], response_obj))
+            sessions.append(kwargs["litellm_params"]["metadata"].get("session_id"))
 
     monkeypatch.setattr(litellm, "_async_success_callback", [Capture()])
 
@@ -1529,6 +1531,7 @@ def test_cursor_codex_path_returns_native_function_call_and_replays_tool_history
         ("cursor_agent", third_body),
     ]
     assert delivered[-1][1]["usage"]["total_tokens"] == 20
+    assert sessions == ["cursor-thread"] * 3
 
     first_run = FakeCursorClient.calls[0]["payload"]["runRequest"]
     assert first_run["action"]["userMessageAction"]["userMessage"]["text"] == "run pwd"

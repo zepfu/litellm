@@ -7144,9 +7144,15 @@ async def _perform_codex_auto_agent_cursor_agent_request(  # noqa: PLR0915
         # requested SSE. Report it once, before rendering either wire format.
         from litellm.integrations.aawm_session_history.waits import claim_request_call_id
         from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing.request_metadata import (
+            _extract_auto_agent_alias_session_id,
+        )
 
         metadata = dict(rollup_kwargs["litellm_params"]["metadata"])
         metadata["passthrough_route_family"] = candidate["route_family"]
+        session_id = _extract_auto_agent_alias_session_id(request, request_body)
+        if session_id:
+            metadata["session_id"] = session_id
         proxy_request = _completion_adapter_proxy_server_request(
             request=request,
             body=request_body,

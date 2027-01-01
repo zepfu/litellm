@@ -3407,7 +3407,7 @@ top-level fields.
 
 For both new and retained Cursor turns, the adapter reports each completed
 response once through the success callback before rendering JSON or SSE.
-The callback uses the request wait ID and records the tool calls and any
+The callback uses the Codex session and request wait IDs. It records tool calls and any
 usage Cursor supplied. A tool response can precede the final usage event.
 
 ## Managed xAI Grok 4.7 reference-cost metadata
