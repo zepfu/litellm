@@ -499,6 +499,7 @@ class BaseOpenAIPassThroughHandler:
         forward_headers: bool = False,
         direct_zai_coding_plan_request: bool = False,
         direct_nous_request: bool = False,
+        direct_cursor_agent_request: bool = False,
     ):
         rt = BaseOpenAIPassThroughHandler._get_runtime()
         direct_nous_request = (
@@ -507,6 +508,10 @@ class BaseOpenAIPassThroughHandler:
         )
         direct_zai_coding_plan_request = (
             direct_zai_coding_plan_request
+            and custom_llm_provider == litellm.LlmProviders.OPENAI
+        )
+        direct_cursor_agent_request = (
+            direct_cursor_agent_request
             and custom_llm_provider == litellm.LlmProviders.OPENAI
         )
 
@@ -602,6 +607,7 @@ class BaseOpenAIPassThroughHandler:
                 or bound_codex_oauth_identity is not None
                 or direct_nous_request
                 or direct_zai_coding_plan_request
+                or direct_cursor_agent_request
             )
             codex_auto_agent_alias_model = (
                 rt.resolve_codex_auto_agent_alias_model_fn(
@@ -621,6 +627,7 @@ class BaseOpenAIPassThroughHandler:
                 and codex_auto_agent_alias_model is None
                 and not direct_nous_request
                 and not direct_zai_coding_plan_request
+                and not direct_cursor_agent_request
                 and not is_managed_oa_xai_request
                 and not (is_responses_endpoint and is_grok_native_model)
             ):
@@ -669,6 +676,12 @@ class BaseOpenAIPassThroughHandler:
                     )
 
                     route_family = CODEX_ZAI_CODING_PLAN.route_family
+                elif direct_cursor_agent_request:
+                    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.adapter_config import (
+                        CODEX_CURSOR_AGENT_AISERVER,
+                    )
+
+                    route_family = CODEX_CURSOR_AGENT_AISERVER.route_family
                 codex_route_host_attribution = (
                     await rt.resolve_auto_agent_alias_route_host_attribution_fn(request)
                 )
@@ -886,6 +899,11 @@ class BaseOpenAIPassThroughHandler:
                         raise HTTPException(
                             status_code=502,
                             detail="Z.AI Coding Plan adapter did not handle the direct request.",
+                        )
+                    if direct_cursor_agent_request:
+                        raise HTTPException(
+                            status_code=502,
+                            detail="Cursor Agent adapter did not handle the direct request.",
                         )
                     if direct_go_model is not None:
                         # The dispatcher did not consume a supported Go claim.

@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 import httpx
 
 _log = logging.getLogger("langfuse")
+_receipt_log = logging.getLogger("litellm.proxy.aawm_route_rollup_observation")
 _OBS = "langfuse.observation."
 _TRACE = "langfuse.trace."
 _MAX_PENDING_BYTES = 32 * 1024 * 1024
@@ -239,6 +240,29 @@ class _Pending(NamedTuple):
         return self.payload if self.raw_size == len(self.payload) else zlib.decompress(self.payload)
 
 
+def _batch_evidence(batch: list[_Pending]) -> dict:
+    return {
+        "langfuse_upload_batch_size": len(batch),
+        "langfuse_upload_batch_id": _digest("".join(item.digest for item in batch)),
+        "langfuse_upload_trace_digests": [item.digest for item in batch],
+    }
+
+
+def _receipt(batch: list[_Pending], outcome: str) -> None:
+    # The rollup observation channel is INFO in console and JSON modes and
+    # formats the message verbatim, so digests stay visible in Docker logs.
+    _receipt_log.info(
+        "%s",
+        _json(
+            {
+                "event": "langfuse_otlp_batch_receipt",
+                "langfuse_upload_outcome": outcome,
+                "langfuse_upload_trace_digests": [item.digest for item in batch],
+            }
+        ),
+    )
+
+
 def _failure(reason: str, batch: list[_Pending], status: int = 0) -> None:
     _log.error(
         "Langfuse OTLP delivery failed (%s, HTTP %d, %d spans)",
@@ -246,9 +270,7 @@ def _failure(reason: str, batch: list[_Pending], status: int = 0) -> None:
         status,
         sum(item.spans for item in batch),
         extra={
-            "langfuse_upload_batch_size": len(batch),
-            "langfuse_upload_batch_id": _digest("".join(item.digest for item in batch)),
-            "langfuse_upload_trace_digests": [item.digest for item in batch],
+            **_batch_evidence(batch),
             "langfuse_upload_outcome": "terminal_sdk_error",
             "langfuse_upload_exception_type": reason,
             "langfuse_upload_statuses": [status] if status else [],
@@ -425,6 +447,7 @@ class OtlpLangfuse:
             except httpx.ReadTimeout:
                 outcome = self._check_timeout(body)
                 if outcome == "delivered":
+                    _receipt(batch, "observation_confirmed_after_timeout")
                     return
                 if outcome != "absent" or attempt >= 2:
                     _failure("ReadTimeout" if outcome == "absent" else outcome, batch)
@@ -451,6 +474,8 @@ class OtlpLangfuse:
                         or result.get("error")
                     ):
                         _failure("partial_rejection", batch, status)
+                    else:
+                        _receipt(batch, "http_accepted")
                     return
                 if status not in {408, 429, 500, 502, 503, 504} or attempt >= 2:
                     _failure("http_failure", batch, status)
