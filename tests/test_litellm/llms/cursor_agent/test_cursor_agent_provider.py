@@ -242,7 +242,7 @@ def test_sign_request_uses_connect_proto_framing():
         }
         for parameter in parameters
     ] == [
-        {"id": "effort", "value": "high"},
+        {"id": "reasoning_effort", "value": "high"},
         {"id": "fast", "value": "false"},
     ]
 
