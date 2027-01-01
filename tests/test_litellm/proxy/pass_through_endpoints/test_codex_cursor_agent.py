@@ -2207,6 +2207,8 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
         async def aclose(self) -> None:
             self.close()
 
+    fresh_runs = []
+
     class FakeCursorClient:
         def __init__(self, **_kwargs: Any) -> None:
             pass
@@ -2216,7 +2218,9 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
             payload: dict[str, Any],
             **kwargs: Any,
         ) -> CursorAgentRunResult:
-            raise AssertionError("retained full history must not start a fresh run")
+            action = payload["runRequest"]["action"]["userMessageAction"]
+            fresh_runs.append(action["userMessage"]["text"])
+            return CursorAgentRunResult(text="second turn", turn_ended=True)
 
     monkeypatch.setattr(
         "litellm.llms.cursor_agent.connect.CursorAgentConnectClient",
@@ -2281,20 +2285,23 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
         body["input"][2].pop("status")
     assert set(body["input"][3]) == {"type", "call_id", "output"}
 
-    response = asyncio.run(
-        codex_candidate_calls._perform_codex_auto_agent_cursor_agent_request(
-            endpoint="/v1/responses",
-            request=request,
-            fastapi_response=Response(),
-            user_api_key_dict=None,
-            candidate=_candidate(),
-            candidate_body=body,
-            target_url="",
-            api_key="access-token",
-            forward_headers=False,
+    def dispatch() -> Response:
+        return asyncio.run(
+            codex_candidate_calls._perform_codex_auto_agent_cursor_agent_request(
+                endpoint="/v1/responses",
+                request=request,
+                fastapi_response=Response(),
+                user_api_key_dict=None,
+                candidate=_candidate(),
+                candidate_body=body,
+                target_url="",
+                api_key="access-token",
+                forward_headers=False,
+            )
         )
-    )
 
+    response = dispatch()
+    assert not fresh_runs
     assert json.loads(response.body)["output_text"] == "read complete"
     assert session.outputs == [
         [("read-call", "LITELLM_CURSOR_READ_V1:envelope")]
@@ -2306,6 +2313,23 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
         "completed" if include_status else None
     )
     assert body["input"][1]["content"][0]["annotations"] == []
+
+    with pytest.raises(CursorConnectError, match="consumed"):
+        dispatch()
+    body["input"].extend(json.loads(response.body)["output"])
+    if include_status:
+        body["input"].append({"role": "developer", "content": "read only"})
+    body["input"].append(
+        {
+            "type": "message",
+            "role": "user",
+            "id": "msg_a1f85456-cd41-4f54-930c-61f075bed95c",
+            "content": [{"type": "input_text", "text": "run a second read"}],
+        }
+    )
+    assert json.loads(dispatch().body)["output_text"] == "second turn"
+    assert fresh_runs == ["run a second read"]
+    assert len(session.outputs) == 1
 
 
 def test_cursor_function_call_output_missing_metadata_keeps_id_pairing() -> None:

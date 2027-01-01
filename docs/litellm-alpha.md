@@ -291,7 +291,9 @@ The current alpha alias YAML exposes these test paths:
   route remains available. Guarded replay accepts stock Codex assistant
   `message` and `function_call` items with `status="completed"`, and assistant
   `output_text` with empty `annotations`. It drops those fields from the
-  canonical request. Other unproven state returns 409.
+  canonical request. After a consumed tool exchange and a completed assistant
+  reply, a new user message starts a fresh turn with the same history. Sending
+  the consumed tool output again without a new turn still returns 409.
 
 These are alpha-only testing paths for the current alpha root checkout. A passing
 alpha call is not `litellm-dev` or production acceptance, deployment evidence, or

@@ -4763,34 +4763,7 @@ def _cursor_retained_owner_scope(request: Any) -> Optional[tuple[str, str]]:
     return lease.cache_key, lease.owner_id
 
 
-def _find_cursor_full_history_retained_state(
-    request_body: dict[str, Any],
-    *,
-    owner_scope: Optional[tuple[str, str]],
-) -> Optional[tuple[str, dict[str, Any], list[tuple[str, str]]]]:
-    from litellm.llms.cursor_agent.connect import CursorConnectError
-
-    if owner_scope is None:
-        return None
-    _prune_cursor_replay_registry()
-    states = [
-        (response_id, state)
-        for response_id, state in _CURSOR_REPLAY_REGISTRY.items()
-        if state.get("owner_scope") == owner_scope
-        and (
-            state.get("retained_session") is not None
-            or state.get("continuation_outcome") is not None
-        )
-    ]
-    if not states:
-        return None
-
-    input_items = request_body.get("input")
-    if not isinstance(input_items, list):
-        raise _cursor_retained_history_rejection_error(
-            item_present=False,
-            validator_reason="input_container",
-        )
+def _validate_cursor_retained_history_items(input_items: list[Any]) -> None:
     # Live continuation validates the trusted prefix, not the bounded
     # call-graph grammar used to authorize a provider-neutral fallback.
     for item_index, item in enumerate(input_items):
@@ -4843,9 +4816,49 @@ def _find_cursor_full_history_retained_state(
                 item=item,
                 validator_reason=rejection_reason,
             )
+
+
+def _find_cursor_full_history_retained_state(
+    request_body: dict[str, Any],
+    *,
+    owner_scope: Optional[tuple[str, str]],
+) -> Optional[tuple[str, dict[str, Any], list[tuple[str, str]]]]:
+    from litellm.llms.cursor_agent.connect import CursorConnectError
+
+    if owner_scope is None:
+        return None
+    _prune_cursor_replay_registry()
+    states = [
+        (response_id, state)
+        for response_id, state in _CURSOR_REPLAY_REGISTRY.items()
+        if state.get("owner_scope") == owner_scope
+        and (
+            state.get("retained_session") is not None
+            or state.get("continuation_outcome") is not None
+        )
+    ]
+    if not states:
+        return None
+
+    input_items = request_body.get("input")
+    if not isinstance(input_items, list):
+        raise _cursor_retained_history_rejection_error(
+            item_present=False,
+            validator_reason="input_container",
+        )
+    _validate_cursor_retained_history_items(input_items)
     messages = _responses_input_to_cursor_messages(request_body)
     if messages and messages[-1].get(_CURSOR_TOOL_CONTINUATION_CUE_MARKER):
         messages.pop()
+    # Stock Codex resends completed exchanges when a new user turn starts.
+    # Keep the prior call and output in history, without claiming it again.
+    new_turn = (
+        bool(input_items)
+        and input_items[-1].get("type") == "message"
+        and input_items[-1].get("role") == "user"
+        and bool(messages[-1]["content"].strip())
+        and all(state.get("continuation_outcome") == "consumed" for _, state in states)
+    )
     matches = []
     for response_id, state in states:
         pending_ids = set(state.get("pending_call_ids") or [])
@@ -4855,6 +4868,17 @@ def _find_cursor_full_history_retained_state(
         if messages[:len(prior)] != prior:
             continue
         tail = messages[len(prior):]
+        if new_turn:
+            following = tail[len(pending_ids):]
+            if len(following) not in (2, 3):
+                continue
+            roles = [message["role"] for message in following]
+            if roles not in (["assistant", "user"], ["assistant", "system", "user"]):
+                continue
+            terminal = input_items[-len(following)]
+            if terminal.get("type") != "message" or terminal.get("status") != "completed":
+                continue
+            tail = tail[:len(pending_ids)]
         if (
             len(tail) != len(pending_ids)
             or any(message.get("role") != "tool" for message in tail)
@@ -4876,6 +4900,8 @@ def _find_cursor_full_history_retained_state(
             "guarded owner, unchanged assignment, tools, and pending calls.",
             status_code=409,
         )
+    if new_turn:
+        return None
     _reject_cursor_replay_outcome(matches[0][1])
     return matches[0]
 
