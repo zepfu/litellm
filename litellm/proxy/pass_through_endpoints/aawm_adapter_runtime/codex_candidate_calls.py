@@ -5262,6 +5262,14 @@ def _cursor_replay_stock_codex_function_call_item(
     }
     if "namespace" in item:
         expected_item_keys.add("namespace")
+    if "status" in item:
+        expected_item_keys.add("status")
+        if item["status"] != "completed":
+            return _cursor_replay_rejected(
+                "stock_full_history",
+                "item_key_set",
+                item=item,
+            )
     if set(item) != expected_item_keys and not (
         allow_missing_metadata and set(item) == expected_item_keys - {metadata_key}
     ):

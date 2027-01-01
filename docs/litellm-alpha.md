@@ -288,7 +288,9 @@ The current alpha alias YAML exposes these test paths:
   (`requestContext: {}`). The official CLI normally computes and populates
   `RequestContext` from local context; it does not itself prove an explicit
   `{}` send. AgentRunRequest field 12 is never sent, and the direct provider
-  route remains available.
+  route remains available. Guarded replay accepts a stock Codex
+  `function_call` with `status="completed"` and drops that field from the
+  canonical request.
 
 These are alpha-only testing paths for the current alpha root checkout. A passing
 alpha call is not `litellm-dev` or production acceptance, deployment evidence, or
