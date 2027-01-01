@@ -2967,7 +2967,10 @@ Each request sends its generation and diagnostic children together to
 the supplied session ID. Failed calls without an explicit session use the
 session recorded in the route context when available. Nested mapping keys
 in serialized attributes are exported as strings so a failed generation
-cannot be dropped for a non-string key.
+cannot be dropped for a non-string key. A mapping or sequence that contains
+itself is replaced at the repeated position with `[circular reference]`;
+shared non-circular references are still exported in full. Non-finite
+numbers remain rejected.
 The generation is the root unless the request identifies a parent. Langfuse
 uses the root observation input and output for classic reads when they match
 the trace. Separate values survive independent fitting. Leave the second

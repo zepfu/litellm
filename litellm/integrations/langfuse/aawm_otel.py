@@ -24,6 +24,7 @@ _TRACE = "langfuse.trace."
 _MAX_PENDING_BYTES = 32 * 1024 * 1024
 _MAX_BATCH_BYTES = 4 * 1024 * 1024
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_CIRCULAR = "[circular reference]"
 
 
 def _digest(value: str) -> str:
@@ -45,30 +46,33 @@ def otlp_span_id(trace_id: str, original: str) -> str:
 
 
 def _json(value: Any) -> str:
-    try:
-        return json.dumps(value, default=str, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    except TypeError:
-        # JSON accepts str/int/float/bool/None keys only. Nested attempt
-        # metadata can carry tuple keys; keep the keys JSON already accepts.
-        return json.dumps(
-            _stringify_mapping_keys(value),
-            default=str,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+    return json.dumps(
+        _normalize_json(value, ()),
+        default=str,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
-def _stringify_mapping_keys(value: Any) -> Any:
+def _normalize_json(value: Any, path: tuple[int, ...]) -> Any:
     if isinstance(value, dict):
+        if id(value) in path:
+            return _CIRCULAR
+        path += (id(value),)
         result = {}
         for key, nested in value.items():
+            # JSON accepts str/int/float/bool/None keys only. Nested attempt
+            # metadata can carry tuple keys; keep the keys JSON already accepts.
             if not isinstance(key, (str, int, float, bool)) and key is not None:
                 key = str(key)
-            result[key] = _stringify_mapping_keys(nested)
+            result[key] = _normalize_json(nested, path)
         return result
     if isinstance(value, (list, tuple)):
-        return [_stringify_mapping_keys(nested) for nested in value]
+        if id(value) in path:
+            return _CIRCULAR
+        path += (id(value),)
+        return [_normalize_json(nested, path) for nested in value]
     return value
 
 
