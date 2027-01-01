@@ -636,6 +636,12 @@ async def prepare_codex_alibaba_token_plan_adapter_route(
     def handle_exception(exc: Exception) -> None:
         _mark_provider_returned(exc, target_url=target_url)
 
+    # The alias candidate loop classifies its own probe failures (quota,
+    # unsupported model). Stamping here would change that classification, so
+    # provider-return attribution stays a direct-route-only concern.
+    if use_alias_candidate_probe:
+        handle_exception = None  # type: ignore[assignment]
+
     return adapter_driver.CompletionAdapterRoutePlan(
         config=config,
         prepared_request_body=request_body,
