@@ -7082,6 +7082,8 @@ async def _perform_codex_auto_agent_cursor_agent_request(  # noqa: PLR0915
         api_key,
         forward_headers,
     )
+    from datetime import UTC, datetime
+
     from fastapi.responses import Response, StreamingResponse
 
     from litellm.llms.cursor_agent.common_utils import (
@@ -7117,6 +7119,7 @@ async def _perform_codex_auto_agent_cursor_agent_request(  # noqa: PLR0915
             "codex_cursor_agent_aiserver_adapter."
         )
 
+    started_at = datetime.now(UTC)
     request_body = dict(candidate_body)
     cursor_observation_enabled = _cursor_observation_enabled(
         request=request,
@@ -7127,6 +7130,51 @@ async def _perform_codex_auto_agent_cursor_agent_request(  # noqa: PLR0915
     rollup_kwargs = _build_adapted_route_rollup_kwargs(
         litellm_metadata if isinstance(litellm_metadata, dict) else {}
     )
+
+    async def record_cursor_result(body: dict[str, Any]) -> None:
+        # Connect returns a completed Responses body even when the client
+        # requested SSE. Report it once, before rendering either wire format.
+        from litellm.integrations.aawm_session_history.waits import claim_request_call_id
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        metadata = dict(rollup_kwargs["litellm_params"]["metadata"])
+        metadata["passthrough_route_family"] = candidate["route_family"]
+        proxy_request = _completion_adapter_proxy_server_request(
+            request=request,
+            body=request_body,
+            litellm_metadata=metadata,
+        )
+        call_id = claim_request_call_id(str(uuid.uuid4()))
+        kwargs = {
+            "model": body["model"],
+            "custom_llm_provider": "cursor_agent",
+            "call_type": "pass_through_endpoint",
+            "litellm_call_id": call_id,
+            "litellm_trace_id": metadata.get("trace_id") or call_id,
+            "litellm_params": {
+                "custom_llm_provider": "cursor_agent",
+                "metadata": metadata,
+                "proxy_server_request": proxy_request,
+            },
+        }
+        logging_obj = Logging(
+            model=body["model"],
+            messages=messages,
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=started_at,
+            litellm_call_id=call_id,
+            function_id="cursor_agent",
+            kwargs=kwargs,
+        )
+        logging_obj.model_call_details.update(kwargs)
+        await logging_obj.async_success_handler(
+            result=body,
+            start_time=started_at,
+            end_time=datetime.now(UTC),
+            cache_hit=False,
+        )
+
     candidate_api_base = candidate.get("api_base")
     cursor_url = run_url(
         str(candidate_api_base)
@@ -7472,6 +7520,7 @@ async def _perform_codex_auto_agent_cursor_agent_request(  # noqa: PLR0915
             if isinstance(exc, _CursorPostEgressOutputError):
                 _raise_cursor_agent_alias_error(exc=exc, candidate=candidate)
             raise
+        await record_cursor_result(response_body)
         _record_adapted_completed_route_rollup_turn(
             rollup_kwargs,
             adapter_label="Cursor Agent",
@@ -7679,6 +7728,7 @@ async def _perform_codex_auto_agent_cursor_agent_request(  # noqa: PLR0915
         if isinstance(exc, _CursorPostEgressOutputError):
             _raise_cursor_agent_alias_error(exc=exc, candidate=candidate)
         raise
+    await record_cursor_result(response_body)
     _record_adapted_completed_route_rollup_turn(
         rollup_kwargs,
         adapter_label="Cursor Agent",

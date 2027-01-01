@@ -1376,6 +1376,17 @@ def test_cursor_codex_path_returns_native_function_call_and_replays_tool_history
         {"input": "run pwd"}
     ) == [{"role": "user", "content": "run pwd"}]
 
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+
+    delivered = []
+
+    class Capture(CustomLogger):
+        async def async_log_success_event(self, kwargs, response_obj, **kwargs_time):
+            delivered.append((kwargs["custom_llm_provider"], response_obj))
+
+    monkeypatch.setattr(litellm, "_async_success_callback", [Capture()])
+
     class FakeRetainedSession:
         def __init__(self) -> None:
             self.outputs: list[list[tuple[str, Any]]] = []
@@ -1392,7 +1403,11 @@ def test_cursor_codex_path_returns_native_function_call_and_replays_tool_history
                     ],
                     retained_session=self,
                 ),
-                CursorAgentRunResult(text="final answer", turn_ended=True),
+                CursorAgentRunResult(
+                    text="final answer",
+                    turn_ended=True,
+                    usage={"input_tokens": 17, "output_tokens": 3, "total_tokens": 20},
+                ),
             ]
 
         async def continue_with_tool_outputs(
@@ -1507,6 +1522,13 @@ def test_cursor_codex_path_returns_native_function_call_and_replays_tool_history
     )
     third_body = json.loads(third.body)
     assert third_body["output_text"] == "final answer"
+
+    assert delivered == [
+        ("cursor_agent", first_body),
+        ("cursor_agent", second_body),
+        ("cursor_agent", third_body),
+    ]
+    assert delivered[-1][1]["usage"]["total_tokens"] == 20
 
     first_run = FakeCursorClient.calls[0]["payload"]["runRequest"]
     assert first_run["action"]["userMessageAction"]["userMessage"]["text"] == "run pwd"
