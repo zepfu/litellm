@@ -62,6 +62,7 @@ _HOST_FUNCTION_NAMES = (
     "_resolve_codex_opencode_zen_adapter_model",
     "_resolve_codex_opencode_go_adapter_model",
     "_resolve_codex_nous_chat_completions_adapter_model",
+    "_resolve_codex_cursor_agent_adapter_model",
     "_resolve_codex_kimi_chat_completions_adapter_model",
     "_resolve_codex_alibaba_token_plan_adapter_model",
     "_resolve_codex_zai_coding_plan_adapter_model",
@@ -447,6 +448,27 @@ def _resolve_codex_nous_chat_completions_adapter_model(
         return None
     remainder = normalized[len(prefix) :].strip()
     return remainder or None
+
+
+def _resolve_codex_cursor_agent_adapter_model(
+    request_body: dict[str, Any],
+    endpoint: str,
+) -> Optional[str]:
+    if not _is_openai_responses_endpoint(endpoint):
+        return None
+    requested_model = request_body.get("model")
+    if not isinstance(requested_model, str):
+        return None
+    normalized_model = requested_model.strip()
+    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.catalog import (
+        SERVED_CONCRETE_MODELS,
+    )
+
+    for published_id, _lookup_key, owned_by in SERVED_CONCRETE_MODELS:
+        if owned_by == "cursor_agent" and normalized_model == published_id:
+            return normalized_model
+    return None
+
 
 def _resolve_codex_kimi_chat_completions_adapter_model(
     request_body: dict[str, Any],

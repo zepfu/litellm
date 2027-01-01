@@ -130,6 +130,14 @@ The official CLI normally computes and populates `RequestContext` from local
 context; it does not itself prove an explicit `{}` send. AgentRunRequest field
 12 is never sent. The direct `cursor_agent` provider route remains available.
 
+Direct OpenAI-compatible Responses requests for both catalog keys use the
+Cursor Agent aiserver adapter. The same dispatch applies with Codex OAuth
+inventory and with ordinary API-key ingress. LiteLLM records the requested
+catalog key as the selected model and attributes session history to
+`cursor_agent`. For `cursor_agent/cursor-grok-4.7-high`, Cursor receives
+`grok-4.7` with high effort and Fast mode disabled. The published catalog key
+remains unchanged.
+
 ## Monthly usage
 
 Account-scoped monthly included spend is read from Dashboard Connect
