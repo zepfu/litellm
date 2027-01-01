@@ -24,7 +24,7 @@ CURSOR_AGENT_REQUESTED_MODEL_OVERRIDES = {
     "cursor-grok-4.7-high": {
         "modelId": "grok-4.7",
         "parameters": [
-            {"id": "effort", "value": "high"},
+            {"id": "reasoning_effort", "value": "high"},
             {"id": "fast", "value": "false"},
         ],
     },
