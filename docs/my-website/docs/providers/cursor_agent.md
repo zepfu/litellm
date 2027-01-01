@@ -99,6 +99,9 @@ print(response)
 Supported first slugs: `composer-2.5`, `cursor-grok-4.7-high`. Catalog keys
 are `cursor_agent/composer-2.5` and `cursor_agent/cursor-grok-4.7-high`.
 
+The `cursor-grok-4.7-high` selector resolves to `grok-4.7` with the native
+`reasoning_effort=high` parameter. It does not change the published model ID.
+
 Composer 2.5 standard is not Fast (`composer-2.5-fast`) and is not xAI
 `grok-composer-2.5-fast`. Cursor Grok 4.7 is not `oa_xai/grok-4.6` or
 `xai/grok-4.6`. Alias YAML uses `provider: cursor_agent` with
@@ -129,6 +132,14 @@ intentionally sends that field as an empty message (`requestContext: {}`).
 The official CLI normally computes and populates `RequestContext` from local
 context; it does not itself prove an explicit `{}` send. AgentRunRequest field
 12 is never sent. The direct `cursor_agent` provider route remains available.
+
+Direct OpenAI-compatible Responses requests for both catalog keys use the
+Cursor Agent aiserver adapter. The same dispatch applies with Codex OAuth
+inventory and with ordinary API-key ingress. LiteLLM records the requested
+catalog key as the selected model and attributes session history to
+`cursor_agent`. For `cursor_agent/cursor-grok-4.7-high`, Cursor receives
+`grok-4.7` with high effort and Fast mode disabled. The published catalog key
+remains unchanged.
 
 ## Monthly usage
 

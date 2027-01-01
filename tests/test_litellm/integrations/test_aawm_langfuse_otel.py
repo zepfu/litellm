@@ -1,6 +1,7 @@
 """Exercise the callback on the OTLP wire without a running proxy or credentials."""
 
 import gzip
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
@@ -25,6 +26,34 @@ def exporter(handler):
         httpx_client=httpx.Client(transport=httpx.MockTransport(handler)),
         flush_interval=20,
     )
+
+
+RECEIPT_LOGGER = "litellm.proxy.aawm_route_rollup_observation"
+
+
+@pytest.fixture
+def receipt_channel(caplog):
+    # This runtime logger does not propagate; attach capture directly so the
+    # test sees exactly what the Docker log handler receives.
+    logger = logging.getLogger(RECEIPT_LOGGER)
+    logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        logger.removeHandler(caplog.handler)
+
+
+def receipt_records(caplog, outcome):
+    return [
+        r
+        for r in caplog.records
+        if r.name == RECEIPT_LOGGER
+        and (outcome is None or json.loads(r.getMessage()).get("langfuse_upload_outcome") == outcome)
+    ]
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def send(logger, **extra):
@@ -126,7 +155,7 @@ def test_arbitrary_ids_are_deterministic_and_trace_scoped():
         (200, {"errors": [{"message": "private response"}]}),
     ],
 )
-def test_shutdown_retries_transient_error_without_replaying_partial_rejection(code, body, caplog):
+def test_shutdown_retries_transient_error_without_replaying_partial_rejection(code, body, caplog, receipt_channel):
     attempts = []
 
     def handler(request):
@@ -136,11 +165,12 @@ def test_shutdown_retries_transient_error_without_replaying_partial_rejection(co
         return httpx.Response(code, json=body)
 
     client = exporter(handler)
-    with caplog.at_level(logging.ERROR, logger="langfuse"):
+    with caplog.at_level(logging.ERROR, logger="langfuse"), caplog.at_level(logging.INFO, logger=RECEIPT_LOGGER):
         client.trace(id=TRACE).generation(name="generation", id="original", input="sensitive input", start_time=START)
         client.shutdown()
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert "delivery failed" in caplog.text
+    assert receipt_records(caplog, None) == []
     assert "private response" not in caplog.text and "sensitive input" not in caplog.text and TRACE not in caplog.text
 
 
@@ -383,8 +413,40 @@ def test_stalled_upload_drains_compressible_backlog_without_oversizing_batches(m
     assert received == [[otlp_span_id(TRACE, str(index))] for index in range(17)]
 
 
+def test_accepted_batch_receipt_is_info_only_and_contains_normalized_digests(caplog, receipt_channel):
+    from litellm._logging import AawmErrorLogFileHandler
+
+    bodies = []
+
+    def receive(request):
+        bodies.append(gzip.decompress(request.content))
+        return httpx.Response(200, json={})
+
+    intake = AawmErrorLogFileHandler()
+    intake.setLevel(logging.WARNING)
+    receipt_logger = logging.getLogger(RECEIPT_LOGGER)
+    receipt_logger.addHandler(intake)
+    client = exporter(receive)
+    with caplog.at_level(logging.INFO, logger=RECEIPT_LOGGER):
+        client.trace(id=TRACE).generation(name="test", id="original", input="sensitive input", start_time=START)
+        client.shutdown()
+        intake.flush()
+    receipt_logger.removeHandler(intake)
+    intake.close()
+    assert len(bodies) == 1
+    receipts = receipt_records(caplog, "http_accepted")
+    assert len(receipts) == 1
+    record = receipts[0]
+    assert record.levelname == "INFO"
+    payload = json.loads(record.getMessage())
+    assert payload["langfuse_upload_outcome"] == "http_accepted"
+    assert payload["langfuse_upload_trace_digests"] == [digest(otlp_trace_id(TRACE))]
+    assert TRACE not in caplog.text and "sensitive input" not in caplog.text
+    assert "http_accepted" in caplog.text
+
+
 @pytest.mark.parametrize("receipt,posts", [("complete", 1), ("partial", 1), ("unknown", 1), ("absent", 2)])
-def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt, posts):
+def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt_channel, receipt, posts):
     monkeypatch.setattr("litellm.integrations.langfuse.aawm_otel.time.sleep", lambda _: None)
     attempts = []
     reads = []
@@ -405,7 +467,7 @@ def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt, pos
         return httpx.Response(200, json={"data": data, "meta": {}})
 
     client = exporter(receive)
-    with caplog.at_level(logging.ERROR, logger="langfuse"):
+    with caplog.at_level(logging.ERROR, logger="langfuse"), caplog.at_level(logging.INFO, logger=RECEIPT_LOGGER):
         for value in ("first", "second"):
             client.trace(id=TRACE).generation(name="test", id=value, start_time=START)
         client.flush()
@@ -413,4 +475,20 @@ def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt, pos
     assert len(attempts) == posts and attempts[0] == attempts[-1]
     assert reads and (receipt != "absent" or len(reads) == 2)
     assert ("delivery failed" in caplog.text) == (receipt in {"partial", "unknown"})
+    confirmed = receipt_records(caplog, "observation_confirmed_after_timeout")
+    assert len(confirmed) == (1 if receipt == "complete" else 0)
+    if confirmed:
+        record = confirmed[0]
+        assert record.levelname == "INFO"
+        payload = json.loads(record.getMessage())
+        assert payload["langfuse_upload_trace_digests"] == [digest(trace)] * 2
+    expected_outcomes = {
+        "complete": ["observation_confirmed_after_timeout"],
+        "partial": [],
+        "unknown": [],
+        "absent": ["http_accepted"],
+    }[receipt]
+    assert [
+        json.loads(record.getMessage())["langfuse_upload_outcome"] for record in receipt_records(caplog, None)
+    ] == expected_outcomes
     assert "sensitive" not in caplog.text and trace not in caplog.text

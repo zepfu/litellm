@@ -79,6 +79,9 @@ if TYPE_CHECKING:
     def _resolve_codex_opencode_go_adapter_model(
         request_body: dict[str, Any], *, endpoint: str
     ) -> Optional[str]: ...
+    def _resolve_codex_cursor_agent_adapter_model(
+        request_body: dict[str, Any], *, endpoint: str
+    ) -> str | None: ...
     async def _handle_codex_opencode_go_adapter_route(
         *,
         endpoint: str,
@@ -891,6 +894,77 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
             canonical_alias=codex_auto_agent_alias,
         )
 
+    def _attach_direct_selected_route_metadata(
+        body: Any,
+        *,
+        provider: str,
+        model: str,
+        route_family: str,
+    ) -> Any:
+        """Attach concrete selected-route identity for direct adapter dispatch."""
+        if not isinstance(body, dict):
+            return body
+        metadata = body.get("litellm_metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+            body["litellm_metadata"] = metadata
+        metadata["codex_auto_agent_selected_provider"] = provider
+        metadata["codex_auto_agent_selected_model"] = model
+        metadata["codex_auto_agent_selected_route_family"] = route_family
+        return body
+
+    cursor_agent_adapter_model = _resolve_codex_cursor_agent_adapter_model(
+        prepared_request_body,
+        endpoint=endpoint,
+    )
+    if cursor_agent_adapter_model is not None:
+        prepared_request_body = _prepare_request_body_for_passthrough_observability(
+            request=request,
+            request_body=prepared_request_body,
+        )
+        prepared_request_body = _attach_direct_selected_route_metadata(
+            prepared_request_body,
+            provider="cursor_agent",
+            model=cursor_agent_adapter_model,
+            route_family="codex_cursor_agent_aiserver_adapter",
+        )
+        if prepared_request_body is not request_body:
+            _safe_set_request_parsed_body(request, prepared_request_body)
+
+        await _ensure_codex_nested_session_owner_pre_egress(
+            request=request,
+            request_body=prepared_request_body,
+            session_identity=_sid,
+            provider="cursor_agent",
+            model=cursor_agent_adapter_model,
+            route_family="codex_cursor_agent_aiserver_adapter",
+        )
+        try:
+            from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
+                codex_candidate_calls as _cursor_candidate_calls,
+            )
+
+            _resp = await _cursor_candidate_calls._perform_codex_auto_agent_alias_candidate_request(
+                endpoint=endpoint,
+                request=request,
+                fastapi_response=fastapi_response,
+                user_api_key_dict=user_api_key_dict,
+                candidate={
+                    "provider": "cursor_agent",
+                    "model": cursor_agent_adapter_model,
+                    "route_family": "codex_cursor_agent_aiserver_adapter",
+                },
+                candidate_body=prepared_request_body,
+                target_url=target_url,
+                api_key=api_key,
+                forward_headers=forward_headers,
+            )
+        except Exception as _exc:
+            await _finalize_nested_session_owner_lease(request, exc=_exc)
+            raise
+        await _finalize_nested_session_owner_lease(request, _resp)
+        return _resp
+
     opencode_go_adapter_model = _resolve_codex_opencode_go_adapter_model(
         prepared_request_body,
         endpoint=endpoint,
@@ -1009,25 +1083,6 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
             raise
         await _finalize_nested_session_owner_lease(request, _resp)
         return _resp
-
-    def _attach_direct_selected_route_metadata(
-        body: Any,
-        *,
-        provider: str,
-        model: str,
-        route_family: str,
-    ) -> Any:
-        """Attach concrete selected-route identity for direct Kimi/Alibaba dispatch."""
-        if not isinstance(body, dict):
-            return body
-        metadata = body.get("litellm_metadata")
-        if not isinstance(metadata, dict):
-            metadata = {}
-            body["litellm_metadata"] = metadata
-        metadata["codex_auto_agent_selected_provider"] = provider
-        metadata["codex_auto_agent_selected_model"] = model
-        metadata["codex_auto_agent_selected_route_family"] = route_family
-        return body
 
     kimi_code_adapter_model = _resolve_codex_kimi_chat_completions_adapter_model(
         prepared_request_body,
