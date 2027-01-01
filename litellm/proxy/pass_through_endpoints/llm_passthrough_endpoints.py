@@ -1354,6 +1354,9 @@ _resolve_codex_opencode_go_adapter_model = _aawm_adapter_model_resolution._resol
 _resolve_codex_nous_chat_completions_adapter_model = _aawm_adapter_model_resolution._resolve_codex_nous_chat_completions_adapter_model
 
 
+_resolve_codex_cursor_agent_adapter_model = _aawm_adapter_model_resolution._resolve_codex_cursor_agent_adapter_model
+
+
 _resolve_codex_kimi_chat_completions_adapter_model = _aawm_adapter_model_resolution._resolve_codex_kimi_chat_completions_adapter_model
 
 
@@ -6794,6 +6797,7 @@ async def openai_proxy_route(  # noqa: PLR0915
     is_grok_native_oauth_request = False
     direct_nous_adapter_model: Optional[str] = None
     direct_zai_coding_plan_model: Optional[str] = None
+    direct_cursor_agent_model: str | None = None
     is_codex_auto_agent_alias_request = False
     if request.method == "POST":
         request_body = await get_request_body(request)
@@ -6830,6 +6834,31 @@ async def openai_proxy_route(  # noqa: PLR0915
             )
             direct_zai_coding_plan_model = _resolve_codex_zai_coding_plan_adapter_model(
                 request_body, endpoint=endpoint
+            )
+            direct_cursor_agent_model = _resolve_codex_cursor_agent_adapter_model(
+                request_body, endpoint=endpoint
+            )
+        elif (
+            _is_openai_responses_endpoint(endpoint)
+            and _resolve_codex_cursor_agent_adapter_model(
+                request_body, endpoint=endpoint
+            )
+            is not None
+        ):
+            # Cursor publishes Responses creation only. Subpaths such as
+            # compact must fail closed before any OpenAI credential selection.
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": (
+                            "cursor_agent supports Responses creation only; "
+                            f"{httpx.URL(endpoint).path.strip('/')} is not supported."
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "aawm_cursor_agent_unsupported_responses_operation",
+                    }
+                },
             )
         resolved_codex_auto_agent_alias = _resolve_codex_auto_agent_alias_model(
             request_body,
@@ -6871,12 +6900,14 @@ async def openai_proxy_route(  # noqa: PLR0915
     direct_nous_request = direct_nous_adapter_model is not None and (
         use_direct_codex_oauth_inventory or _request_uses_codex_native_auth(request)
     )
+    direct_cursor_agent_request = direct_cursor_agent_model is not None
     if (
         is_oa_xai_request
         or is_grok_native_oauth_request
         or is_codex_auto_agent_alias_request
         or direct_nous_request
         or direct_zai_coding_plan_request
+        or direct_cursor_agent_request
     ):
         use_direct_codex_oauth_inventory = False
     direct_codex_terminal_route = use_direct_codex_oauth_inventory and (
@@ -6905,6 +6936,7 @@ async def openai_proxy_route(  # noqa: PLR0915
         is_codex_auto_agent_alias_request
         or direct_nous_request
         or direct_zai_coding_plan_request
+        or direct_cursor_agent_request
     ):
         base_target_url = os.getenv("CHATGPT_API_BASE") or CHATGPT_API_BASE
     elif use_direct_codex_oauth_inventory:
@@ -6985,6 +7017,7 @@ async def openai_proxy_route(  # noqa: PLR0915
                 forward_headers=forward_headers,
                 direct_zai_coding_plan_request=direct_zai_coding_plan_request,
                 direct_nous_request=direct_nous_request,
+                direct_cursor_agent_request=direct_cursor_agent_request,
             )
             if use_direct_codex_oauth_inventory:
                 _aawm_dev_fault_plan.note_direct_openai_managed_success(

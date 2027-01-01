@@ -5101,6 +5101,14 @@ def _cursor_replay_stock_codex_message_item(
         "content",
         metadata_key,
     }
+    if "status" in item:
+        if item["status"] != "completed" or item.get("role") != "assistant":
+            return _cursor_replay_rejected(
+                "stock_full_history",
+                "item_key_set",
+                item=item,
+            )
+        expected_item_keys.add("status")
     if set(item) != expected_item_keys and not (
         allow_missing_metadata and set(item) == expected_item_keys - {metadata_key}
     ):

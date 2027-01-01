@@ -2222,6 +2222,7 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
     session = FakeRetainedSession()
     prior_messages = [
         {"role": "user", "content": "run the requested read"},
+        {"role": "assistant", "content": "I will run the requested read."},
         {
             "role": "assistant",
             "content": "",
@@ -2259,6 +2260,18 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
         "input": [
             {"role": "user", "content": "run the requested read"},
             {
+                "type": "message",
+                "id": "msg_resp_277feeae9f69433ab4e4ef2597a25db8",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "I will run the requested read.",
+                    }
+                ],
+            },
+            {
                 "type": "function_call",
                 "id": "fc_read-call",
                 "name": "exec_command",
@@ -2275,7 +2288,8 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
     }
     if not include_status:
         body["input"][1].pop("status")
-    assert set(body["input"][2]) == {"type", "call_id", "output"}
+        body["input"][2].pop("status")
+    assert set(body["input"][3]) == {"type", "call_id", "output"}
 
     response = asyncio.run(
         codex_candidate_calls._perform_codex_auto_agent_cursor_agent_request(
@@ -2296,6 +2310,9 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
         [("read-call", "LITELLM_CURSOR_READ_V1:envelope")]
     ]
     assert body["input"][1].get("status") == (
+        "completed" if include_status else None
+    )
+    assert body["input"][2].get("status") == (
         "completed" if include_status else None
     )
 
@@ -2677,6 +2694,7 @@ def test_cursor_fresh_replay_dispatch_accepts_stock_codex_full_history(
     )
     if include_status:
         body["input"][4]["status"] = "completed"
+        body["input"][3]["status"] = "completed"
     expected_item_keys = [
         {"type", "id", "role", "content"},
         {"type", "id", "role", "content"},
@@ -2686,6 +2704,7 @@ def test_cursor_fresh_replay_dispatch_accepts_stock_codex_full_history(
         {"type", "id", "call_id", "output"},
     ]
     if include_status:
+        expected_item_keys[3].add("status")
         expected_item_keys[4].add("status")
     if include_metadata:
         expected_item_keys = [
@@ -3507,6 +3526,8 @@ def test_cursor_fresh_replay_dispatch_rejects_provider_owned_full_history() -> N
         ),
         (2, {"unexpected": "value"}, "item_key_set"),
         (4, {"status": "in_progress"}, "item_key_set"),
+        (3, {"status": "in_progress"}, "item_key_set"),
+        (2, {"status": "completed"}, "item_key_set"),
         (
             2,
             {
@@ -3530,6 +3551,8 @@ def test_cursor_fresh_replay_dispatch_rejects_provider_owned_full_history() -> N
         "noncanonical-function-call-id-uuid",
         "unknown-item-key",
         "unproven-function-call-status",
+        "unproven-assistant-message-status",
+        "completed-status-on-non-assistant-message",
         "invalid-present-metadata",
     ],
 )
