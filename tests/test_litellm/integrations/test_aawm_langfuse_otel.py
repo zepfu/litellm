@@ -233,6 +233,66 @@ def test_failed_generation_exports_nested_tuple_key_metadata():
     assert metadata["hidden_params"]["valid"] == {"null": "null", "true": "true", "2": "int"}
 
 
+def test_generation_exports_shared_and_circular_references_without_losing_sibling_metadata():
+    bodies = []
+
+    def receive(request):
+        bodies.append(gzip.decompress(request.content))
+        return httpx.Response(200, json={})
+
+    client = exporter(receive)
+    shared = {"model": "test-model", "status": 429}
+    circular = {"attempts": [shared, shared]}
+    circular["attempts"].append({"parent": circular})
+    client.trace(id=TRACE).generation(
+        name="failed",
+        level="ERROR",
+        output="upstream 429 Authorization: Bearer private-value",
+        start_time=START,
+        metadata={
+            "litellm_call_id": "failed-call",
+            "hidden_params": {("model", "provider"): circular, "sibling": {"kept": True}},
+        },
+        model_parameters={"temperature": 0.5, "shared": shared},
+    )
+    client.shutdown()
+    assert len(bodies) == 1
+    assert b"private-value" not in bodies[0]
+    spans = json.loads(bodies[0])["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    assert len(spans) == 1
+    attrs = {a["key"]: a["value"] for a in spans[0]["attributes"]}
+    metadata = json.loads(attrs["langfuse.observation.metadata"]["stringValue"])
+    hidden = metadata["hidden_params"]
+    attempts = hidden["('model', 'provider')"]["attempts"]
+    assert attempts[0] == attempts[1] == shared
+    assert attempts[2] == {"parent": "[circular reference]"}
+    assert hidden["sibling"] == {"kept": True}
+    assert metadata["litellm_call_id"] == "failed-call"
+    parameters = json.loads(attrs["langfuse.observation.model.parameters"]["stringValue"])
+    assert parameters["temperature"] == 0.5
+    assert parameters["shared"] == shared
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_generation_still_rejects_non_finite_attribute_values(value):
+    bodies = []
+
+    def receive(request):
+        bodies.append(request.content)
+        return httpx.Response(200, json={})
+
+    client = exporter(receive)
+    with pytest.raises(ValueError, match="Out of range float values are not JSON compliant"):
+        client.trace(id=TRACE).generation(
+            name="failed",
+            level="ERROR",
+            start_time=START,
+            metadata={"litellm_call_id": "failed-call", "usage": {"total": value}},
+        )
+    client.shutdown()
+    assert bodies == []
+
+
 def test_registered_proxy_callback_selects_transport_after_prompt_initialization(monkeypatch):
     import asyncio
     import sys
