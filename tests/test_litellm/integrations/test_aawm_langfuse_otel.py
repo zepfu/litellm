@@ -47,7 +47,8 @@ def receipt_records(caplog, outcome):
     return [
         r
         for r in caplog.records
-        if r.name == RECEIPT_LOGGER and json.loads(r.getMessage()).get("langfuse_upload_outcome") == outcome
+        if r.name == RECEIPT_LOGGER
+        and (outcome is None or json.loads(r.getMessage()).get("langfuse_upload_outcome") == outcome)
     ]
 
 
@@ -154,7 +155,7 @@ def test_arbitrary_ids_are_deterministic_and_trace_scoped():
         (200, {"errors": [{"message": "private response"}]}),
     ],
 )
-def test_shutdown_retries_transient_error_without_replaying_partial_rejection(code, body, caplog):
+def test_shutdown_retries_transient_error_without_replaying_partial_rejection(code, body, caplog, receipt_channel):
     attempts = []
 
     def handler(request):
@@ -164,11 +165,12 @@ def test_shutdown_retries_transient_error_without_replaying_partial_rejection(co
         return httpx.Response(code, json=body)
 
     client = exporter(handler)
-    with caplog.at_level(logging.ERROR, logger="langfuse"):
+    with caplog.at_level(logging.ERROR, logger="langfuse"), caplog.at_level(logging.INFO, logger=RECEIPT_LOGGER):
         client.trace(id=TRACE).generation(name="generation", id="original", input="sensitive input", start_time=START)
         client.shutdown()
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert "delivery failed" in caplog.text
+    assert receipt_records(caplog, None) == []
     assert "private response" not in caplog.text and "sensitive input" not in caplog.text and TRACE not in caplog.text
 
 
@@ -444,7 +446,7 @@ def test_accepted_batch_receipt_is_info_only_and_contains_normalized_digests(cap
 
 
 @pytest.mark.parametrize("receipt,posts", [("complete", 1), ("partial", 1), ("unknown", 1), ("absent", 2)])
-def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt, posts):
+def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt_channel, receipt, posts):
     monkeypatch.setattr("litellm.integrations.langfuse.aawm_otel.time.sleep", lambda _: None)
     attempts = []
     reads = []
@@ -465,7 +467,7 @@ def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt, pos
         return httpx.Response(200, json={"data": data, "meta": {}})
 
     client = exporter(receive)
-    with caplog.at_level(logging.ERROR, logger="langfuse"):
+    with caplog.at_level(logging.ERROR, logger="langfuse"), caplog.at_level(logging.INFO, logger=RECEIPT_LOGGER):
         for value in ("first", "second"):
             client.trace(id=TRACE).generation(name="test", id=value, start_time=START)
         client.flush()
@@ -473,40 +475,20 @@ def test_timeout_reconciles_spans_before_retry(monkeypatch, caplog, receipt, pos
     assert len(attempts) == posts and attempts[0] == attempts[-1]
     assert reads and (receipt != "absent" or len(reads) == 2)
     assert ("delivery failed" in caplog.text) == (receipt in {"partial", "unknown"})
-    assert "sensitive" not in caplog.text and trace not in caplog.text
-
-
-def test_timeout_confirmation_receipt_distinguishes_observation_from_http_acceptance(
-    monkeypatch, caplog, receipt_channel
-):
-    monkeypatch.setattr("litellm.integrations.langfuse.aawm_otel.time.sleep", lambda _: None)
-    attempts = []
-    trace = otlp_trace_id(TRACE)
-
-    def receive(request):
-        if request.method == "POST":
-            attempts.append(request.content)
-            raise httpx.ReadTimeout("sensitive")
-        return httpx.Response(
-            200,
-            json={
-                "data": [{"traceId": trace, "id": otlp_span_id(trace, "only")}],
-                "meta": {},
-            },
-        )
-
-    client = exporter(receive)
-    with caplog.at_level(logging.INFO, logger=RECEIPT_LOGGER):
-        client.trace(id=TRACE).generation(name="test", id="only", start_time=START)
-        client.flush()
-        client.shutdown()
-    assert len(attempts) == 1
-    receipts = receipt_records(caplog, "observation_confirmed_after_timeout")
-    assert len(receipts) == 1
-    record = receipts[0]
-    assert record.levelname == "INFO"
-    payload = json.loads(record.getMessage())
-    assert payload["langfuse_upload_outcome"] == "observation_confirmed_after_timeout"
-    assert payload["langfuse_upload_trace_digests"] == [digest(trace)]
-    assert "delivery failed" not in caplog.text
+    confirmed = receipt_records(caplog, "observation_confirmed_after_timeout")
+    assert len(confirmed) == (1 if receipt == "complete" else 0)
+    if confirmed:
+        record = confirmed[0]
+        assert record.levelname == "INFO"
+        payload = json.loads(record.getMessage())
+        assert payload["langfuse_upload_trace_digests"] == [digest(trace)] * 2
+    expected_outcomes = {
+        "complete": ["observation_confirmed_after_timeout"],
+        "partial": [],
+        "unknown": [],
+        "absent": ["http_accepted"],
+    }[receipt]
+    assert [
+        json.loads(record.getMessage())["langfuse_upload_outcome"] for record in receipt_records(caplog, None)
+    ] == expected_outcomes
     assert "sensitive" not in caplog.text and trace not in caplog.text
