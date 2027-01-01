@@ -631,10 +631,15 @@ async def prepare_codex_alibaba_token_plan_adapter_route(
     )
     request_body["litellm_metadata"] = litellm_metadata
 
+    target_url = ALIBABA_TOKEN_PLAN_CHAT_COMPLETIONS_URL
+
+    def handle_exception(exc: Exception) -> None:
+        _mark_provider_returned(exc, target_url=target_url)
+
     return adapter_driver.CompletionAdapterRoutePlan(
         config=config,
         prepared_request_body=request_body,
-        target_url=ALIBABA_TOKEN_PLAN_CHAT_COMPLETIONS_URL,
+        target_url=target_url,
         api_key=ALIBABA_TOKEN_PLAN_CREDENTIAL_SENTINEL,
         api_base=ALIBABA_TOKEN_PLAN_API_BASE,
         client_requested_stream=bool(request_body.get("stream")),
@@ -646,7 +651,49 @@ async def prepare_codex_alibaba_token_plan_adapter_route(
             "upstream_model": upstream_model,
             "auto_review_schema": auto_review_schema,
         },
+        handle_exception=handle_exception,
     )
+
+
+def _mark_provider_returned(
+    exc: Exception,
+    *,
+    target_url: str,
+) -> None:
+    """Stamp provider-return evidence only from the real upstream response.
+
+    ``exception_type`` remaps the provider failure onto a ``litellm`` exception
+    whose ``response`` is a synthetic Vertex AI response with an empty body.
+    The real provider response survives only on ``__cause__``/``__context__``.
+    Only a 4xx/5xx response addressed to this adapter's endpoint counts, so the
+    synthetic response and an unrelated nested error cannot be mistaken for
+    an upstream reply.
+    """
+
+    import httpx
+
+    expected_url = httpx.URL(target_url)
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        response = getattr(current, "response", None)
+        try:
+            request = getattr(response, "request", None)
+        except RuntimeError:
+            request = None
+        response_url = getattr(request, "url", None)
+        response_status = getattr(response, "status_code", None)
+        if (
+            response_url is not None
+            and isinstance(response_status, int)
+            and 400 <= response_status <= 599
+            and httpx.URL(str(response_url)) == expected_url
+        ):
+            exc._aawm_provider_returned = True  # type: ignore[attr-defined]
+            exc.attempted_provider_call = True  # type: ignore[attr-defined]
+            return
+        current = current.__cause__ or current.__context__
 
 
 async def prepare_anthropic_alibaba_token_plan_adapter_route(

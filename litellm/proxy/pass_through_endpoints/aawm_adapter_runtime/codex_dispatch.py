@@ -511,6 +511,11 @@ def _direct_adapter_http_error(
     A mapped timeout becomes 504 and a mapped connection/internal failure becomes
     502. Each returned error preserves provider attribution for downstream
     route logging and failure classification.
+
+    ``provider_returned`` comes only from the adapter's ``handle_exception``
+    marker, which accepts a chained response addressed to the real upstream
+    endpoint. A mapped ``litellm`` exception's own ``response`` is synthetic and
+    is never treated as evidence of an upstream reply.
     """
 
     import litellm
@@ -546,12 +551,17 @@ def _direct_adapter_http_error(
             provider_returned=provider_returned,
         )
     if isinstance(exc, (litellm.InternalServerError, litellm.APIConnectionError)):
+        # ``InternalServerError`` means the provider replied with a 5xx; it
+        # is not evidence of a connection failure. ``APIConnectionError`` is
+        # the class with no upstream response. Keep one neutral client
+        # classification for both and let ``provider_returned`` carry the
+        # distinction for route logging.
         return _direct_adapter_http_exception(
             exc,
             status_code=502,
             error_type="upstream_error",
-            openai_code="upstream_connection_error",
-            message=f"{adapter_label} upstream connection failed.",
+            openai_code="upstream_error",
+            message=f"{adapter_label} upstream request failed.",
             provider_returned=provider_returned,
         )
     return None

@@ -496,13 +496,22 @@ upstream `error.code == "insufficient_quota"` reports quota exhaustion, and ever
 other 429 reports a generic rate limit. Z.AI reports a generic rate limit; its
 business codes and reset-after metadata stay on the exception for alias
 selection and quota observation. A mapped `litellm.Timeout` becomes 504. A
-mapped `litellm.InternalServerError` from an upstream connection failure becomes
-502. Each translated error carries `attempted_provider_call` and
-`provider_returned` so downstream route logging and failure classification see
-the same provider evidence as the original exception. The client-facing message
-is fixed and sanitized, and never includes the raw provider body. Stream and
-nonstream requests take the same boundary. Only these mapped classes are
-translated; other exceptions keep their existing behavior.
+mapped `litellm.InternalServerError` or `litellm.APIConnectionError` becomes 502
+with the neutral `upstream_error` class: the former means the provider replied
+with a 5xx, which does not establish a connection failure. Each translated
+error carries `attempted_provider_call` and `provider_returned` so downstream
+route logging and failure classification see the same provider evidence as the
+original exception.
+
+`provider_returned` is stamped only by the adapter's `handle_exception` hook,
+which walks the exception chain and accepts a 4xx/5xx response addressed to that
+adapter's real upstream endpoint. LiteLLM's mapped exception carries its own
+synthetic Vertex AI response on `.response`; the real provider response survives
+only on `__cause__`/`__context__`, and a synthetic response never counts as a
+provider return. The client-facing message is fixed and sanitized, and never
+includes the raw provider body. Stream and nonstream requests take the same
+boundary. Only these mapped classes are translated; other exceptions keep their
+existing behavior.
 
 The direct Grok billing passthrough endpoint has one additional degraded
 telemetry class. When `/grok/v1/billing` receives the known upstream `400`
