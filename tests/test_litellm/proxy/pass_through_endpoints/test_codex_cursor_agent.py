@@ -1514,7 +1514,7 @@ def test_cursor_codex_path_returns_native_function_call_and_replays_tool_history
     assert first_run["requestedModel"] == {
         "modelId": "grok-4.7",
         "parameters": [
-            {"id": "effort", "value": "high"},
+            {"id": "reasoning_effort", "value": "high"},
             {"id": "fast", "value": "false"},
         ],
     }
@@ -2153,8 +2153,14 @@ def test_cursor_retained_session_consumes_function_call_output_without_new_run(
         codex_candidate_calls._peek_cursor_replay_state("resp-retained")
 
 
+@pytest.mark.parametrize(
+    "include_status",
+    [False, True],
+    ids=["legacy", "completed"],
+)
 def test_cursor_retained_full_history_accepts_idless_function_call_output(
     monkeypatch: pytest.MonkeyPatch,
+    include_status: bool,
 ) -> None:
     class FakeRetainedSession:
         def __init__(self) -> None:
@@ -2236,6 +2242,7 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
                 "name": "exec_command",
                 "arguments": '{"cmd":"read"}',
                 "call_id": "read-call",
+                "status": "completed",
             },
             {
                 "type": "function_call_output",
@@ -2244,6 +2251,8 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
             },
         ],
     }
+    if not include_status:
+        body["input"][1].pop("status")
     assert set(body["input"][2]) == {"type", "call_id", "output"}
 
     response = asyncio.run(
@@ -2264,6 +2273,9 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
     assert session.outputs == [
         [("read-call", "LITELLM_CURSOR_READ_V1:envelope")]
     ]
+    assert body["input"][1].get("status") == (
+        "completed" if include_status else None
+    )
 
 
 def test_cursor_function_call_output_missing_metadata_keeps_id_pairing() -> None:
@@ -2625,16 +2637,24 @@ def test_cursor_fresh_replay_dispatch_canonicalizes_stock_codex_output_metadata(
     [False, True],
     ids=["metadata-omitted", "metadata-present"],
 )
+@pytest.mark.parametrize(
+    "include_status",
+    [False, True],
+    ids=["legacy", "completed"],
+)
 def test_cursor_fresh_replay_dispatch_accepts_stock_codex_full_history(
     function_call_item_id: str,
     function_call_call_id: str,
     include_metadata: bool,
+    include_status: bool,
 ) -> None:
     body = _stock_codex_full_history_body(
         include_metadata=include_metadata,
         function_call_item_id=function_call_item_id,
         function_call_call_id=function_call_call_id,
     )
+    if include_status:
+        body["input"][4]["status"] = "completed"
     expected_item_keys = [
         {"type", "id", "role", "content"},
         {"type", "id", "role", "content"},
@@ -2643,6 +2663,8 @@ def test_cursor_fresh_replay_dispatch_accepts_stock_codex_full_history(
         {"type", "id", "name", "arguments", "call_id"},
         {"type", "id", "call_id", "output"},
     ]
+    if include_status:
+        expected_item_keys[4].add("status")
     if include_metadata:
         expected_item_keys = [
             item_keys | {"internal_chat_message_metadata_passthrough"}
@@ -2710,6 +2732,7 @@ def test_cursor_fresh_replay_dispatch_accepts_stock_codex_full_history(
     ]
     assert all(
         "id" not in item
+        and "status" not in item
         and "internal_chat_message_metadata_passthrough" not in item
         for item in rebuilt["input"]
     )
@@ -3461,6 +3484,7 @@ def test_cursor_fresh_replay_dispatch_rejects_provider_owned_full_history() -> N
             "id_shape",
         ),
         (2, {"unexpected": "value"}, "item_key_set"),
+        (4, {"status": "in_progress"}, "item_key_set"),
         (
             2,
             {
@@ -3483,6 +3507,7 @@ def test_cursor_fresh_replay_dispatch_rejects_provider_owned_full_history() -> N
         "nonnumeric-function-call-id-suffix",
         "noncanonical-function-call-id-uuid",
         "unknown-item-key",
+        "unproven-function-call-status",
         "invalid-present-metadata",
     ],
 )

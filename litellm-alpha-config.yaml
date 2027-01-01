@@ -24,6 +24,18 @@ model_list:
       base_model: "mistralai/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
+  - model_name: "openai/text-embedding-3-small"
+    litellm_params:
+      model: "openai/text-embedding-3-small"
+      api_key: "os.environ/OPENAI_API_KEY"
+    model_info:
+      mode: embedding
+  - model_name: "openai/text-embedding-3-large"
+    litellm_params:
+      model: "openai/text-embedding-3-large"
+      api_key: "os.environ/OPENAI_API_KEY"
+    model_info:
+      mode: embedding
   - model_name: "tei-medcpt-article"
     litellm_params:
       model: "local_embed/tei-medcpt-article"
