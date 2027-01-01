@@ -6797,7 +6797,7 @@ async def openai_proxy_route(  # noqa: PLR0915
     is_grok_native_oauth_request = False
     direct_nous_adapter_model: Optional[str] = None
     direct_zai_coding_plan_model: Optional[str] = None
-    direct_cursor_agent_model: Optional[str] = None
+    direct_cursor_agent_model: str | None = None
     is_codex_auto_agent_alias_request = False
     if request.method == "POST":
         request_body = await get_request_body(request)

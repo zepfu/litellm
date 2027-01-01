@@ -453,7 +453,7 @@ def _resolve_codex_nous_chat_completions_adapter_model(
 def _resolve_codex_cursor_agent_adapter_model(
     request_body: dict[str, Any],
     endpoint: str,
-) -> Optional[str]:
+) -> str | None:
     if not _is_openai_responses_endpoint(endpoint):
         return None
     requested_model = request_body.get("model")

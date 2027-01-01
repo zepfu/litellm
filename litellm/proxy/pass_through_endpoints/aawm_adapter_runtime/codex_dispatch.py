@@ -81,7 +81,7 @@ if TYPE_CHECKING:
     ) -> Optional[str]: ...
     def _resolve_codex_cursor_agent_adapter_model(
         request_body: dict[str, Any], *, endpoint: str
-    ) -> Optional[str]: ...
+    ) -> str | None: ...
     async def _handle_codex_opencode_go_adapter_route(
         *,
         endpoint: str,
@@ -835,16 +835,7 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
         metadata["codex_auto_agent_selected_route_family"] = route_family
         return body
 
-    resolve_cursor_agent = globals().get("_resolve_codex_cursor_agent_adapter_model")
-    if not callable(resolve_cursor_agent):
-        from litellm.proxy.pass_through_endpoints.aawm_adapter_runtime import (
-            model_resolution as _cursor_model_resolution,
-        )
-
-        resolve_cursor_agent = (
-            _cursor_model_resolution._resolve_codex_cursor_agent_adapter_model
-        )
-    cursor_agent_adapter_model = resolve_cursor_agent(
+    cursor_agent_adapter_model = _resolve_codex_cursor_agent_adapter_model(
         prepared_request_body,
         endpoint=endpoint,
     )
