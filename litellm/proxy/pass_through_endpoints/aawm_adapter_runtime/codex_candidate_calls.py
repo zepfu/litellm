@@ -5228,12 +5228,19 @@ def _cursor_replay_stock_codex_message_item(
                 item=item,
             )
         part = dict(raw_part)
+        allowed_part_keys = {"type", "text"}
         if (
-            set(part) != {"type", "text"}
+            role == "assistant"
+            and part.get("type") == "output_text"
+            and part.get("annotations") == []
+        ):
+            allowed_part_keys.add("annotations")
+        if (
+            set(part) != allowed_part_keys
             or part.get("type") != expected_content_type
             or not isinstance(part.get("text"), str)
         ):
-            if set(part) != {"type", "text"}:
+            if set(part) != allowed_part_keys:
                 reason = "content_part_keys"
             elif part.get("type") != expected_content_type:
                 reason = "content_part_type"

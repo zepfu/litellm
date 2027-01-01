@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from types import SimpleNamespace
 from typing import Any, Union, get_args
@@ -343,6 +344,7 @@ def _stock_codex_full_history_body(
                     {
                         "type": "output_text",
                         "text": "I will run pwd first.",
+                        "annotations": [],
                     }
                 ],
                 "internal_chat_message_metadata_passthrough": {
@@ -2223,24 +2225,28 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
 
     owner_scope = ("owner-cache", "owner-id")
     session = FakeRetainedSession()
-    prior_messages = [
-        {"role": "user", "content": "run the requested read"},
-        {"role": "assistant", "content": "I will run the requested read."},
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "id": "read-call",
-                    "type": "function",
-                    "function": {
-                        "name": "exec_command",
-                        "arguments": '{"cmd":"read"}',
-                    },
-                }
-            ],
-        },
-    ]
+    user_message = {"role": "user", "content": "run the requested read"}
+    result = CursorAgentRunResult(
+        text="I will run the requested read.",
+        tool_calls=[
+            {
+                "id": "fc_read-call",
+                "call_id": "read-call",
+                "name": "exec_command",
+                "arguments": '{"cmd":"read"}',
+            }
+        ],
+        turn_ended=False,
+    )
+    emitted_output = codex_candidate_calls._cursor_responses_response_body(
+        model="work",
+        result=result,
+    )["output"]
+    prior_messages = codex_candidate_calls._cursor_messages_with_result_tool_calls(
+        [user_message],
+        result.tool_calls,
+        result.text,
+    )
     codex_candidate_calls._store_cursor_replay_state(
         "resp-retained-full-history",
         messages=prior_messages,
@@ -2261,27 +2267,8 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
     body = {
         "model": "work",
         "input": [
-            {"role": "user", "content": "run the requested read"},
-            {
-                "type": "message",
-                "id": "msg_resp_277feeae9f69433ab4e4ef2597a25db8",
-                "role": "assistant",
-                "status": "completed",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": "I will run the requested read.",
-                    }
-                ],
-            },
-            {
-                "type": "function_call",
-                "id": "fc_read-call",
-                "name": "exec_command",
-                "arguments": '{"cmd":"read"}',
-                "call_id": "read-call",
-                "status": "completed",
-            },
+            user_message,
+            *copy.deepcopy(emitted_output),
             {
                 "type": "function_call_output",
                 "call_id": "read-call",
@@ -2318,6 +2305,7 @@ def test_cursor_retained_full_history_accepts_idless_function_call_output(
     assert body["input"][2].get("status") == (
         "completed" if include_status else None
     )
+    assert body["input"][1]["content"][0]["annotations"] == []
 
 
 def test_cursor_function_call_output_missing_metadata_keeps_id_pairing() -> None:
@@ -3181,6 +3169,24 @@ def test_cursor_fresh_replay_dispatch_rejects_ohmypi_non_string_function_output(
         expected_reason="output_not_string",
         secret_values=("structured", "child-output"),
     )
+
+
+@pytest.mark.parametrize(
+    ("item_index", "annotations"),
+    [
+        (3, [{"type": "url_citation", "url": "https://example.com"}]),
+        (2, []),
+    ],
+    ids=["assistant-nonempty", "user-empty"],
+)
+def test_cursor_fresh_replay_dispatch_rejects_unsafe_stock_annotations(
+    item_index: int,
+    annotations: Any,
+) -> None:
+    body = _stock_codex_full_history_body()
+    body["input"][item_index]["content"][0]["annotations"] = annotations
+
+    _assert_fresh_replay_fail_closed(body, expected_reason="content_part_keys")
 
 
 def test_cursor_fresh_replay_dispatch_accepts_ohmypi_live_38_function_call_pairs() -> (
