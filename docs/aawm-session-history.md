@@ -2996,6 +2996,14 @@ receipt checks finished, causing a replay. After an upload read timeout,
 the exporter checks the project’s v2 observations for the exact span IDs.
 It retries only after two complete reads show none of the batch. A partial
 or unconfirmed receipt produces a terminal diagnostic for reconciliation.
+Each accepted batch also emits a runtime INFO receipt on the existing
+`litellm.proxy.aawm_route_rollup_observation` logger. Its JSON message carries
+`event=langfuse_otlp_batch_receipt`, `langfuse_upload_outcome` and only the
+normalized `langfuse_upload_trace_digests`. `http_accepted` means Langfuse
+returned HTTP 200 without a rejection. `observation_confirmed_after_timeout`
+means the POST timed out and the subsequent observation read matched every
+span, so acceptance is proven by observation rather than by an HTTP response.
+The receipt is below ERROR level and does not enter the AAWM error intake.
 A stalled endpoint can still exhaust the bounded queue. During a web
 restart, connection failures before transmission get up to 13 attempts with
 about a minute of backoff. Shutdown drains the queue without extending the
