@@ -239,6 +239,16 @@ metadata with `zai_business_code`, `zai_throttle_kind` and
 `zai_reset_after_seconds` when available. Calls outside this admission
 path are absent from the count.
 
+## Luna and Sol routing
+
+For direct OpenAI API billing on alpha, send `POST /v1/responses` on port
+`4011` with `openai/gpt-6-luna` or `openai/gpt-6.2-sol`. These deployments use
+the proxy's `OPENAI_API_KEY`.
+
+Keep existing Codex clients on `POST /openai_passthrough/v1/responses` with
+`gpt-6-luna` or `gpt-6.2-sol`. Those requests use managed OAuth and have no
+API key fallback.
+
 ## OpenAI embeddings
 
 Send `POST /v1/embeddings` to alpha on port `4011` with
