@@ -5,7 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import Response
+from fastapi import HTTPException, Response
 from starlette.requests import Request
 
 from litellm.proxy._types import UserAPIKeyAuth
@@ -108,6 +108,41 @@ async def test_direct_cursor_responses_uses_cursor_adapter(
     assert guard.await_args.kwargs["alias_model"] == model
 
 
+@pytest.mark.asyncio
+async def test_cursor_responses_subpath_fails_closed_before_credential_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = {"model": "cursor_agent/composer-2.5", "input": "hello"}
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai_passthrough/responses/compact",
+            "headers": [(b"x-codex-thread-id", b"stock-thread")],
+            "query_string": b"",
+        }
+    )
+    # Inventory makes every explicit Responses model an OpenAI credential
+    # candidate, which is exactly the leak this guard must precede.
+    monkeypatch.setenv("LITELLM_CODEX_OAUTH_INVENTORY", "{}")
+    monkeypatch.setattr(host, "get_request_body", AsyncMock(return_value=body))
+    inventory = AsyncMock(side_effect=AssertionError("Unsupported Cursor operation cannot bind OpenAI credentials"))
+    monkeypatch.setattr(codex_oauth, "select_and_bind_direct_codex_oauth_inventory", inventory)
+    credentials = MagicMock(side_effect=AssertionError("Unsupported Cursor operation cannot select OpenAI API keys"))
+    monkeypatch.setattr(host.passthrough_endpoint_router, "get_credentials", credentials)
+    native = AsyncMock(side_effect=AssertionError("Unsupported Cursor operation cannot reach the Cursor adapter"))
+    monkeypatch.setattr(host, "_perform_codex_auto_agent_cursor_agent_request", native)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await host.openai_proxy_route("responses/compact", request, Response(), UserAPIKeyAuth())
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["error"]["code"] == "aawm_cursor_agent_unsupported_responses_operation"
+    inventory.assert_not_awaited()
+    credentials.assert_not_called()
+    native.assert_not_awaited()
+
+
 def test_direct_cursor_resolution_is_exact_and_responses_only() -> None:
     resolve = host._resolve_codex_cursor_agent_adapter_model
 
@@ -119,3 +154,4 @@ def test_direct_cursor_resolution_is_exact_and_responses_only() -> None:
     assert resolve({"model": "cursor_agent/unknown"}, endpoint="/v1/responses") is None
     assert resolve({"model": "cursor_agent/"}, endpoint="/v1/responses") is None
     assert resolve({"model": "cursor_agent/composer-2.5"}, endpoint="/v1/chat/completions") is None
+    assert resolve({"model": "cursor_agent/composer-2.5"}, endpoint="responses/compact") is not None
