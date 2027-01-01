@@ -164,8 +164,9 @@ _HOST_FUNCTION_NAMES = (
     "_consult_codex_nested_session_owner",
     "_ensure_codex_nested_session_owner_pre_egress",
     "_finalize_nested_session_owner_lease",
-    "_alibaba_direct_route_rate_limit_error",
-    "_alibaba_direct_route_upstream_error_code",
+    "_direct_adapter_http_error",
+    "_direct_adapter_http_exception",
+    "_direct_adapter_upstream_error_code",
 )
 
 
@@ -490,44 +491,111 @@ async def _ensure_codex_nested_session_owner_pre_egress(
     )
 
 
-def _alibaba_direct_route_rate_limit_error(
+def _direct_adapter_http_error(
     exc: Exception,
+    *,
+    adapter_label: str,
 ) -> HTTPException | None:
-    """Translate the mapped Alibaba 429 into a FastAPI-safe HTTP error.
+    """Translate a mapped direct-adapter provider failure for FastAPI.
 
-    ``litellm.acompletion`` remaps the provider 429 to ``litellm.RateLimitError``,
-    which ``openai_proxy_route`` does not catch. The raw exception then escapes
-    to Hypercorn as ``Error in ASGI Framework`` and the client receives a 500.
-    Only the structured upstream ``error.code == "insufficient_quota"`` is
-    quota exhaustion. Every other 429 stays a generic rate limit. The client
-    receives a fixed sanitized message either way.
+    ``litellm.acompletion`` remaps provider failures to ``litellm`` exceptions.
+    ``openai_proxy_route`` catches only ``HTTPException``, ``ProxyException`` and
+    ``XaiOAuthIdentityMismatchError``, so an unhandled mapped exception escapes to
+    Hypercorn as ``Error in ASGI Framework`` and the client receives a statusless
+    500. Only the classes evidenced on the direct Alibaba and Z.AI routes are
+    translated. Anything else keeps its existing behavior.
+
+    A provider 429 stays a 429. Alibaba keeps the ALI-032 quota-versus-throttle
+    split and its fixed sanitized messages. Z.AI keeps the provider's own
+    sanitized message class because its business codes carry the reset semantics.
+    A mapped timeout becomes 504 and a mapped connection/internal failure becomes
+    502. Each returned error preserves provider attribution for downstream
+    route logging and failure classification.
     """
 
     import litellm
 
-    if not isinstance(exc, litellm.RateLimitError):
-        return None
-    upstream_code = _alibaba_direct_route_upstream_error_code(exc)
-    if upstream_code == "insufficient_quota":
-        openai_code = "insufficient_quota"
-        message = "Alibaba Token Plan quota is exhausted."
-    else:
-        openai_code = "rate_limit_exceeded"
-        message = "Alibaba Token Plan rate limit exceeded."
-    return HTTPException(
-        status_code=429,
+    provider_returned = getattr(exc, "_aawm_provider_returned", False) is True
+    if isinstance(exc, litellm.RateLimitError):
+        if adapter_label == "Alibaba Token Plan":
+            upstream_code = _direct_adapter_upstream_error_code(exc)
+            if upstream_code == "insufficient_quota":
+                openai_code = "insufficient_quota"
+                message = "Alibaba Token Plan quota is exhausted."
+            else:
+                openai_code = "rate_limit_exceeded"
+                message = "Alibaba Token Plan rate limit exceeded."
+        else:
+            openai_code = "rate_limit_exceeded"
+            message = f"{adapter_label} rate limit exceeded."
+        return _direct_adapter_http_exception(
+            exc,
+            status_code=429,
+            error_type="rate_limit_error",
+            openai_code=openai_code,
+            message=message,
+            provider_returned=provider_returned,
+        )
+    if isinstance(exc, litellm.Timeout):
+        return _direct_adapter_http_exception(
+            exc,
+            status_code=504,
+            error_type="timeout_error",
+            openai_code="upstream_timeout",
+            message=f"{adapter_label} request timed out.",
+            provider_returned=provider_returned,
+        )
+    if isinstance(exc, (litellm.InternalServerError, litellm.APIConnectionError)):
+        return _direct_adapter_http_exception(
+            exc,
+            status_code=502,
+            error_type="upstream_error",
+            openai_code="upstream_connection_error",
+            message=f"{adapter_label} upstream connection failed.",
+            provider_returned=provider_returned,
+        )
+    return None
+
+
+def _direct_adapter_http_exception(
+    exc: Exception,
+    *,
+    status_code: int,
+    error_type: str,
+    openai_code: str,
+    message: str,
+    provider_returned: bool,
+) -> HTTPException:
+    """Build a sanitized client error that keeps provider attribution."""
+
+    http_exc = HTTPException(
+        status_code=status_code,
         detail={
             "error": {
                 "message": message,
-                "type": "rate_limit_error",
+                "type": error_type,
                 "code": openai_code,
-            }
+            },
+            "provider_returned": provider_returned,
+            "attempted_provider_call": True,
         },
     )
+    # ``openai_proxy_route`` reads these from the exception first and the
+    # detail mapping second. Set both so the translated error keeps the same
+    # provider-return and attempt evidence the original carried.
+    http_exc.attempted_provider_call = True
+    http_exc._aawm_provider_returned = provider_returned
+    for field in (
+        "_aawm_zai_reset_after_seconds",
+        "_aawm_zai_business_code",
+    ):
+        if hasattr(exc, field):
+            setattr(http_exc, field, getattr(exc, field))
+    return http_exc
 
 
-def _alibaba_direct_route_upstream_error_code(exc: Exception) -> str | None:
-    """Read ``error.code`` from the real Alibaba 429 on the exception chain.
+def _direct_adapter_upstream_error_code(exc: Exception) -> str | None:
+    """Read ``error.code`` from the real upstream 429 on the exception chain.
 
     ``litellm.RateLimitError.response`` is a synthetic Vertex AI response. The
     real provider response survives only on ``__cause__``/``__context__``.
@@ -1066,7 +1134,9 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
             )
         except Exception as _exc:
             await _finalize_nested_session_owner_lease(request, exc=_exc)
-            _http_exc = _alibaba_direct_route_rate_limit_error(_exc)
+            _http_exc = _direct_adapter_http_error(
+                _exc, adapter_label="Alibaba Token Plan"
+            )
             if _http_exc is None:
                 raise
             raise _http_exc from _exc
@@ -1118,7 +1188,12 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
             )
         except Exception as _exc:
             await _finalize_nested_session_owner_lease(request, exc=_exc)
-            raise
+            _http_exc = _direct_adapter_http_error(
+                _exc, adapter_label="Z.AI Coding Plan"
+            )
+            if _http_exc is None:
+                raise
+            raise _http_exc from _exc
         await _finalize_nested_session_owner_lease(request, _resp)
         return _resp
 

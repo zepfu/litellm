@@ -483,6 +483,27 @@ redaction requirements. Alias candidate routes retain their own fallback,
 cooldown, and candidate-unavailable logging semantics rather than adopting the
 direct-route presentation.
 
+### Direct Alibaba and Z.AI provider failures
+
+Direct Alibaba Token Plan and Z.AI Coding Plan adapter routes translate the
+mapped `litellm` provider failures that `openai_proxy_route` does not catch.
+Without this boundary, a provider 429 or transport failure escapes to Hypercorn
+as `Error in ASGI Framework`, the client receives a statusless 500, and the
+history row loses its status. The boundary preserves the upstream class.
+
+A provider 429 stays a 429. Alibaba keeps the ALI-032 split: only the structured
+upstream `error.code == "insufficient_quota"` reports quota exhaustion, and every
+other 429 reports a generic rate limit. Z.AI reports a generic rate limit; its
+business codes and reset-after metadata stay on the exception for alias
+selection and quota observation. A mapped `litellm.Timeout` becomes 504. A
+mapped `litellm.InternalServerError` from an upstream connection failure becomes
+502. Each translated error carries `attempted_provider_call` and
+`provider_returned` so downstream route logging and failure classification see
+the same provider evidence as the original exception. The client-facing message
+is fixed and sanitized, and never includes the raw provider body. Stream and
+nonstream requests take the same boundary. Only these mapped classes are
+translated; other exceptions keep their existing behavior.
+
 The direct Grok billing passthrough endpoint has one additional degraded
 telemetry class. When `/grok/v1/billing` receives the known upstream `400`
 timeout/cancel body (`The operation was cancelled` / `Timeout expired`), the
