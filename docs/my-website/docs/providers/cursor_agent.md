@@ -99,6 +99,9 @@ print(response)
 Supported first slugs: `composer-2.5`, `cursor-grok-4.7-high`. Catalog keys
 are `cursor_agent/composer-2.5` and `cursor_agent/cursor-grok-4.7-high`.
 
+The `cursor-grok-4.7-high` selector resolves to `grok-4.7` with the native
+`reasoning_effort=high` parameter. It does not change the published model ID.
+
 Composer 2.5 standard is not Fast (`composer-2.5-fast`) and is not xAI
 `grok-composer-2.5-fast`. Cursor Grok 4.7 is not `oa_xai/grok-4.6` or
 `xai/grok-4.6`. Alias YAML uses `provider: cursor_agent` with

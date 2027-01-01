@@ -333,7 +333,7 @@ def test_requested_model_translates_cursor_catalog_selector():
     assert request["runRequest"]["requestedModel"] == {
         "modelId": "grok-4.7",
         "parameters": [
-            {"id": "effort", "value": "high"},
+            {"id": "reasoning_effort", "value": "high"},
             {"id": "fast", "value": "false"},
         ],
     }
