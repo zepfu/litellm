@@ -1144,6 +1144,24 @@ async def try_dispatch_codex_request(  # noqa: PLR0915
             model=alibaba_token_plan_adapter_model,
             route_family="codex_alibaba_token_plan_chat_completions_adapter",
         )
+        canonical_thread_id = (
+            _sa.get_request_codex_memory_consolidation_base_session_identity(request)
+            or _sid
+        )
+        if canonical_thread_id is not None:
+            from litellm.proxy.pass_through_endpoints.aawm_request_policy.observability_metadata import (
+                _merge_litellm_metadata,
+            )
+
+            prepared_request_body = _merge_litellm_metadata(
+                prepared_request_body,
+                extra_fields={
+                    "canonical_thread_id": canonical_thread_id,
+                    "session_id": canonical_thread_id,
+                },
+            )
+            if prepared_request_body is not request_body:
+                _safe_set_request_parsed_body(request, prepared_request_body)
 
         # Imported inside the rebound function so a tiny host dict still
         # reaches the real helper. A block happens before the pre-egress

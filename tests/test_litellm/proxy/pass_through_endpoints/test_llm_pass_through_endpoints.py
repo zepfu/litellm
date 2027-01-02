@@ -29810,6 +29810,9 @@ class TestOpenAIPassthroughRoute:
         self, monkeypatch, endpoint
     ):
         """Configured OpenAI inventory must not capture explicit Alibaba."""
+        from litellm.integrations.aawm_agent_identity import (
+            _build_session_history_record,
+        )
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
             codex_oauth,
@@ -29903,6 +29906,31 @@ class TestOpenAIPassthroughRoute:
                 native.await_args.kwargs["adapter_model"]
                 == "alibaba_token_plan/qwen4-max"
             )
+            metadata = native.await_args.kwargs["prepared_request_body"][
+                "litellm_metadata"
+            ]
+            history_record = _build_session_history_record(
+                kwargs={
+                    "model": native.await_args.kwargs["adapter_model"],
+                    "custom_llm_provider": "openai",
+                    "call_type": "acompletion",
+                    "litellm_call_id": "direct-alibaba-trace",
+                    "litellm_params": {"metadata": metadata},
+                },
+                result={
+                    "usage": {
+                        "prompt_tokens": 4,
+                        "completion_tokens": 2,
+                        "total_tokens": 6,
+                    }
+                },
+                start_time=None,
+                end_time=None,
+            )
+            assert history_record is not None
+            assert history_record["session_id"] == "stock-thread"
+            assert history_record["provider"] == "alibaba_token_plan"
+            assert history_record["model"] == body["model"]
         else:
             with pytest.raises(HTTPException) as exc_info:
                 await openai_proxy_route(
