@@ -500,6 +500,7 @@ class BaseOpenAIPassThroughHandler:
         direct_zai_coding_plan_request: bool = False,
         direct_nous_request: bool = False,
         direct_cursor_agent_request: bool = False,
+        direct_alibaba_token_plan_request: bool = False,
     ):
         rt = BaseOpenAIPassThroughHandler._get_runtime()
         direct_nous_request = (
@@ -512,6 +513,10 @@ class BaseOpenAIPassThroughHandler:
         )
         direct_cursor_agent_request = (
             direct_cursor_agent_request
+            and custom_llm_provider == litellm.LlmProviders.OPENAI
+        )
+        direct_alibaba_token_plan_request = (
+            direct_alibaba_token_plan_request
             and custom_llm_provider == litellm.LlmProviders.OPENAI
         )
 
@@ -608,6 +613,7 @@ class BaseOpenAIPassThroughHandler:
                 or direct_nous_request
                 or direct_zai_coding_plan_request
                 or direct_cursor_agent_request
+                or direct_alibaba_token_plan_request
             )
             codex_auto_agent_alias_model = (
                 rt.resolve_codex_auto_agent_alias_model_fn(
@@ -628,6 +634,7 @@ class BaseOpenAIPassThroughHandler:
                 and not direct_nous_request
                 and not direct_zai_coding_plan_request
                 and not direct_cursor_agent_request
+                and not direct_alibaba_token_plan_request
                 and not is_managed_oa_xai_request
                 and not (is_responses_endpoint and is_grok_native_model)
             ):
@@ -682,6 +689,12 @@ class BaseOpenAIPassThroughHandler:
                     )
 
                     route_family = CODEX_CURSOR_AGENT_AISERVER.route_family
+                elif direct_alibaba_token_plan_request:
+                    from litellm.proxy.pass_through_endpoints.aawm_alias_routing.adapter_config import (
+                        CODEX_ALIBABA_TOKEN_PLAN,
+                    )
+
+                    route_family = CODEX_ALIBABA_TOKEN_PLAN.route_family
                 codex_route_host_attribution = (
                     await rt.resolve_auto_agent_alias_route_host_attribution_fn(request)
                 )
@@ -904,6 +917,11 @@ class BaseOpenAIPassThroughHandler:
                         raise HTTPException(
                             status_code=502,
                             detail="Cursor Agent adapter did not handle the direct request.",
+                        )
+                    if direct_alibaba_token_plan_request:
+                        raise HTTPException(
+                            status_code=502,
+                            detail="Alibaba Token Plan adapter did not handle the direct request.",
                         )
                     if direct_go_model is not None:
                         # The dispatcher did not consume a supported Go claim.

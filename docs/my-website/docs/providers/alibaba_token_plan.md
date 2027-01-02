@@ -158,6 +158,12 @@ uses `anthropic_alibaba_token_plan_chat_completions_adapter`. Both preserve the
 inbound alias in observability metadata while sending only the resolved
 provider model upstream.
 
+Direct Codex Responses requests for `alibaba_token_plan/...` use the Alibaba
+adapter without selecting OpenAI OAuth inventory or an OpenAI API key. Route
+and session history remain attributed to Alibaba when OpenAI inventory is
+enabled. Existing direct admission and session-owner lease behavior still
+applies.
+
 ### Auto-review structured output
 
 For schema-bearing Codex auto-review requests routed to Alibaba Token Plan,

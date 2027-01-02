@@ -29805,6 +29805,105 @@ class TestOpenAIPassthroughRoute:
         )
 
     @pytest.mark.asyncio
+    async def test_alibaba_direct_responses_skips_openai_inventory_and_credentials(
+        self, monkeypatch
+    ):
+        """Configured OpenAI inventory must not capture explicit Alibaba."""
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.pass_through_endpoints.aawm_alias_routing import (
+            codex_oauth,
+            selection,
+            session_affinity,
+        )
+
+        monkeypatch.setenv("LITELLM_CODEX_OAUTH_INVENTORY", "{}")
+        body = {"model": "alibaba_token_plan/qwen4-max", "input": "hello"}
+        monkeypatch.setattr(
+            llm_passthrough_endpoints,
+            "get_request_body",
+            AsyncMock(return_value=body),
+        )
+        monkeypatch.setattr(
+            llm_passthrough_endpoints,
+            "maybe_proxy_muse_code_responses",
+            AsyncMock(return_value=None),
+        )
+        monkeypatch.setattr(
+            llm_passthrough_endpoints,
+            "_aresolve_auto_agent_alias_route_host_attribution",
+            AsyncMock(return_value={}),
+        )
+        openai_auth = MagicMock(
+            side_effect=AssertionError("Direct Alibaba cannot select OpenAI auth")
+        )
+        monkeypatch.setattr(
+            codex_oauth,
+            "select_and_bind_direct_codex_oauth_inventory",
+            AsyncMock(side_effect=openai_auth),
+        )
+        monkeypatch.setattr(
+            codex_oauth,
+            "_load_bound_codex_oauth_auth",
+            AsyncMock(side_effect=openai_auth),
+        )
+        credentials = MagicMock(
+            side_effect=AssertionError("Direct Alibaba cannot select OpenAI keys")
+        )
+        monkeypatch.setattr(
+            llm_passthrough_endpoints.passthrough_endpoint_router,
+            "get_credentials",
+            credentials,
+        )
+        passthrough = MagicMock(
+            side_effect=AssertionError("Direct Alibaba cannot use OpenAI passthrough")
+        )
+        monkeypatch.setattr(
+            llm_passthrough_endpoints, "create_pass_through_route", passthrough
+        )
+        monkeypatch.setattr(
+            session_affinity,
+            "get_session_owner_record",
+            AsyncMock(return_value=(None, "stock-thread", None)),
+        )
+        guard = AsyncMock()
+        monkeypatch.setattr(
+            session_affinity, "ensure_session_owner_guard_for_request", guard
+        )
+        monkeypatch.setattr(
+            selection,
+            "alibaba_token_plan_direct_route_admission",
+            AsyncMock(return_value={"admit": True}),
+        )
+        native_response = Response(content=b"native Alibaba")
+        native = AsyncMock(return_value=native_response)
+        monkeypatch.setattr(
+            llm_passthrough_endpoints,
+            "_handle_codex_alibaba_token_plan_adapter_route",
+            native,
+        )
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/openai_passthrough/responses",
+                "headers": [(b"x-codex-thread-id", b"stock-thread")],
+                "query_string": b"",
+            }
+        )
+
+        response = await openai_proxy_route(
+            "responses", request, Response(), UserAPIKeyAuth()
+        )
+
+        assert response is native_response
+        native.assert_awaited_once()
+        assert native.await_args.kwargs["adapter_model"] == "alibaba_token_plan/qwen4-max"
+        codex_oauth.select_and_bind_direct_codex_oauth_inventory.assert_not_awaited()
+        codex_oauth._load_bound_codex_oauth_auth.assert_not_awaited()
+        credentials.assert_not_called()
+        passthrough.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("error_code", "error_type"),
         [

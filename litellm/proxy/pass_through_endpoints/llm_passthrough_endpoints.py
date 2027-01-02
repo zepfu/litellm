@@ -6798,6 +6798,7 @@ async def openai_proxy_route(  # noqa: PLR0915
     direct_nous_adapter_model: Optional[str] = None
     direct_zai_coding_plan_model: Optional[str] = None
     direct_cursor_agent_model: str | None = None
+    direct_alibaba_token_plan_model: str | None = None
     is_codex_auto_agent_alias_request = False
     if request.method == "POST":
         request_body = await get_request_body(request)
@@ -6837,6 +6838,11 @@ async def openai_proxy_route(  # noqa: PLR0915
             )
             direct_cursor_agent_model = _resolve_codex_cursor_agent_adapter_model(
                 request_body, endpoint=endpoint
+            )
+            direct_alibaba_token_plan_model = (
+                _resolve_codex_alibaba_token_plan_adapter_model(
+                    request_body, endpoint=endpoint
+                )
             )
         elif (
             _is_openai_responses_endpoint(endpoint)
@@ -6901,6 +6907,9 @@ async def openai_proxy_route(  # noqa: PLR0915
         use_direct_codex_oauth_inventory or _request_uses_codex_native_auth(request)
     )
     direct_cursor_agent_request = direct_cursor_agent_model is not None
+    direct_alibaba_token_plan_request = direct_alibaba_token_plan_model is not None and (
+        use_direct_codex_oauth_inventory or _request_uses_codex_native_auth(request)
+    )
     if (
         is_oa_xai_request
         or is_grok_native_oauth_request
@@ -6908,6 +6917,7 @@ async def openai_proxy_route(  # noqa: PLR0915
         or direct_nous_request
         or direct_zai_coding_plan_request
         or direct_cursor_agent_request
+        or direct_alibaba_token_plan_request
     ):
         use_direct_codex_oauth_inventory = False
     direct_codex_terminal_route = use_direct_codex_oauth_inventory and (
@@ -6937,6 +6947,7 @@ async def openai_proxy_route(  # noqa: PLR0915
         or direct_nous_request
         or direct_zai_coding_plan_request
         or direct_cursor_agent_request
+        or direct_alibaba_token_plan_request
     ):
         base_target_url = os.getenv("CHATGPT_API_BASE") or CHATGPT_API_BASE
     elif use_direct_codex_oauth_inventory:
@@ -7018,6 +7029,7 @@ async def openai_proxy_route(  # noqa: PLR0915
                 direct_zai_coding_plan_request=direct_zai_coding_plan_request,
                 direct_nous_request=direct_nous_request,
                 direct_cursor_agent_request=direct_cursor_agent_request,
+                direct_alibaba_token_plan_request=direct_alibaba_token_plan_request,
             )
             if use_direct_codex_oauth_inventory:
                 _aawm_dev_fault_plan.note_direct_openai_managed_success(
