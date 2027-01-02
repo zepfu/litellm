@@ -29805,8 +29805,9 @@ class TestOpenAIPassthroughRoute:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["responses", "responses/compact"])
     async def test_alibaba_direct_responses_skips_openai_inventory_and_credentials(
-        self, monkeypatch
+        self, monkeypatch, endpoint
     ):
         """Configured OpenAI inventory must not capture explicit Alibaba."""
         from litellm.proxy._types import UserAPIKeyAuth
@@ -29885,19 +29886,34 @@ class TestOpenAIPassthroughRoute:
             {
                 "type": "http",
                 "method": "POST",
-                "path": "/openai_passthrough/responses",
+                "path": f"/openai_passthrough/{endpoint}",
                 "headers": [(b"x-codex-thread-id", b"stock-thread")],
                 "query_string": b"",
             }
         )
 
-        response = await openai_proxy_route(
-            "responses", request, Response(), UserAPIKeyAuth()
-        )
+        if endpoint == "responses":
+            response = await openai_proxy_route(
+                endpoint, request, Response(), UserAPIKeyAuth()
+            )
 
-        assert response is native_response
-        native.assert_awaited_once()
-        assert native.await_args.kwargs["adapter_model"] == "alibaba_token_plan/qwen4-max"
+            assert response is native_response
+            native.assert_awaited_once()
+            assert (
+                native.await_args.kwargs["adapter_model"]
+                == "alibaba_token_plan/qwen4-max"
+            )
+        else:
+            with pytest.raises(HTTPException) as exc_info:
+                await openai_proxy_route(
+                    endpoint, request, Response(), UserAPIKeyAuth()
+                )
+
+            assert exc_info.value.status_code == 400
+            assert exc_info.value.detail["error"]["code"] == (
+                "aawm_alibaba_token_plan_unsupported_responses_operation"
+            )
+            native.assert_not_awaited()
         codex_oauth.select_and_bind_direct_codex_oauth_inventory.assert_not_awaited()
         codex_oauth._load_bound_codex_oauth_auth.assert_not_awaited()
         credentials.assert_not_called()

@@ -161,8 +161,9 @@ provider model upstream.
 Direct Codex Responses requests for `alibaba_token_plan/...` use the Alibaba
 adapter without selecting OpenAI OAuth inventory or an OpenAI API key. Route
 and session history remain attributed to Alibaba when OpenAI inventory is
-enabled. Existing direct admission and session-owner lease behavior still
-applies.
+enabled. Only Responses creation is supported; subpaths such as
+`/responses/compact` return HTTP 400 before OpenAI credential selection.
+Existing direct admission and session-owner lease behavior still applies.
 
 ### Auto-review structured output
 

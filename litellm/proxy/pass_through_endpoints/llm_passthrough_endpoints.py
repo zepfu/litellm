@@ -6866,6 +6866,25 @@ async def openai_proxy_route(  # noqa: PLR0915
                     }
                 },
             )
+        elif _is_openai_responses_endpoint(endpoint) and (
+            _resolve_codex_alibaba_token_plan_adapter_model(
+                request_body, endpoint=endpoint
+            )
+            is not None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": (
+                            "alibaba_token_plan supports Responses creation only; "
+                            f"{httpx.URL(endpoint).path.strip('/')} is not supported."
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "aawm_alibaba_token_plan_unsupported_responses_operation",
+                    }
+                },
+            )
         resolved_codex_auto_agent_alias = _resolve_codex_auto_agent_alias_model(
             request_body,
             endpoint,
