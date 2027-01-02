@@ -28,6 +28,10 @@ model_list:
     litellm_params:
       model: "openai/gpt-6-luna"
       api_key: "os.environ/OPENAI_API_KEY"
+  - model_name: "openai/gpt-6.1-terra"
+    litellm_params:
+      model: "openai/gpt-6.1-terra"
+      api_key: "os.environ/OPENAI_API_KEY"
   - model_name: "openai/gpt-6.2-sol"
     litellm_params:
       model: "openai/gpt-6.2-sol"
